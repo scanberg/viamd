@@ -18,7 +18,7 @@ namespace profiler {
 
 static constexpr int MAX_NODES      = 1024;     // sections, by their path; beyond: not timed
 static constexpr int MAX_DEPTH      = 64;       // sections open at once; deeper: not timed
-static constexpr int PUBLISH_FRAMES = 30;       // frames a published average is over
+static constexpr int PUBLISH_FRAMES = 30;       // frames a published average is over, unless set_window says otherwise
 static constexpr int NAME_LEN       = 48;
 static constexpr int MAX_STREAMS    = 4;        // streams timed on the GPU
 
@@ -67,6 +67,7 @@ static struct {
 
     bool   in_frame = false;
     int    frame = 0;
+    int    window = PUBLISH_FRAMES;   // frames a published average is over
     int    window_start = 0;       // the frame the current window began in
     int    cpu_frames = 0;         // frames in the current window
     int    published_cpu_frames = 0;   // the same of the window published
@@ -136,7 +137,7 @@ static int stack_top_node() {
     return -1;
 }
 
-static void publish() {
+static void publish_window() {
     const double cpu_frames = (double)MD_MAX(g.cpu_frames, 1);
     for (int i = 0; i < g.node_count; ++i) {
         Node& n = g.nodes[i];
@@ -216,7 +217,7 @@ void frame_begin() {
     if (g.in_frame) frame_end();
     if (g.gpu_on) gpu_take();
 
-    if (g.cpu_frames >= PUBLISH_FRAMES) publish();
+    if (g.cpu_frames >= g.window) publish_window();
 
     g.in_frame = true;
     g.depth = 0;
@@ -237,6 +238,17 @@ void frame_end() {
 }
 
 void shutdown() {}
+
+void set_window(int frames) { g.window = frames > 0 ? frames : PUBLISH_FRAMES; }
+
+void publish() {
+    if (g.in_frame) return;     // between frames only
+    if (g.gpu_on) {
+        for (int i = 0; i < g.stream_count; ++i) md_gpu_stream_sync(g.streams[i]);
+        gpu_take();
+    }
+    publish_window();
+}
 
 void push(const char* name) {
     if (!g.in_frame) return;

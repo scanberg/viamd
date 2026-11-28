@@ -398,6 +398,35 @@ static void draw_profiler_window(ApplicationState* state);
 static bool profiler_gpu_timing = true;     // the GPU's times in the profiler, while its window is open
 static int  profiler_occlusion  = RenderOcclusion_Auto;   // md_render's switches, for measuring (md_render_bridge_debug)
 static bool profiler_compute_raster = true;
+
+// viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
+// viamd closed. The same measurement each time: no .ini read or written, no vsync, no lazy rendering, the render scale
+// 1, the visuals viamd's defaults unless given. The usage: bench_usage.
+struct Bench {
+    bool        on = false;
+    const char* workspace = nullptr;
+    const char* csv = "bench.csv";
+    int         width = 0;                 // the window's, 0: as viamd opens it
+    int         height = 0;
+    int         warmup = 200;              // frames drawn once all is loaded, before the measurement
+    int         frames = 600;              // frames measured, one average
+    double      timeout_s = 600.0;         // for the loading
+    int         occlusion = RenderOcclusion_Auto;   // md_render's switches (md_render_bridge_debug)
+    bool        compute_raster = true;
+    int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
+    int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
+    int         taa = -1;
+    int         motion_blur = -1;
+    int         sharpen = -1;
+
+    int         phase = 0;                 // 0 loading, 1 warming up, 2 measuring
+    int         count = 0;                 // frames in the phase (loading: those idle in a row)
+    md_tick_t   start = 0;
+};
+static Bench bench;
+static bool bench_parse(Bench* b, int argc, char** argv);
+static void bench_apply_settings(ApplicationState* state, const Bench& b);
+static bool bench_step(ApplicationState* state, Bench* b);
 static void draw_property_export_window(ApplicationState* state);
 static void draw_structure_export_window(ApplicationState* state);
 static void draw_notifications_window();
@@ -588,9 +617,11 @@ int main(int argc, char** argv) {
     state.operations.selection_mask = md_bitset_empty_set();
     state.operations.recenter_query.mask = md_bitset_empty_set();
 
+    if (!bench_parse(&bench, argc, argv)) return 2;
+
     // Init platform
     VIAMD_LOG_DEBUG("Initializing the window...");
-    if (!application::initialize(&state.app, 0, 0, MD_STR_LIT("VIAMD"))) {
+    if (!application::initialize(&state.app, (size_t)bench.width, (size_t)bench.height, MD_STR_LIT("VIAMD"))) {
         VIAMD_LOG_ERROR("Could not initialize application...\n");
         return -1;
     }
@@ -642,7 +673,10 @@ int main(int argc, char** argv) {
     app_settings::bind_enum(MD_STR_LIT("script_language"), &state.settings.script_language);
     app_settings::on_apply(apply_script_language, &state);
     display_units::register_settings();
+    // A measurement does not depend on what the user set, nor changes it
+    if (bench.on) ImGui::GetIO().IniFilename = nullptr;
     app_settings::initialize();
+    if (bench.on) bench_apply_settings(&state, bench);
 
 #if MD_ENABLE_GPU
     // The device the window is drawn with: the application's, which presents with it
@@ -751,7 +785,11 @@ int main(int argc, char** argv) {
         // Currently we do not support any command line flags
         // So anything here which is a file path is assumed to be a file to load
         size_t num_files = 0;
-        for (int i = 1; i < argc; ++i) {
+        if (bench.on) {
+            file_queue_push(&state.file_queue, md_str_from_cstr(bench.workspace), FileFlags_DisableCacheWrite);
+            num_files = 1;
+        }
+        for (int i = 1; i < argc && !bench.on; ++i) {
             md_str_t path = md_str_from_cstr(argv[i]);
             if (md_path_is_valid(path)) {
                 file_queue_push(&state.file_queue, path);
@@ -789,7 +827,8 @@ int main(int argc, char** argv) {
     while (!state.app.window.should_close) {
         // The frame for the profiler, in sections: the start (events, ImGui's new frame, files, components' frame
         // ticks), the windows, the main viewport's input, the update of the state, its upload, the rendering
-        profiler::set_gpu(state.show_profiler_window && profiler_gpu_timing);
+        profiler::set_gpu(bench.on || (state.show_profiler_window && profiler_gpu_timing));
+        if (bench.on) md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster);
         profiler::frame_begin();
         PUSH_GPU_SECTION("Start");
         application::update(&state.app);
@@ -1548,6 +1587,9 @@ int main(int argc, char** argv) {
         task_system::run_main_queue();
         POP_GPU_SECTION();
         profiler::frame_end();
+        if (bench.on && !bench_step(&state, &bench)) {
+            state.app.window.should_close = true;
+        }
 
         // Reset frame allocator
         md_vm_arena_reset(frame_alloc);
@@ -5477,6 +5519,16 @@ static void profiler_export_info(md_str_writer_t* sw, const ApplicationState* st
     md_str_writer_fmt(sw, "viewport: %u x %u shown, render scale %.3f, %u x %u rendered\n",
                       (unsigned)state->target.out_width, (unsigned)state->target.out_height, state->settings.render_scale,
                       (unsigned)state->target.width, (unsigned)state->target.height);
+    const auto& v = state->visuals;
+    static const char* ao_modes[] = {"Performance", "Quality"};
+    md_str_writer_fmt(sw, "visuals: AO %s, shadows %s, TAA %s, motion blur %s, sharpen %s, vsync %s, lazy rendering %s\n",
+                      v.ssao.enabled ? ao_modes[(int)v.ssao.mode % 2] : "off", v.shadows.enabled ? "on" : "off",
+                      v.anti_aliasing.enabled ? "on" : "off", v.temporal_aa.motion_blur.enabled ? "on" : "off",
+                      v.temporal_aa.sharpen.enabled ? "on" : "off", state->app.window.vsync ? "on" : "off",
+                      state->settings.lazy_rendering ? "on" : "off");
+    if (bench.on) {
+        md_str_writer_fmt(sw, "bench: %s, %d frames after %d of warm-up\n", bench.workspace, bench.frames, bench.warmup);
+    }
     md_render_bridge_debug_text(state, sw, true, true);
 }
 
@@ -5500,6 +5552,131 @@ static void profiler_export_csv(const ApplicationState* state, md_str_t path) {
         VIAMD_LOG_INFO("Exported the profiler's times to '" MD_STR_FMT "'", MD_STR_ARG(path));
     } else {
         VIAMD_LOG_ERROR("Failed to write the profiler's times to '" MD_STR_FMT "'", MD_STR_ARG(path));
+    }
+}
+
+// BENCH
+
+static void bench_usage() {
+    fprintf(stderr,
+        "viamd --bench <workspace.via> [options]\n"
+        "  Draws the workspace, once loaded, for --warmup frames, then --frames more with the GPU timed, writes the\n"
+        "  profiler's times as CSV and exits (0; 1 if it could not load in time, 2 on bad arguments).\n"
+        "  --csv <path>             where the CSV goes (bench.csv)\n"
+        "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
+        "  --warmup <n>             frames before the measurement (200)\n"
+        "  --frames <n>             frames measured (600)\n"
+        "  --timeout <s>            for the loading (600)\n"
+        "  --occlusion auto|always|off, --compute-raster on|off   md_render's switches (auto, on)\n"
+        "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
+        "                           the visuals (viamd's defaults)\n");
+}
+
+static bool bench_on_off(const char* s, int* out) {
+    if (strcmp(s, "on") == 0 || strcmp(s, "1") == 0)  { *out = 1; return true; }
+    if (strcmp(s, "off") == 0 || strcmp(s, "0") == 0) { *out = 0; return true; }
+    return false;
+}
+
+static bool bench_parse(Bench* b, int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--bench") == 0) b->on = true;
+    }
+    if (!b->on) return true;
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        const char* v = i + 1 < argc ? argv[i + 1] : nullptr;
+        int x = 0;
+        (void)x;
+        bool ok = v != nullptr;
+        if      (strcmp(a, "--bench") == 0)          { if (ok) b->workspace = v; }
+        else if (strcmp(a, "--csv") == 0)            { if (ok) b->csv = v; }
+        else if (strcmp(a, "--size") == 0)           { ok = ok && sscanf(v, "%dx%d", &b->width, &b->height) == 2 && b->width > 0 && b->height > 0; }
+        else if (strcmp(a, "--warmup") == 0)         { ok = ok && sscanf(v, "%d", &b->warmup) == 1 && b->warmup >= 0; }
+        else if (strcmp(a, "--frames") == 0)         { ok = ok && sscanf(v, "%d", &b->frames) == 1 && b->frames > 0; }
+        else if (strcmp(a, "--timeout") == 0)        { ok = ok && sscanf(v, "%lf", &b->timeout_s) == 1; }
+        else if (strcmp(a, "--occlusion") == 0) {
+            ok = ok && (strcmp(v, "auto") == 0 || strcmp(v, "always") == 0 || strcmp(v, "off") == 0);
+            if (ok) b->occlusion = strcmp(v, "auto") == 0 ? RenderOcclusion_Auto : strcmp(v, "always") == 0 ? RenderOcclusion_Always : RenderOcclusion_Off;
+        }
+        else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
+        else if (strcmp(a, "--ao") == 0) {
+            ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);
+            if (ok) b->ao = strcmp(v, "off") == 0 ? 0 : strcmp(v, "performance") == 0 ? 1 : 2;
+        }
+        else if (strcmp(a, "--shadows") == 0)        { ok = ok && bench_on_off(v, &b->shadows); }
+        else if (strcmp(a, "--taa") == 0)            { ok = ok && bench_on_off(v, &b->taa); }
+        else if (strcmp(a, "--motion-blur") == 0)    { ok = ok && bench_on_off(v, &b->motion_blur); }
+        else if (strcmp(a, "--sharpen") == 0)        { ok = ok && bench_on_off(v, &b->sharpen); }
+        else {
+            fprintf(stderr, "viamd --bench: unknown argument '%s'\n", a);
+            bench_usage();
+            return false;
+        }
+        if (!ok) {
+            fprintf(stderr, "viamd --bench: '%s' wants a valid value\n", a);
+            bench_usage();
+            return false;
+        }
+        i += 1;
+    }
+    if (!b->workspace || !md_path_is_valid(md_str_from_cstr(b->workspace))) {
+        fprintf(stderr, "viamd --bench: no workspace to load ('%s')\n", b->workspace ? b->workspace : "");
+        bench_usage();
+        return false;
+    }
+    return true;
+}
+
+static void bench_apply_settings(ApplicationState* state, const Bench& b) {
+    state->app.window.vsync = false;
+    state->settings.lazy_rendering = false;
+    state->settings.render_scale = 1.0f;
+    auto& v = state->visuals;
+    if (b.ao >= 0) {
+        v.ssao.enabled = b.ao > 0;
+        if (b.ao > 0) v.ssao.mode = b.ao == 1 ? postprocess_pipeline::SsaoMode_Performance : postprocess_pipeline::SsaoMode_Quality;
+    }
+    if (b.shadows >= 0)     v.shadows.enabled = b.shadows != 0;
+    if (b.taa >= 0)         v.anti_aliasing.enabled = b.taa != 0;
+    if (b.motion_blur >= 0) v.temporal_aa.motion_blur.enabled = b.motion_blur != 0;
+    if (b.sharpen >= 0)     v.temporal_aa.sharpen.enabled = b.sharpen != 0;
+}
+
+// After each frame: false once it is done, and viamd closes
+static bool bench_step(ApplicationState* state, Bench* b) {
+    if (!b->start) b->start = md_tick_now();
+    switch (b->phase) {
+    case 0: {
+        // Loaded: nothing queued or under way, for a while
+        task_system::ActivityInfo any[1];
+        const bool idle = file_queue_empty(&state->file_queue) && task_system::activity_list(any, 1) == 0;
+        b->count = idle ? b->count + 1 : 0;
+        if (b->count >= 30 && state->mold.sys.atom.count > 0) {
+            fprintf(stderr, "viamd --bench: loaded in %.1f s, %zu atoms\n", md_tick_to_seconds(md_tick_now() - b->start),
+                    (size_t)state->mold.sys.atom.count);
+            b->phase = 1;
+            b->count = 0;
+        } else if (md_tick_to_seconds(md_tick_now() - b->start) > b->timeout_s) {
+            fprintf(stderr, "viamd --bench: '%s' did not load within %.0f s\n", b->workspace, b->timeout_s);
+            exit(1);
+        }
+        return true;
+    }
+    case 1:
+        if (++b->count < b->warmup) return true;
+        profiler::set_window(INT32_MAX);
+        profiler::publish();        // what came before, left out
+        b->phase = 2;
+        b->count = 0;
+        return true;
+    default:
+        if (++b->count < b->frames) return true;
+        profiler::publish();
+        profiler_export_csv(state, md_str_from_cstr(b->csv));
+        fprintf(stderr, "viamd --bench: %d frames, GPU %.3f ms, CPU %.3f ms per frame -> %s\n", b->frames,
+                profiler::frame_gpu_ms(), profiler::frame_cpu_ms(), b->csv);
+        return false;
     }
 }
 
