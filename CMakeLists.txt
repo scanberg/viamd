@@ -444,6 +444,16 @@ target_compile_definitions(viamd PRIVATE
     ${MD_DEFINES}
 )
 
+# The revisions of viamd and mdlib the build is made from (viamd_revision.h), for what it measures: the profiler's CSV
+# names them. Looked up at every build; the header changes only when they do.
+add_custom_target(viamd_revision
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/revision/viamd_revision.h
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/Revision.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/revision/viamd_revision.h
+    VERBATIM)
+add_dependencies(viamd viamd_revision)
+target_include_directories(viamd PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/revision)
+
 # We just hijack the warning and compile flags from mdlib
 target_compile_options(viamd PRIVATE ${VIAMD_FLAGS} $<$<CONFIG:Debug>:${VIAMD_FLAGS_DEB}> $<$<CONFIG:Release>:${VIAMD_FLAGS_REL}>)
 

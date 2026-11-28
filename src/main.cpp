@@ -17,6 +17,7 @@
 #include <md_system.h>
 #include <md_run.h>
 #include <md_xvg.h>
+#include <viamd_revision.h>
 #include <md_csv.h>
 #include <md_lammps.h>
 #include <md_pdb.h>
@@ -5717,6 +5718,7 @@ static void draw_distribution_window(ApplicationState* data) {
 
 // What the profiler's times were measured at, a line each, for the head of an export (profiler::write_csv)
 static void profiler_export_info(md_str_writer_t* sw, const ApplicationState* state) {
+    md_str_writer_fmt(sw, "revision: viamd %s, mdlib %s\n", VIAMD_REVISION, MDLIB_REVISION);
     md_str_writer_fmt(sw, "framebuffer: %u x %u\n", (unsigned)state->app.framebuffer.width, (unsigned)state->app.framebuffer.height);
     md_str_writer_fmt(sw, "viewport: %u x %u shown, render scale %.3f, %u x %u rendered\n",
                       (unsigned)state->gbuffer.out_width, (unsigned)state->gbuffer.out_height, state->settings.render_scale,
