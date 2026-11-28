@@ -20,7 +20,7 @@ namespace profiler {
 static constexpr int MAX_NODES      = 1024;     // sections, by their path; beyond: debug groups only
 static constexpr int MAX_DEPTH      = 64;       // sections open at once; deeper: debug groups only
 static constexpr int FRAMES         = 4;        // frames whose queries can be in flight; a fifth waits for the oldest
-static constexpr int PUBLISH_FRAMES = 30;       // frames a published average is over
+static constexpr int PUBLISH_FRAMES = 30;       // frames a published average is over, unless set_window says otherwise
 static constexpr int NAME_LEN       = 48;
 
 // A section, by its path (its name and its parent's path): what the times are gathered into
@@ -83,6 +83,7 @@ static struct {
 
     bool   in_frame = false;
     int    frame = 0;
+    int    window = PUBLISH_FRAMES;   // frames a published average is over
     int    window_start = 0;       // the frame the current window began in
     int    cpu_frames = 0;         // frames in the current window
     int    gpu_frames = 0;         // frames whose GPU times went into it
@@ -193,7 +194,7 @@ static void collect() {
     }
 }
 
-static void publish() {
+static void publish_window() {
     const double cpu_frames = (double)MD_MAX(g.cpu_frames, 1);
     const double gpu_frames = (double)g.gpu_frames;
     for (int i = 0; i < g.node_count; ++i) {
@@ -221,7 +222,7 @@ void frame_begin() {
     if (g.in_frame) frame_end();
 
     collect();
-    if (g.cpu_frames >= PUBLISH_FRAMES) publish();
+    if (g.cpu_frames >= g.window) publish_window();
 
     Record& r = g.records[g.frame % FRAMES];
     g.rec = r.pending ? nullptr : &r;
@@ -245,6 +246,15 @@ void frame_end() {
     g.in_frame = false;
     g.cpu_frames += 1;
     g.frame += 1;
+}
+
+void set_window(int frames) { g.window = frames > 0 ? frames : PUBLISH_FRAMES; }
+
+void publish() {
+    if (g.in_frame) return;     // between frames only
+    glFinish();
+    collect();
+    publish_window();
 }
 
 void shutdown() {

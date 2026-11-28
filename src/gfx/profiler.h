@@ -29,6 +29,12 @@ void frame_begin();
 void frame_end();
 void shutdown();
 
+// The frames an average is over (0: the default, 30), and the frames since the last published now, between frames:
+// their GPU times waited for. For a measurement over a given number of frames (viamd --bench): a window longer than it,
+// publish() before it and after it.
+void set_window(int frames);
+void publish();
+
 void push(const char* name);
 void pop();
 
