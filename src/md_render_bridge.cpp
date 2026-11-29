@@ -218,10 +218,12 @@ static bool ensure_targets(MdRenderBridge* b, uint32_t width, uint32_t height, u
     free_targets(b);
     const md_gpu_tex_usage_t SS = MD_GPU_TEX_STORAGE | MD_GPU_TEX_SAMPLED;
     b->scene      = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, width, height, "main view scene");
-    b->frame      = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, width, height, "main view frame");
-    b->history[0] = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, out_width, out_height, "main view history 0");
-    b->history[1] = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, out_width, out_height, "main view history 1");
-    b->shown      = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, out_width, out_height, "main view shown");
+    // The display values on (md_post_display, its resolve, the present): 10 bits, as master had them, half the bytes
+    const md_gpu_format_t DV = MD_GPU_FORMAT_RGB10A2_UNORM;
+    b->frame      = gpu_texture(b, DV, SS, width, height, "main view frame");
+    b->history[0] = gpu_texture(b, DV, SS, out_width, out_height, "main view history 0");
+    b->history[1] = gpu_texture(b, DV, SS, out_width, out_height, "main view history 1");
+    b->shown      = gpu_texture(b, DV, SS, out_width, out_height, "main view shown");
     if (!b->scene || !b->frame || !b->history[0] || !b->history[1] || !b->shown) {
         set_status(b, "Could not make the main view's targets: %s", md_gpu_last_error());
         free_targets(b);
@@ -2185,12 +2187,12 @@ static bool panels_ensure(MdRenderBridge* b, MdRenderPanels* p, uint32_t w, uint
     panels_free_targets(b, p);
     const md_gpu_tex_usage_t SS = MD_GPU_TEX_STORAGE | MD_GPU_TEX_SAMPLED;
     p->scene = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, w, h, "panel scene");
-    p->frame = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, w, h, "panel frame");
+    p->frame = gpu_texture(b, MD_GPU_FORMAT_RGB10A2_UNORM, SS, w, h, "panel frame");   // as the main view's (ensure_targets)
     p->image = gpu_texture(b, MD_GPU_FORMAT_RGBA8_UNORM, MD_GPU_TEX_STORAGE | MD_GPU_TEX_RENDER_TARGET, w, h, "panel image");
     bool ok = p->scene && p->frame && p->image;
     for (uint32_t i = 0; i < count && ok; ++i) {
         for (int k = 0; k < 2; ++k) {
-            p->history[i][k] = gpu_texture(b, MD_GPU_FORMAT_RGBA16_FLOAT, SS, w, h, "panel history");
+            p->history[i][k] = gpu_texture(b, MD_GPU_FORMAT_RGB10A2_UNORM, SS, w, h, "panel history");
             ok = ok && p->history[i][k];
         }
     }
