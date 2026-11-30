@@ -277,21 +277,21 @@ static bool build_embedding_charges(md_gto_int_charges_t* out, const SurfaceFiel
 
 // The total density; or, where the calculation has no beta channel and md_qm publishes no total, the
 // alpha density, which then carries the whole occupation.
-static const md_attribute_t* find_esp_density(const md_system_t& sys) {
-    if (const md_attribute_t* total = md_attributes_find(&sys.attributes, ESP_TOTAL_DENSITY_PATH)) {
-        return total;
+// The ground state density the ESP is of: the total, or alpha's for a file of one channel; empty without orbitals.
+// Names the orbitals are read under (md_qm_density_factors_available), not attributes.
+static md_str_t find_esp_density(const md_system_t& sys) {
+    if (md_qm_density_factors_available(&sys, ESP_TOTAL_DENSITY_PATH)) return ESP_TOTAL_DENSITY_PATH;
+    if (!md_attributes_find(&sys.attributes, MD_STR_LIT("orbital/beta/coefficient")) && md_qm_density_factors_available(&sys, ESP_ALPHA_DENSITY_PATH)) {
+        return ESP_ALPHA_DENSITY_PATH;
     }
-    if (!md_attributes_find(&sys.attributes, ESP_BETA_DENSITY_PATH)) {
-        return md_attributes_find(&sys.attributes, ESP_ALPHA_DENSITY_PATH);
-    }
-    return nullptr;
+    return md_str_t{};
 }
 
 static bool esp_available(const md_system_t& sys) {
     return md_attributes_find(&sys.attributes, MD_STR_LIT("basis/shell/atom_index")) != nullptr &&
            md_attributes_find(&sys.attributes, MD_STR_LIT("basis/primitive/exponent")) != nullptr &&
            md_attributes_find(&sys.attributes, ESP_NUCLEAR_CHARGE_PATH) != nullptr &&
-           find_esp_density(sys) != nullptr;
+           find_esp_density(sys).len > 0;
 }
 
 // The nuclear charges are what the readers publish as qm/atom/nuclear_charge: the effective ones where
@@ -352,17 +352,17 @@ static bool build_esp_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc&
         return false;
     }
 
-    const md_attribute_t* d_attr = find_esp_density(sys);
-    if (!d_attr) {
+    const md_str_t d_path = find_esp_density(sys);
+    if (!d_path.len) {
         MD_LOG_ERROR("Electrostatic potential: no ground state density");
         return false;
     }
     // Its tiles (density_cache.h): built from its orbitals once, kept while they and the atoms' places hold. On a
     // worker thread: their loops on the task pool.
-    const std::shared_ptr<const DensityTiles> D = density_cache_tiles(desc.density_cache, sys, d_attr->path, nullptr, &basis, desc.basis_atom_xyz[0].elem,
+    const std::shared_ptr<const DensityTiles> D = density_cache_tiles(desc.density_cache, sys, d_path, nullptr, &basis, desc.basis_atom_xyz[0].elem,
                                                                       sizeof(md_float3_t));
     if (!D) {
-        MD_LOG_ERROR("Electrostatic potential: no orbitals for '" MD_STR_FMT "' over the %zu atomic orbitals of the basis", MD_STR_ARG(d_attr->path), num_ao);
+        MD_LOG_ERROR("Electrostatic potential: no orbitals for '" MD_STR_FMT "' over the %zu atomic orbitals of the basis", MD_STR_ARG(d_path), num_ao);
         return false;
     }
 
