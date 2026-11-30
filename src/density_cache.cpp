@@ -10,6 +10,7 @@
 #include <core/md_common.h>
 #include <core/md_hash.h>
 #include <core/md_log.h>
+#include <stdlib.h>
 #include <core/md_os.h>
 #include <core/md_vec_math.h>
 
@@ -79,12 +80,23 @@ uint64_t density_tiles_key(const md_system_t& sys, md_str_t path, const md_attri
 
 // The density's tiles, built from its factors a block at a time where they are orbitals read from a file
 // (md_qm_density_dmat_build): the whole occupied block is never held
+// TEMP diagnostic (ESP surface artifacts): VIAMD_TILES_CUTOFF overrides DENSITY_TILES_CUTOFF, read once
+static double tiles_cutoff() {
+    static const double v = [] {
+        const char* e = getenv("VIAMD_TILES_CUTOFF");
+        if (!e || !e[0]) return DENSITY_TILES_CUTOFF;
+        MD_LOG_INFO("Density tiles: cutoff %g (from the environment)", atof(e));
+        return atof(e);
+    }();
+    return v;
+}
+
 static std::shared_ptr<const DensityTiles> tiles_build(const md_system_t& sys, md_str_t path, const md_attribute_slice_t* slice,
                                                        const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride) {
     if (!md_qm_density_factors_available(&sys, path)) return {};
     auto t = std::make_shared<DensityTiles>();
     const md_gto_dmat_desc_t desc = { .basis = basis, .atom_xyz = atom_xyz, .atom_xyz_stride = atom_xyz_stride,
-                                      .cutoff = DENSITY_TILES_CUTOFF, .margin = DENSITY_TILES_MARGIN };
+                                      .cutoff = tiles_cutoff(), .margin = DENSITY_TILES_MARGIN };
     if (!md_gto_dmat_init(&t->dm, &desc, md_get_heap_allocator()) ||
         md_qm_density_dmat_build(&t->dm, &sys, path, slice, 0, task_system::executor()) == 0) {
         return {};

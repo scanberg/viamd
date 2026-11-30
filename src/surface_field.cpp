@@ -40,6 +40,18 @@
 // third of the gaussians.
 #define ESP_SCREENING_THRESHOLD 1.0e-6
 
+// TEMP diagnostic (ESP surface artifacts): VIAMD_ESP_THETA (0: no far field, every gaussian exactly) and
+// VIAMD_ESP_THRESHOLD override the two above, read once
+static double esp_env(const char* name, double fallback) {
+    const char* v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    const double x = atof(v);
+    MD_LOG_INFO("Electrostatic potential: %s = %g (from the environment)", name, x);
+    return x;
+}
+static double esp_theta()     { static const double v = esp_env("VIAMD_ESP_THETA", MD_GTO_INT_FAR_FIELD_THETA); return v; }
+static double esp_threshold() { static const double v = esp_env("VIAMD_ESP_THRESHOLD", ESP_SCREENING_THRESHOLD); return v; }
+
 static const md_str_t ESP_TOTAL_DENSITY_PATH    = MD_STR_INIT("orbital/total/density");
 static const md_str_t ESP_ALPHA_DENSITY_PATH    = MD_STR_INIT("orbital/alpha/density");
 static const md_str_t ESP_BETA_DENSITY_PATH     = MD_STR_INIT("orbital/beta/density");
@@ -388,11 +400,11 @@ static bool build_esp_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc&
     cd.point_xyz_stride = sizeof(md_float3_t);
     cd.point_charge     = Z;
     cd.num_points       = num_atoms;
-    cd.threshold        = ESP_SCREENING_THRESHOLD;
+    cd.threshold        = esp_threshold();
     // Beyond the reach of its gaussians, a part of the density is its multipole expansion: on a
     // 1152 atom protein ~25x less work per point near its surface, within ~5e-5 au of the exact sum
     // (md_gto_int.h). Without it every gaussian is evaluated at every point, ~12 M steps a point there.
-    cd.far_field_theta  = MD_GTO_INT_FAR_FIELD_THETA;
+    cd.far_field_theta  = esp_theta();
     if (!md_gto_int_charges_init(out, &cd, alloc)) {
         MD_LOG_ERROR("Electrostatic potential: could not build the charge distribution");
         return false;
