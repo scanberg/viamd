@@ -2131,7 +2131,7 @@ static const char* const es_source_names_legacy[]    = { "MolecularOrbital", "Na
                                                          "DensityProperty", "ElectronLocalization", "LocalizedOrbitalLocator",
                                                          "ElectrostaticPotential", "EmbeddingPotential", "AverageLocalIonizationEnergy",
                                                          "LocalElectronAttachmentEnergy", "DensityScaleLength", "GostshypWallPotential",
-                                                         "GostshypEffectivePotential", "GostshypEnergyDensity" };
+                                                         "GostshypEffectivePotential", "GostshypEnergyDensity", "CpcmPotential" };
 static const char* const es_spin_names[]             = { "None", "Alpha", "Beta", "Total", "Difference" };
 static const char* const es_nto_component_names[]    = { "Particle", "Hole" };
 static const char* const es_transition_component_names[] = { "Attachment", "Detachment", "Difference" };
