@@ -14,6 +14,7 @@
 #include <core/md_grid.h>
 #include <script_engine.h>
 #include <string>
+#include <memory>
 #include <md_gl.h>
 #include <md_infer.h>
 #include <md_chem.h>
@@ -173,7 +174,6 @@ enum class ElectronicStructureSource {
     NaturalTransitionOrbital,
     TransitionDensity,
     ElectronDensity,
-    DensityProperty,
     ElectronLocalization,       // the electron localization function, ELF (md_qm_elf)
     LocalizedOrbitalLocator,    // the localized orbital locator, LOL (md_qm_lol)
     // Fields of the system as a whole, evaluated as the fields a surface is coloured by are (surface_field.h, the kind
@@ -338,7 +338,6 @@ inline const char* electronic_structure_source_str[(int)ElectronicStructureSourc
     "Natural Transition Orbital",
     "Transition Density",
     "Electron Density",
-    "Density Property",
     "Electron Localization (ELF)",
     "Localized Orbital Locator (LOL)",
     "Electrostatic Potential",
@@ -384,7 +383,7 @@ static inline bool electronic_structure_source_is_surface_field(ElectronicStruct
 static inline bool electronic_structure_source_meshable(ElectronicStructureSource s) {
     return s == ElectronicStructureSource::MolecularOrbital || s == ElectronicStructureSource::NaturalTransitionOrbital ||
            s == ElectronicStructureSource::TransitionDensity || s == ElectronicStructureSource::ElectronDensity ||
-           s == ElectronicStructureSource::DensityProperty || s == ElectronicStructureSource::ElectronLocalization ||
+           s == ElectronicStructureSource::ElectronLocalization ||
            s == ElectronicStructureSource::LocalizedOrbitalLocator || s == ElectronicStructureSource::GostshypWallPotential ||
            s == ElectronicStructureSource::GostshypEffectivePotential;
 }
@@ -394,7 +393,6 @@ enum ElectronicStructureSourceFlag_ : uint32_t {
     ElectronicStructureSourceFlag_NaturalTransitionOrbital  = 1u << (int)ElectronicStructureSource::NaturalTransitionOrbital,
     ElectronicStructureSourceFlag_TransitionDensity         = 1u << (int)ElectronicStructureSource::TransitionDensity,
     ElectronicStructureSourceFlag_ElectronDensity           = 1u << (int)ElectronicStructureSource::ElectronDensity,
-    ElectronicStructureSourceFlag_DensityProperty           = 1u << (int)ElectronicStructureSource::DensityProperty,
     ElectronicStructureSourceFlag_ElectronLocalization      = 1u << (int)ElectronicStructureSource::ElectronLocalization,
     ElectronicStructureSourceFlag_LocalizedOrbitalLocator   = 1u << (int)ElectronicStructureSource::LocalizedOrbitalLocator,
     ElectronicStructureSourceFlag_ElectrostaticPotential    = 1u << (int)ElectronicStructureSource::ElectrostaticPotential,
@@ -637,19 +635,6 @@ struct DipoleGroup {
     md_unit_t unit = md_unit_none();
 };
 
-// One density property out of the system's attribute table: a leaf under es_path::density_property,
-// named by its own label or, failing that, by the last segment of its path.
-// Build these with density_properties_gather; nothing owns or caches them, and 'label' points into
-// the attribute table rather than at a copy - so it is good for as long as the system is loaded and
-// must not outlive it.
-struct DensityProperty {
-    // How many a caller gathers into a buffer on its stack: well past what any file carries
-    static constexpr size_t MaxCount = 512;
-
-    uint64_t key    = 0;    // attribute id, stable across a reload
-    md_str_t label     = { 0 };
-};
-
 // ---------------------------------------------------------------------------
 // Volume geometry
 // ---------------------------------------------------------------------------
@@ -734,8 +719,8 @@ struct ElectronicStructurePlaneImage {
     float     ms = 0.0f;
 };
 
-// A field over R^3 of the electronic structure: what it is (its path, field.h, names the source and a density
-// property's attribute) and the parameters that tell the fields of one family apart. What a representation draws is one.
+// A field over R^3 of the electronic structure: what it is (its path, field.h, names the source) and the parameters that
+// tell the fields of one family apart. What a representation draws is one.
 struct FieldRef {
     ElectronicStructureSource source = ElectronicStructureSource::MolecularOrbital;
     bool use_magnitude = false;
@@ -746,10 +731,6 @@ struct FieldRef {
     int orbital_idx = 0;
     int excited_state_idx = 0;
     int nto_lambda_idx = 0;
-    // The density property, named by the id of its attribute rather than by a position in a list. An index silently
-    // re-points at a different property whenever the set changes across a reload; an id is derived from the path, so
-    // it names the same thing or nothing at all.
-    md_attribute_id_t density_property_key = MD_ATTRIBUTE_INVALID;
 };
 
 struct ElectronicStructureRepresentation {
@@ -779,12 +760,6 @@ struct ElectronicStructureRepresentation {
     md_float4_t tint_den     = { 1.0f, 1.0f, 1.0f, 0.75f };
     md_float4_t tint_att     = { 1.0f, 1.0f, 1.0f, 0.75f };
     md_float4_t tint_det     = { 1.0f, 1.0f, 1.0f, 0.75f };
-
-    struct {
-        int num_isos = 0;
-        double values[8];
-        md_float4_t colors[8];
-    } density_property;
 
     // Scaling factor of *power* in the gaussians to splat the color volume (when using atom colors for volumes)
     double gaussian_splatting_power = 10.0;
@@ -877,10 +852,6 @@ static inline bool electronic_structure_source_supported(ElectronicStructureSour
     return (mask & electronic_structure_source_flag(source)) != 0;
 }
 
-static inline bool electronic_structure_is_density_property(const ElectronicStructureRepresentation& rep) {
-    return rep.shown.source == ElectronicStructureSource::DensityProperty;
-}
-
 // What the values of a representation's field are, which its colour map is set up for (es_volume_map_update)
 enum class ElectronicStructureValueKind {
     Density,        // >= 0, largest at the nuclei
@@ -922,9 +893,6 @@ static inline bool electronic_structure_uses_spin(const ElectronicStructureRepre
 }
 
 static inline bool electronic_structure_is_signed(const ElectronicStructureRepresentation& rep) {
-    if (electronic_structure_is_density_property(rep)) {
-        return false;
-    }
     const SurfaceFieldKind fk = electronic_structure_source_field_kind(rep.shown.source);
     if (fk != SurfaceFieldKind::Count) {
         return surface_field_kind_info(fk).scale == SurfaceFieldScale::Diverging;
@@ -949,38 +917,11 @@ static inline bool electronic_structure_uses_density_iso_squared(const Electroni
            rep.shown.source == ElectronicStructureSource::ElectronDensity;
 }
 
-static inline md_float4_t electronic_structure_density_property_default_color(const ElectronicStructureRepresentation& rep, int idx) {
-    switch (idx) {
-    case 0: return rep.col_psi_pos;
-    case 1: return rep.col_psi_neg;
-    case 2: return rep.col_den;
-    case 3: return rep.col_att;
-    case 4: return rep.col_det;
-    default: return rep.col_den;
-    }
-}
-
-static inline void electronic_structure_density_property_init_defaults(ElectronicStructureRepresentation* rep) {
-    MD_ASSERT(rep);
-    rep->density_property.num_isos = 2;
-    rep->density_property.values[0] =  0.05;
-    rep->density_property.values[1] = -0.05;
-    rep->density_property.colors[0] = rep->col_psi_pos;
-    rep->density_property.colors[1] = rep->col_psi_neg;
-    for (int i = 2; i < (int)MD_COUNTOF(rep->density_property.values); ++i) {
-        rep->density_property.values[i] = 0.05 * (double)(i + 1);
-        rep->density_property.colors[i] = electronic_structure_density_property_default_color(*rep, i);
-    }
-}
-
 static inline const char* electronic_structure_iso_value_label() {
     return "isovalue (*)";
 }
 
 static inline const char* electronic_structure_iso_value_tooltip(const ElectronicStructureRepresentation& rep) {
-    if (electronic_structure_is_density_property(rep)) {
-        return "User-defined isosurfaces for arbitrary density-property volumes.";
-    }
     if (electronic_structure_source_field_kind(rep.shown.source) != SurfaceFieldKind::Count) {
         return electronic_structure_is_signed(rep) ?
             "Where the surfaces are: the field at +isovalue and -isovalue, in its unit" :
@@ -999,17 +940,6 @@ static inline const char* electronic_structure_iso_value_tooltip(const Electroni
 static inline void electronic_structure_iso_desc_init(IsoDesc* iso, const ElectronicStructureRepresentation& rep) {
     MD_ASSERT(iso);
     *iso = {};    
-
-    if (electronic_structure_is_density_property(rep)) {
-        const int num_isos = MD_CLAMP(rep.density_property.num_isos, 0, (int)MD_COUNTOF(rep.density_property.values));
-        iso->count = (size_t)num_isos;
-        for (int i = 0; i < num_isos; ++i) {
-            iso->values[i] = (float)rep.density_property.values[i];
-            iso->colors[i] = rep.density_property.colors[i];
-            iso->optical_densities[i] = (float)rep.iso_optical_density;
-        }
-        return;
-    }
 
     const bool field = electronic_structure_source_field_kind(rep.shown.source) != SurfaceFieldKind::Count;
     const float iso_value = field ? (float)rep.field_iso_value : (float)rep.iso_value;
@@ -1093,15 +1023,6 @@ static inline void electronic_structure_set_source_defaults(ElectronicStructureR
         // a field of the system as a whole: an isovalue in its unit
         rep->field_iso_value = surface_field_kind_info(fk).iso;
         rep->source_span = {};
-    }
-    if (rep->shown.source == ElectronicStructureSource::DensityProperty) {
-        // The atoms' colours are not offered for a density property; a field is, as it is evaluated on the same grid
-        if (rep->coloring == SurfaceColoring::AtomColors) {
-            rep->coloring = SurfaceColoring::Uniform;
-        }
-        if (rep->density_property.num_isos <= 0) {
-            electronic_structure_density_property_init_defaults(rep);
-        }
     }
 }
 
@@ -1475,7 +1396,7 @@ struct ApplicationState {
     md_gpu_texture_t gpu_grad    = nullptr;
     md_gpu_texture_t gpu_normals = nullptr;
     int              gpu_grad_dim[3] = {};
-    md_gpu_addr_t   gpu_coeff   = 0;         // AO coefficients, sized to the widest basis
+    md_gpu_addr_t   gpu_coeff   = 0;         // one orbital's AO coefficients, sized to the widest basis
     size_t          gpu_coeff_capacity = 0;
 
     // A volume (or a plane's image) evaluated on the GPU, on its way to its GL texture: a step job (task_system.h)
@@ -1662,9 +1583,9 @@ struct ApplicationState {
         // The excited states whose natural transition orbitals have been read on a worker thread (viamd.cpp,
         // NtoWarm; es_nto_ready). Of the system: freed with it, once its tasks have ended.
         void*               nto_warm = nullptr;
-        // The SCF densities the CPU paths read (the ESP, the critical point search), each kept as its packed
-        // triangle in double once read (density_cache.h; density_cache_of). Its entries are of the system and go
-        // with it; the cache itself is the application's.
+        // The SCF densities the CPU paths read (the ESP, the critical point search), each kept as its tiles in
+        // double once built from its orbitals (density_cache.h; density_cache_of). Its entries are of the system and
+        // go with it; the cache itself is the application's.
         struct DensityCache* density_cache = nullptr;
 
 #if MD_ENABLE_GPU
@@ -1682,28 +1603,13 @@ struct ApplicationState {
         // uploaded against what is wanted is the only test that cannot go stale, and it costs a hash
         // over the QM atoms against an upload of the same array.
         uint64_t            gpu_atoms_hash = 0;
-        // The SCF density the evaluations read, as a matrix in tiles (md_gto_gpu_dmat): only the AO pairs
-        // an evaluation reads, built on the device from the orbitals, so no matrix is made on the host.
-        // Its pattern follows the atoms while they stay within its margin; the matrix is rebuilt when the
-        // density asked for, or the orbitals it is made of, change.
-        md_gto_gpu_dmat_t   gpu_dmat = nullptr;
-        uint64_t            gpu_dmat_key = 0;      // the density and the orbitals' versions it holds, 0: none
-        // The next one, made on a worker thread for the representations (viamd.cpp, DmatBuild), and the key of
-        // one that could not be (made where it is asked for instead)
-        void*               gpu_dmat_build = nullptr;
-        uint64_t            gpu_dmat_failed_key = 0;
-        // What the ELF and LOL kernel reads (viamd.cpp, LocalizationGpu): a GPU basis at their AO cutoff and the
-        // spins' density matrices in tiles, made by a pool task; and the key of one that could not be made
+        // The SCF densities' tiles on the device, one copy of each (density_gpu_tiles_prepare; viamd.cpp,
+        // GpuTilesRegistry): what every GPU path reads them from
+        void*               gpu_tiles = nullptr;
+        // What the ELF and LOL kernel reads besides those tiles (viamd.cpp, LocalizationGpu): a GPU basis at their
+        // AO cutoff, made by a pool task; and the key of one that could not be made
         void*               gpu_localization = nullptr;
         uint64_t            gpu_localization_failed_key = 0;
-        // Any other density a representation evaluates (a transition density, made by its provider on every
-        // read; a density property, read from its file) as the packed triangle the kernel reads, extracted on a
-        // worker thread straight into a device buffer of its own (viamd.cpp, DensityPackBuild) and kept: the
-        // last one, until another is asked for
-        md_gpu_addr_t       gpu_dpack = 0;
-        uint64_t            gpu_dpack_key = 0;     // the density, slice and version it holds, 0: none
-        void*               gpu_dpack_build = nullptr;
-        uint64_t            gpu_dpack_failed_key = 0;
 #endif
     } mold;
 
@@ -2799,10 +2705,6 @@ bool dipole_group_from_key(DipoleGroup* out, const md_system_t& sys, md_attribut
 // the (key, index) they already hold and come straight here.
 bool dipole_moment_read(md_float3_t* out_vec, md_float3_t* out_origin, const md_system_t& sys, md_attribute_id_t key, uint32_t index);
 
-// Every density property the system carries, in the attribute table's own path order. Returns how
-// many there are, which may exceed 'cap' - only the first 'cap' are written. Pass (NULL, 0) to count.
-size_t density_properties_gather(DensityProperty out[], size_t cap, const md_system_t& sys);
-
 // Which electronic structure sources this system can actually show. Asked of the attribute table on
 // the spot rather than cached: each source needs particular attributes, so their presence IS the
 // answer, and a second reader publishing them satisfies it without anyone being told.
@@ -2810,11 +2712,8 @@ ElectronicStructureSourceFlags es_source_mask(const md_system_t& sys);
 
 // Points an electronic structure representation at something this system carries. A source the
 // system has is left as it is; otherwise the first one it has, in the enum's order, is taken with that
-// source's defaults - so orbitals stay the first choice wherever there are any, and a file with only
-// density properties gets a density property rather than an orbital source it cannot evaluate. A
-// density property source is also pointed at an actual property, as it otherwise evaluates nothing
-// until the representation's window has been drawn. Returns false when the system carries no
-// electronic structure at all, and leaves the representation untouched.
+// source's defaults - so orbitals stay the first choice wherever there are any. Returns false when the
+// system carries no electronic structure at all, and leaves the representation untouched.
 bool electronic_structure_select_available_source(ElectronicStructureRepresentation* es, const md_system_t& sys);
 
 // Takes what the field a representation is coloured by has finished evaluating (surface_field_poll):
@@ -2824,7 +2723,7 @@ void electronic_structure_field_poll(Representation* rep);
 // Brings what an electronic structure representation draws up to date: its volume, evaluated again only
 // when what it is evaluated from changed (the frame among it), and the colours of its surfaces - from
 // atom_colors, the colours of the atoms as the representation has them, or from the field it is coloured by.
-// False when something it waits for without blocking (the volume's last readback, a density matrix made on a
+// False when something it waits for without blocking (the volume's last readback, a density's tiles made on a
 // worker thread, the density a field update reads) is not there yet: it is to be called again next frame.
 // The planes display evaluated on its planes (on the GPU): each slice's image, made again where
 // the plane, the source or the frame changed (not while the plane is dragged), one at a time per plane. A plane whose
@@ -3041,12 +2940,21 @@ void es_nto_warm_free(ApplicationState* state);
 // The application's density cache (density_cache.h), made when first asked for. Main thread.
 struct DensityCache* density_cache_of(ApplicationState* state);
 
-// One AO x AO density matrix, out of the attribute at density_path narrowed by 'slice', whole and in
-// double precision. Allocated from temp; NULL when the path is absent or the slice does not narrow
-// it to one symmetric matrix. Either storage is read: square ({A,A}, or {S,A,A} with
-// md_attribute_slice_1(state)), or packed (MD_ATTRIBUTE_FLAG_PACKED_SYMMETRIC, as the density
-// properties are). out_dim receives A.
-double* density_matrix_extract(size_t* out_dim, md_temp_scope_t temp, const md_system_t& sys, md_str_t density_path, const md_attribute_slice_t* slice);
+struct DensityGpuTiles;     // density_cache.h
+#if MD_ENABLE_GPU
+// The tiles on the device of the density at density_path: an SCF density (orbital/{alpha,beta,total,difference}/
+// density, slice NULL), or one published as factors (an excited state's attachment, detachment or difference
+// density, slice its state): the upload of the density cache's tiles, one copy of each density, which every GPU path
+// reads (the density volume, ELF and LOL, isosurface sets, the critical point search), made by a pool task and kept
+// while the factors keep their versions and the atoms stay within the tiles' margin. 1 when they are there for the
+// atoms where they are now (into *out, held by whoever reads them for as long as it does), 0 while they are being
+// made (begun here when they are not), -1 when they cannot be (no GPU, no factors for it). Main thread; out may be
+// NULL.
+int density_gpu_tiles_prepare(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice,
+                              std::shared_ptr<const DensityGpuTiles>* out = nullptr);
+// The same, waiting for a build under way or for its own: NULL when they cannot be made. Main thread.
+std::shared_ptr<const DensityGpuTiles> density_gpu_tiles_ensure(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice);
+#endif
 
 // ---------------------------------------------------------------------------
 // The attribute paths an electronic structure representation draws from
@@ -3071,6 +2979,8 @@ namespace es_path {
     // basis that was stored spherically - see the note on md_vlx_publish_attributes.
     inline const md_str_t overlap             = MD_STR_INIT("basis/overlap");
 
+    // The SCF densities: names, not attributes - md_qm_density_factors makes each from the orbitals and occupations
+    // above (md_qm_density_factors_available: whether it can)
     inline const md_str_t alpha_density       = MD_STR_INIT("orbital/alpha/density");
     inline const md_str_t beta_density        = MD_STR_INIT("orbital/beta/density");
     inline const md_str_t total_density       = MD_STR_INIT("orbital/total/density");
@@ -3083,11 +2993,12 @@ namespace es_path {
     // indexing the same space as the two coefficient attributes above.
     inline const md_str_t nto_lambda          = MD_STR_INIT("vlx/rsp/nto/lambda");
 
+    // An excited state's densities, published as their factors (<path>/factor {S,R,A}, <path>/weight {S,R}: read with
+    // md_qm_density_factors, sliced by the state), never as matrices
     inline const md_str_t attachment_density  = MD_STR_INIT("vlx/rsp/transition_density/attachment");
     inline const md_str_t detachment_density  = MD_STR_INIT("vlx/rsp/transition_density/detachment");
     inline const md_str_t transition_diff     = MD_STR_INIT("vlx/rsp/transition_density/difference");
 
-    inline const md_str_t density_property    = MD_STR_INIT("vlx/density_property");
 }
 
 // The only interpretation of use_magnitude there is. ABS is a MODIFIER bit on an accumulate op, not
@@ -3109,6 +3020,17 @@ inline md_str_t es_electron_density_path(ElectronicStructureSpin spin) {
     }
 }
 
+// Which density path an excited state's component names: its factors are published there (md_qm_density_factors),
+// sliced by the state
+inline md_str_t es_transition_density_path(ElectronicStructureTransitionDensityComponent component) {
+    switch (component) {
+    case ElectronicStructureTransitionDensityComponent::Detachment: return es_path::detachment_density;
+    case ElectronicStructureTransitionDensityComponent::Difference: return es_path::transition_diff;
+    case ElectronicStructureTransitionDensityComponent::Attachment:
+    default:                                                        return es_path::attachment_density;
+    }
+}
+
 // The grid an electronic structure representation is evaluated on: an object aligned box around the
 // basis atoms, padded, at samples_per_unit_length samples per BOHR. False when the system publishes
 // no basis, which is the normal "nothing to draw" case rather than a failure.
@@ -3117,7 +3039,7 @@ bool electronic_structure_grid_init(md_grid_t* grid, const md_system_t& sys, con
 // The entry points a representation calls: name the attribute, get a filled 3D texture, evaluated on the GPU
 // (md_gpu) at the system's current state. One function per kind of thing being evaluated. coefficient_path is a rank
 // 2 {M,A} attribute of doubles, "orbital/alpha/coefficient" or its beta sibling, and slice selects the row;
-// density_path and slice name a density matrix - "orbital/total/density" with no slice,
+// density_path and slice name a density - "orbital/total/density" with no slice,
 // "vlx/rsp/transition_density/attachment" with the excited state index. False, and said once, without a GPU device.
 //
 // The texture is filled from the frame loop rather than before the call returns; gpu_volume_jobs_drain() forces it
@@ -3132,12 +3054,6 @@ bool orbital_coefficients_evaluate(ApplicationState* state, uint32_t vol_tex, co
 // it over the frames (task_system::poll), where the launch would wait for its counting pass
 bool density_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_str_t density_path,
                       const md_attribute_slice_t* slice, md_gto_op_t op, bool async = false);
-
-// density_evaluate over a matrix the caller already has in hand rather than a path to extract it from. The
-// transition densities are VIRTUAL and are rebuilt from the response solution on every read, so a caller which needs
-// one twice holds on to it and calls this instead.
-bool density_matrix_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid,
-                             const double* density_matrix, size_t dim, md_gto_op_t op);
 
 // Whether the evaluations above can run: the GPU is there, and the main thread only queues them. False when they
 // cannot, and what would be evaluated ahead of being asked for should not be asked for.
@@ -3154,10 +3070,6 @@ uint32_t es_normals_of(uint32_t vol_tex);
 // is no scratch volume to run anything over.
 bool density_evaluate_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
                                     const md_attribute_slice_t* slice, md_gto_op_t op);
-
-// The same, over a matrix the caller already holds - see density_matrix_evaluate.
-bool density_matrix_evaluate_to_gpu_volume(ApplicationState* state, const md_grid_t& grid,
-                                           const double* density_matrix, size_t dim, md_gto_op_t op);
 #endif
 
 // Points a representation at an attribute, and starts its colour scale out as fits the values: a

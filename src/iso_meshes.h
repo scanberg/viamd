@@ -27,6 +27,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <memory>
+#include <vector>
 
 struct ApplicationState;
 struct ElectronicStructureRepresentation;
@@ -36,6 +38,7 @@ struct md_gto_iso_field_t;
 struct md_gto_iso_cache_t;
 struct md_attribute_slice_t;
 struct md_system_t;
+struct DensityCache;
 enum class VolumeResolution;
 
 static constexpr uint32_t ISO_MESHES_MAX_SLOTS = 16;
@@ -46,12 +49,18 @@ struct IsoMeshSlot {
     uint32_t sheets = 0;        // MD_GTO_ISO_SHEET_*
 };
 
-// Where a field's atoms are: the system whose attributes it is made of, and the positions (bohr) of its basis atoms
+// Where a field's atoms are: the system whose attributes it is made of, and the positions (bohr) of its basis atoms.
+// density_tiles: a density of more products than DENSITY_FIELD_PRODUCTS_MAX (density_cache.h) is made a field of its
+// tiles, density_cache's, which only the GPU extracts (there is a device): neither the host nor the device then holds
+// its products.
 struct IsoFieldGeometry {
     const md_system_t* sys = nullptr;
     const md_float3_t* atom_xyz = nullptr;
     size_t num_atoms = 0;
+    DensityCache* density_cache = nullptr;
+    bool density_tiles = false;
 };
+
 
 struct IsoMeshes {
     isomesh::Mesh mesh = {};
@@ -80,6 +89,7 @@ struct IsoMeshes {
     // Kept between extractions of the same fields
     uint64_t fields_key = 0;
     void*    gpu_set = nullptr;     // md_gto_iso_gpu_set_t
+    std::vector<std::shared_ptr<const void>> gpu_set_keep;    // what its fields' hints point at (iso_field_hold), while it lives
     void*    set_build = nullptr;   // the set being made on a worker thread (of these fields, or of the ones before)
     uint64_t set_failed_key = 0;    // the fields no set could be made of: extracted on the CPU
     struct Cache {
@@ -105,6 +115,11 @@ bool     iso_meshes_current(const IsoMeshes* m, uint64_t slots_key);
 // A field no longer used: destroyed now, or when the pool task that reads it ends
 void iso_field_release(md_gto_iso_field_t* field);
 
+// What the field's hint on the device points at (md_gto_iso_field_set_gpu_dmat: a density's tiles, which a set of it
+// reads in place), held by every set made of the field for as long as that set lives, and by the field until it goes.
+// Main thread.
+void iso_field_hold(const md_gto_iso_field_t* field, std::shared_ptr<const void> keep);
+
 // Frees what the pool tasks that are no longer wanted left behind, once they end: once a frame, whether or not any
 // meshes are drawn (a representation's field let go of in the volume rendering mode is held until then).
 void iso_meshes_collect();
@@ -119,8 +134,11 @@ double iso_meshes_cell_size(VolumeResolution resolution);
 
 // Fields at the atoms of the current frame. NULL on failure. Free with iso_field_release once given to meshes.
 md_gto_iso_field_t* iso_field_create_orbital(const ApplicationState* state, md_str_t coefficient_path, const md_attribute_slice_t* slice);
-md_gto_iso_field_t* iso_field_create_density(const ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice);
-md_gto_iso_field_t* iso_field_create_density_matrix(const ApplicationState* state, const double* density_matrix, size_t dim);
+// A density from the factors it is the sum of (md_qm_density_factors): an SCF density's orbitals (slice NULL), an
+// excited state's attachment, detachment or difference factors (slice its state); of more than
+// DENSITY_FIELD_PRODUCTS_MAX of them, where there is a device, from its tiles (IsoFieldGeometry.density_tiles), which
+// the field holds. Main thread.
+md_gto_iso_field_t* iso_field_create_density(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice);
 // At a geometry the caller gives (a worker thread's copy of the positions, say), from data the caller holds: an
 // orbital from its AO coefficients, a density as a sum of orbital products (md_gto_iso_field_create_products:
 // right NULL for squares). Safe on any thread while g.sys lives.
