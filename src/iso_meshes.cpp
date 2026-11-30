@@ -125,7 +125,7 @@ md_gto_iso_field_t* iso_field_create_products(const IsoFieldGeometry& g, const d
 // needs as long as it lives: neither the factors nor a copy of them are held (a protein of 100k AOs: 16 GB of its
 // occupied orbitals, twice). NULL when the system does not publish them, or the density is zero.
 static md_gto_iso_field_t* field_create_density(const IsoFieldGeometry& g, md_str_t density_path, const md_attribute_slice_t* slice,
-                                                std::shared_ptr<const DensityTiles>* out_tiles) {
+                                                std::shared_ptr<const void>* out_tiles) {
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
     FieldContext ctx;
@@ -164,7 +164,7 @@ static bool density_tiles_allowed(const ApplicationState* state) {
 #endif
 }
 
-static void field_tiles_add(const md_gto_iso_field_t* f, std::shared_ptr<const DensityTiles> tiles);
+static void field_tiles_add(const md_gto_iso_field_t* f, std::shared_ptr<const void> tiles);
 
 md_gto_iso_field_t* iso_field_create_density(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice) {
     md_temp_scope_t temp = md_temp_begin();
@@ -172,7 +172,7 @@ md_gto_iso_field_t* iso_field_create_density(ApplicationState* state, md_str_t d
     IsoFieldGeometry g = current_geometry(temp, state);
     g.density_cache = density_cache_of(state);
     g.density_tiles = density_tiles_allowed(state);
-    std::shared_ptr<const DensityTiles> tiles;
+    std::shared_ptr<const void> tiles;
     md_gto_iso_field_t* f = field_create_density(g, density_path, slice, &tiles);
     if (f && tiles) field_tiles_add(f, std::move(tiles));
     return f;
@@ -233,7 +233,7 @@ struct IsoBuild {
     // Field
     FieldRef spec = {};
     md_gto_iso_field_t* field = nullptr;
-    std::shared_ptr<const DensityTiles> tiles;  // what a field of a density's tiles reads (field_create_density)
+    std::shared_ptr<const void> tiles;      // what a field of densities' tiles reads (field_create_density, LOL and ELF of tiles)
     // Set
     const md_gto_iso_field_t* fields[ISO_MESHES_MAX_SLOTS] = {};
     uint32_t  num_fields = 0;
@@ -280,9 +280,9 @@ static void field_keep_remove(const md_gto_iso_field_t* f) {
 
 // The host's tiles of the fields made of them (md_gto_iso_field_create_dmat), which they read for as long as they live:
 // main thread
-static std::vector<std::pair<const md_gto_iso_field_t*, std::shared_ptr<const DensityTiles>>> g_field_tiles;
+static std::vector<std::pair<const md_gto_iso_field_t*, std::shared_ptr<const void>>> g_field_tiles;
 
-static void field_tiles_add(const md_gto_iso_field_t* f, std::shared_ptr<const DensityTiles> tiles) {
+static void field_tiles_add(const md_gto_iso_field_t* f, std::shared_ptr<const void> tiles) {
     if (f && tiles) g_field_tiles.push_back({f, std::move(tiles)});
 }
 
@@ -302,7 +302,7 @@ static uint32_t  g_num_builds = 0;
 static md_gto_iso_field_t* g_dead_fields[256];   // let go of while a set of them was being made
 static uint32_t  g_num_dead = 0;
 
-static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef& spec, std::shared_ptr<const DensityTiles>* out_tiles);
+static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef& spec, std::shared_ptr<const void>* out_tiles);
 
 // Fields over a basis of their own rather than the system's (the GOSTSHYP wall's, on its tesserae): the basis a set
 // of one is made over on the device. Made by pool tasks, looked up by them: under a lock.
@@ -950,6 +950,30 @@ static FieldRef field_spec_of(const ElectronicStructureRepresentation& es) {
 // the volume takes them without)
 static constexpr double LOCALIZATION_MESH_RHO_MIN = 1.0e-6;
 
+// The densities LOL and ELF are made of: the total for a closed shell, else alpha and beta. Their count, 0 where a
+// spin has no electrons (then of products: a composite of tiles takes both spins' densities).
+static int localization_paths(md_str_t out[2], const md_system_t& sys) {
+    if (md_qm_density_spins_closed(&sys)) {
+        out[0] = es_path::total_density;
+        return md_qm_density_factor_count(&sys, out[0], nullptr, nullptr) ? 1 : 0;
+    }
+    out[0] = es_path::alpha_density;
+    out[1] = es_path::beta_density;
+    return md_qm_density_factor_count(&sys, out[0], nullptr, nullptr) && md_qm_density_factor_count(&sys, out[1], nullptr, nullptr) ? 2 : 0;
+}
+
+// Whether LOL or ELF is made of its densities' tiles (md_gto_iso_field_create_lol, _elf with tau NULL), evaluated in
+// the D form on the GPU: where there is a device (allowed) and the products' composite would not fit the GPU's
+// factored kernels (DENSITY_FIELD_PRODUCTS_MAX functions: six an orbital for ELF, four for LOL), which the CPU would
+// then take
+static bool localization_of_tiles(const md_system_t& sys, bool elf, bool allowed) {
+    md_str_t paths[2];
+    const int ns = allowed ? localization_paths(paths, sys) : 0;
+    size_t n = 0;
+    for (int s = 0; s < ns; ++s) n += md_qm_density_factor_count(&sys, paths[s], nullptr, nullptr);
+    return ns > 0 && n * (elf ? 6u : 4u) > DENSITY_FIELD_PRODUCTS_MAX;
+}
+
 // A field of the GOSTSHYP wall: an orbital over its tesserae (gostshyp_wall_orbital), placed where g's atoms are,
 // which are the QM atoms the cavity is of
 static md_gto_iso_field_t* field_create_gostshyp(const IsoFieldGeometry& g, GostshypField which) {
@@ -971,7 +995,7 @@ static md_gto_iso_field_t* field_create_gostshyp(const IsoFieldGeometry& g, Gost
 
 // The field of a representation at the positions of g. Reads only the system's attributes and g: a pool task
 // makes it (IsoBuild).
-static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef& es, std::shared_ptr<const DensityTiles>* out_tiles) {
+static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef& es, std::shared_ptr<const void>* out_tiles) {
     switch (es.source) {
     case ElectronicStructureSource::MolecularOrbital: {
         const md_str_t path = (es.spin == ElectronicStructureSpin::Beta) ? es_path::beta_coefficient : es_path::alpha_coefficient;
@@ -996,14 +1020,40 @@ static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef&
     }
     case ElectronicStructureSource::ElectronLocalization:
     case ElectronicStructureSource::LocalizedOrbitalLocator: {
+        const bool elf = es.source == ElectronicStructureSource::ElectronLocalization;
+        md_allocator_i* heap = md_get_heap_allocator();
+        if (out_tiles && g.density_cache && localization_of_tiles(*g.sys, elf, g.density_tiles)) {
+            // of each spin's tiles, the cache's (held in out_tiles while the field lives): no orbitals held
+            md_temp_scope_t temp = md_temp_begin();
+            MD_DEFER { md_temp_end(temp); };
+            FieldContext ctx;
+            if (!field_context(&ctx, temp, g)) return nullptr;
+            md_str_t paths[2];
+            const int ns = localization_paths(paths, *g.sys);
+            std::shared_ptr<const DensityTiles> t[2];
+            md_gto_iso_field_t* rho[2] = {};
+            bool ok = true;
+            for (int s = 0; s < ns && ok; ++s) {
+                t[s] = density_cache_tiles(g.density_cache, *g.sys, paths[s], nullptr, &ctx.basis, (const float*)ctx.atom_xyz, sizeof(md_float3_t));
+                rho[s] = t[s] ? md_gto_iso_field_create_dmat(&ctx.basis, (const float*)ctx.atom_xyz, sizeof(md_float3_t), &t[s]->dm, true, heap) : nullptr;
+                ok = rho[s] != nullptr;
+            }
+            md_gto_iso_field_t* f = !ok ? nullptr : elf ? md_gto_iso_field_create_elf(rho[0], nullptr, rho[1], nullptr, LOCALIZATION_MESH_RHO_MIN, MD_QM_ELF_D_MIN, heap)
+                                                        : md_gto_iso_field_create_lol(rho[0], nullptr, rho[1], nullptr, LOCALIZATION_MESH_RHO_MIN, heap);
+            if (!f) {
+                for (int s = 0; s < 2; ++s) md_gto_iso_field_destroy(rho[s]);
+                return nullptr;
+            }
+            *out_tiles = std::make_shared<std::pair<std::shared_ptr<const DensityTiles>, std::shared_ptr<const DensityTiles>>>(t[0], t[1]);
+            return f;
+        }
         // made of each spin's density and kinetic energy density, which it takes; bounded through theirs
         md_gto_iso_field_t *rho[2], *tau[2];
         const int ns = localization_fields_create(rho, tau, *g.sys, g.atom_xyz, g.num_atoms);
         if (!ns) return nullptr;
         md_gto_iso_field_t* rb = ns == 2 ? rho[1] : nullptr;
         md_gto_iso_field_t* tb = ns == 2 ? tau[1] : nullptr;
-        md_allocator_i* heap = md_get_heap_allocator();
-        md_gto_iso_field_t* f = es.source == ElectronicStructureSource::ElectronLocalization ?
+        md_gto_iso_field_t* f = elf ?
             md_gto_iso_field_create_elf(rho[0], tau[0], rb, tb, LOCALIZATION_MESH_RHO_MIN, MD_QM_ELF_D_MIN, heap) :
             md_gto_iso_field_create_lol(rho[0], tau[0], rb, tb, LOCALIZATION_MESH_RHO_MIN, heap);
         if (!f) {
@@ -1056,8 +1106,29 @@ void electronic_structure_mesh_free(ApplicationState* state, ElectronicStructure
 // A density's tiles on the device (density_gpu_tiles_prepare), the copy every GPU path reads, which the set of its
 // field reads in place rather than building tiles of its own: 1 there (into out), 0 being made (begun here), -1 not to
 // be had (no GPU, not such a density)
-static int es_density_tiles(ApplicationState* state, const FieldRef& spec, std::shared_ptr<const DensityGpuTiles>* out) {
+// LOL and ELF of tiles: each spin's (the total for a closed shell: out alone), out_b beta's. 1 when all are there, 0
+// while one is being made, -1 when they are not to be had (nor needed: a field of products)
+static int es_density_tiles(ApplicationState* state, const FieldRef& spec, std::shared_ptr<const DensityGpuTiles>* out,
+                            std::shared_ptr<const DensityGpuTiles>* out_b = nullptr) {
+    if (out_b) out_b->reset();
 #if MD_ENABLE_GPU
+    if (spec.source == ElectronicStructureSource::ElectronLocalization || spec.source == ElectronicStructureSource::LocalizedOrbitalLocator) {
+        const md_system_t& sys = state->mold.sys;
+        md_str_t paths[2];
+        const int ns = localization_of_tiles(sys, spec.source == ElectronicStructureSource::ElectronLocalization, density_tiles_allowed(state)) ?
+                       localization_paths(paths, sys) : 0;
+        if (ns == 0) {
+            if (out) out->reset();
+            return -1;
+        }
+        std::shared_ptr<const DensityGpuTiles>* outs[2] = { out, out_b };
+        int r = 1;
+        for (int s = 0; s < ns; ++s) {
+            const int rs = density_gpu_tiles_prepare(state, paths[s], nullptr, outs[s]);
+            r = rs < 0 ? -1 : (r < 0 ? -1 : MD_MIN(r, rs));
+        }
+        return r;
+    }
     if (spec.source == ElectronicStructureSource::ElectronDensity) return density_gpu_tiles_prepare(state, es_electron_density_path(spec.spin), nullptr, out);
     if (spec.source == ElectronicStructureSource::TransitionDensity) {
         const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)spec.excited_state_idx);
@@ -1106,10 +1177,10 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
     const FieldRef spec = field_spec_of(es);
     const bool shown_is_wanted = em.field && field_spec_equal(em.field_spec, spec);
     // a density's field not before its tiles on the device are there, which its set reads (or are not to be had)
-    std::shared_ptr<const DensityGpuTiles> field_tiles;
+    std::shared_ptr<const DensityGpuTiles> field_tiles, field_tiles_b;
     if (em.field_build && !build_running(em.field_build) &&
         !(build_made(em.field_build) && field_spec_equal(em.field_build->spec, spec) && shown_is_wanted && iso_meshes_busy(&em.meshes)) &&
-        !(build_made(em.field_build) && es_density_tiles(state, em.field_build->spec, &field_tiles) == 0)) {
+        !(build_made(em.field_build) && es_density_tiles(state, em.field_build->spec, &field_tiles, &field_tiles_b) == 0)) {
         IsoBuild* b = em.field_build;
         em.field_build = nullptr;
         build_remove(b);
@@ -1130,8 +1201,16 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
             em.field_failed = em.field == nullptr;
 #if MD_ENABLE_GPU
             if (em.field && field_tiles) {
-                md_gto_iso_field_set_gpu_dmat(em.field, field_tiles->dm);
-                iso_field_hold(em.field, field_tiles);
+                if (md_gto_iso_field_t* ra = md_gto_iso_field_composite_density(em.field, 0)) {
+                    // LOL or ELF of tiles: its densities' (a set of them needs them)
+                    md_gto_iso_field_set_gpu_dmat(ra, field_tiles->dm);
+                    md_gto_iso_field_t* rb = md_gto_iso_field_composite_density(em.field, 1);
+                    if (rb && field_tiles_b) md_gto_iso_field_set_gpu_dmat(rb, field_tiles_b->dm);
+                    iso_field_hold(em.field, std::make_shared<std::pair<std::shared_ptr<const DensityGpuTiles>, std::shared_ptr<const DensityGpuTiles>>>(field_tiles, field_tiles_b));
+                } else {
+                    md_gto_iso_field_set_gpu_dmat(em.field, field_tiles->dm);
+                    iso_field_hold(em.field, field_tiles);
+                }
             }
 #endif
             if (em.field_failed) {
