@@ -43,6 +43,8 @@ static const EsField es_fields[] = {
       "The potential whose matrix is the GOSTSHYP Fock matrix contribution V^GOST: what the electrons feel, Σ_j p_j G~_j(r) (1 + 2 ω_j λ_j n_j·(r - r_j)), n_j the outward normal, λ_j = g~_j / f~_j the decay length. The second term comes of the amplitudes depending on the density; to first order each Gaussian moved outward by its decay length. Higher than the model potential outside the cavity's surface, lower inside, and negative a little way in." },
     { "es/gostshyp/energy_density", "Energy Density", ElectronicStructureSource::GostshypEnergyDensity, "pressure cavity wall energy",
       "The GOSTSHYP energy per volume, ρ(r) Σ_j G_j(r): the electron density times the model potential. Where the GOSTSHYP energy is; its integral over space is E^GOST = Σ_j p_j g~_j, the cavity's GOSTSHYP Energy." },
+    { "es/cpcm/potential", "Reaction Potential", ElectronicStructureSource::CpcmPotential, "cpcm solvent continuum pcm reaction field surface charge",
+      "The electrostatic potential of the C-PCM surface charges: the reaction field of the polarized solvent, φ(r) = Σ_j q_j erf(ζ_j |r - r_j|) / |r - r_j|, each tessera's charge q_j smeared as a Gaussian. What the molecule's electrons feel of the solvent (their energy in it is -φ); in the units of the electrostatic potential, and of the sign opposite to it where the molecule's own potential is strongest. Smooth inside the cavity, where the density is." },
 };
 
 struct GroupLabel {
@@ -53,6 +55,7 @@ struct GroupLabel {
 static const GroupLabel group_labels[] = {
     { "es",                  "Electronic Structure" },
     { "es/gostshyp",         "GOSTSHYP" },
+    { "es/cpcm",             "C-PCM" },
 };
 
 md_str_t field_group_label(md_str_t group) {

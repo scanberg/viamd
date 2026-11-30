@@ -2055,6 +2055,18 @@ done:
         snprintf(rep->name, sizeof(rep->name), "field");
         rep->enabled = nc == 0;
         electronic_structure_select_available_source(&rep->electronic_structure, state->mold.sys);
+        // A run in a continuum solvent: its electron density, coloured by the potential of the solvent's surface charges
+        // (the reaction field the electrons are in)
+        ElectronicStructureRepresentation& es = rep->electronic_structure;
+        const ElectronicStructureSourceFlags mask = es_source_mask(state->mold.sys);
+        if (electronic_structure_source_supported(mask, ElectronicStructureSource::ElectronDensity) &&
+            surface_field_available(SurfaceFieldKind::CpcmPotential, state->mold.sys)) {
+            es.shown.source = ElectronicStructureSource::ElectronDensity;
+            electronic_structure_set_source_defaults(&es);
+            es.coloring   = SurfaceColoring::Field;
+            es.field_kind = SurfaceFieldKind::CpcmPotential;
+            es.field_map  = surface_field_default_scale(SurfaceFieldKind::CpcmPotential);
+        }
 
 
 		// ONE representation, for the ground state moment. A group each meant a VeloxChem file with
@@ -2128,7 +2140,7 @@ static const char* const surface_coloring_names[]    = { "Uniform", "AtomColors"
 static const char* const surface_field_kind_names[]  = { "EmbeddingPotential", "ElectrostaticPotential", "AverageLocalIonizationEnergy",
                                                          "LocalElectronAttachmentEnergy", "DensityScaleLength", "GostshypWallPotential",
                                                          "GostshypEffectivePotential", "GostshypEnergyDensity", "ElectronDensity",
-                                                         "ElectronLocalization", "LocalizedOrbitalLocator" };
+                                                         "ElectronLocalization", "LocalizedOrbitalLocator", "CpcmPotential" };
 static const char* const es_legacy_surface_names[]   = { "Other", "Own" };   // of older workspaces
 static const char* const iso_rendering_names[]       = { "Raycast", "Mesh" };
 static const char* const glyph_shape_names[]         = { "Cylinder", "Sphere" };

@@ -187,6 +187,7 @@ enum class ElectronicStructureSource {
     GostshypWallPotential,      // of the GOSTSHYP wall of a run under pressure (gostshyp.h)
     GostshypEffectivePotential,
     GostshypEnergyDensity,
+    CpcmPotential,              // of the C-PCM surface charges of a run in a continuum solvent (surface_field.h)
     Count
 };
 
@@ -348,6 +349,7 @@ inline const char* electronic_structure_source_str[(int)ElectronicStructureSourc
     "GOSTSHYP Model Potential",
     "GOSTSHYP Fock Contribution",
     "GOSTSHYP Energy Density",
+    "C-PCM Potential",
 };
 
 // The kind of surface field a source is evaluated as (surface_field.h): Count for those evaluated of orbitals and
@@ -365,6 +367,7 @@ static inline SurfaceFieldKind electronic_structure_source_field_kind(Electronic
     case ElectronicStructureSource::GostshypWallPotential:         return SurfaceFieldKind::GostshypWallPotential;
     case ElectronicStructureSource::GostshypEffectivePotential:    return SurfaceFieldKind::GostshypEffectivePotential;
     case ElectronicStructureSource::GostshypEnergyDensity:         return SurfaceFieldKind::GostshypEnergyDensity;
+    case ElectronicStructureSource::CpcmPotential:                 return SurfaceFieldKind::CpcmPotential;
     default:                                                       return SurfaceFieldKind::Count;
     }
 }
@@ -403,6 +406,7 @@ enum ElectronicStructureSourceFlag_ : uint32_t {
     ElectronicStructureSourceFlag_GostshypWallPotential     = 1u << (int)ElectronicStructureSource::GostshypWallPotential,
     ElectronicStructureSourceFlag_GostshypEffectivePotential= 1u << (int)ElectronicStructureSource::GostshypEffectivePotential,
     ElectronicStructureSourceFlag_GostshypEnergyDensity     = 1u << (int)ElectronicStructureSource::GostshypEnergyDensity,
+    ElectronicStructureSourceFlag_CpcmPotential             = 1u << (int)ElectronicStructureSource::CpcmPotential,
 };
 
 typedef uint32_t ElectronicStructureSourceFlags;

@@ -124,6 +124,14 @@ enum class SurfaceFieldKind {
     // GPU by its own kernel (viamd.cpp); this is what colours a surface, and the volume without that kernel.
     ElectronLocalization,
     LocalizedOrbitalLocator,
+
+    // The potential of the C-PCM surface charges of a run in a continuum solvent: the reaction field of the polarized
+    // solvent, phi(r) = sum_j q_j erf(zeta_j |r - r_j|) / |r - r_j|, each tessera's charge a Gaussian of exponent zeta_j^2
+    // (md_vlx publishes them, vlx/scf/cpcm/tessera/*), placed rigidly on the QM atoms as they are. What the molecule's
+    // electrons feel of the solvent (their energy in it -phi), mapped onto an isodensity surface as the electrostatic
+    // potential is, in its units; inside the cavity smooth and of the sign opposite to the molecule's own potential
+    // where that is strongest. Evaluated as the ESP is, by md_gto_int: exact, on the GPU where there is one.
+    CpcmPotential,
     Count
 };
 
