@@ -406,9 +406,18 @@ static void draw_coordinate_system_widget_window(ViewTransform* target, const Vi
 
 static void draw_debug_window(ApplicationState* state);
 static void draw_profiler_window(ApplicationState* state);
+
+// The view turned about its up axis through what it looks at (deg degrees, right-handed about up)
+static void view_spin(ViewTransform* t, float deg) {
+    const md_float3_t pivot = t->position - t->orientation * md_float3_set(0, 0, t->distance);
+    const md_float3_t up    = t->orientation * md_float3_set(0, 1, 0);
+    t->orientation = md_quat_normalize(md_quat_axis_angle(up, (float)MD_DEG_TO_RAD(deg)) * t->orientation);
+    t->position    = pivot + t->orientation * md_float3_set(0, 0, t->distance);
+}
 static bool profiler_gpu_timing = true;     // the GPU's times in the profiler, while its window is open
-static int  profiler_occlusion  = RenderOcclusion_Auto;   // md_render's switches, for measuring (md_render_bridge_debug)
+static bool profiler_occlusion  = true;     // md_render's switches, for measuring (md_render_bridge_debug)
 static bool profiler_compute_raster = true;
+static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
 // viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
 // viamd closed. The same measurement each time: no .ini read or written, no vsync, no lazy rendering, the render scale
@@ -422,8 +431,9 @@ struct Bench {
     int         warmup = 200;              // frames drawn once all is loaded, before the measurement
     int         frames = 600;              // frames measured, one average
     double      timeout_s = 600.0;         // for the loading
-    int         occlusion = RenderOcclusion_Auto;   // md_render's switches (md_render_bridge_debug)
+    bool        occlusion = true;          // md_render's switches (md_render_bridge_debug)
     bool        compute_raster = true;
+    float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
     int         taa = -1;
@@ -1012,6 +1022,8 @@ int main(int argc, char** argv) {
 
         draw_context_popup(&state, state.context_menu_hit);
 
+        // For measuring in motion (the Profiler's, the bench's): the same turn every frame, whatever the frame's time
+        if (const float spin = bench.on ? bench.spin : profiler_spin; spin != 0.0f) view_spin(&state.view.target, spin);
         camera_animate(&state.view.camera, state.view.target, state.app.timing.delta_s);
 
         ImGuiWindow* win = ImGui::GetCurrentContext()->HoveredWindow;
@@ -5482,6 +5494,9 @@ static void profiler_export_info(md_str_writer_t* sw, const ApplicationState* st
     if (bench.on) {
         md_str_writer_fmt(sw, "bench: %s, %d frames after %d of warm-up\n", bench.workspace, bench.frames, bench.warmup);
     }
+    const float spin = bench.on ? bench.spin : profiler_spin;
+    if (spin != 0.0f) md_str_writer_fmt(sw, "view: spinning %.2f degrees a frame\n", spin);
+    else              md_str_writer_fmt(sw, "view: as the user moves it\n");
     md_render_bridge_debug_text(state, sw, true, true);
 }
 
@@ -5520,7 +5535,8 @@ static void bench_usage() {
         "  --warmup <n>             frames before the measurement (200)\n"
         "  --frames <n>             frames measured (600)\n"
         "  --timeout <s>            for the loading (600)\n"
-        "  --occlusion auto|always|off, --compute-raster on|off   md_render's switches (auto, on)\n"
+        "  --occlusion on|off, --compute-raster on|off   md_render's switches (on, on)\n"
+        "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
 }
@@ -5548,10 +5564,8 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--warmup") == 0)         { ok = ok && sscanf(v, "%d", &b->warmup) == 1 && b->warmup >= 0; }
         else if (strcmp(a, "--frames") == 0)         { ok = ok && sscanf(v, "%d", &b->frames) == 1 && b->frames > 0; }
         else if (strcmp(a, "--timeout") == 0)        { ok = ok && sscanf(v, "%lf", &b->timeout_s) == 1; }
-        else if (strcmp(a, "--occlusion") == 0) {
-            ok = ok && (strcmp(v, "auto") == 0 || strcmp(v, "always") == 0 || strcmp(v, "off") == 0);
-            if (ok) b->occlusion = strcmp(v, "auto") == 0 ? RenderOcclusion_Auto : strcmp(v, "always") == 0 ? RenderOcclusion_Always : RenderOcclusion_Off;
-        }
+        else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
+        else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
         else if (strcmp(a, "--ao") == 0) {
             ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);
@@ -5674,13 +5688,17 @@ static void draw_profiler_window(ApplicationState* data) {
 
         // md_render's switches, for measuring; what its latest raster did, and what the driver says of the kernels
         if (ImGui::CollapsingHeader("Renderer")) {
-            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
-            ImGui::Combo("Occlusion culling", &profiler_occlusion, "Auto (md_render's measure)\0Always\0Off\0");
-            ImGui::SetItemTooltip("Auto: md_render turns it off for 60 rasters when a raster that tested it culled few elements");
+            ImGui::Checkbox("Occlusion culling", &profiler_occlusion);
+            ImGui::SetItemTooltip("Elements and their clusters hidden behind what was drawn not drawn: tested against the previous "
+                                  "raster's depth, then what that culled against this raster's");
             ImGui::Checkbox("Compute raster", &profiler_compute_raster);
             ImGui::SetItemTooltip("Elements up to 6 pixels across rasterised in a compute kernel and copied into the raster's "
                                   "targets at the start of each raster pass; off: all in hardware");
             md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::SliderFloat("Spin", &profiler_spin, 0.0f, 2.0f, profiler_spin > 0.0f ? "%.2f deg a frame" : "off");
+            ImGui::SetItemTooltip("The view turned about its up axis through what it looks at, the same angle every frame: "
+                                  "measurements in motion that repeat (the CSV says the angle)");
             md_temp_scope_t temp = md_temp_begin();
             md_str_writer_t text = md_str_writer_create(md_temp_allocator(temp));
             md_render_bridge_debug_text(data, &text, true, false);

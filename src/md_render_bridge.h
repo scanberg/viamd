@@ -75,11 +75,9 @@ md_gpu_texture_t md_render_bridge_image(const ApplicationState* state);
 bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32_t width, uint32_t height);
 
 // ---- Diagnostics (the Profiler's) ---------------------------------------------------------------------------------
-// md_render's switches (md_render_debug.h) for measuring: occlusion culling by md_render's own measure of whether it
-// pays (0), always (1) or never (2); the compute raster of the elements a few pixels across on or off. The main view
-// rasterises again when they change.
-enum { RenderOcclusion_Auto = 0, RenderOcclusion_Always = 1, RenderOcclusion_Off = 2 };
-void md_render_bridge_debug(ApplicationState* state, int occlusion, bool compute_raster);
+// md_render's switches (md_render_debug.h) for measuring: occlusion culling on or off; the compute raster of the
+// elements a few pixels across on or off. The main view rasterises again when they change.
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster);
 // A line each into w: with raster, the switches and what md_render's latest completed raster of the main view did with
 // the elements; with kernels, what the driver reports of each kernel and raster pipeline of md_render, md_compose and
 // md_post (registers, ...: where it reports anything, as it names them)
