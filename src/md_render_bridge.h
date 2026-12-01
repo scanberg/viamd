@@ -76,8 +76,9 @@ bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32
 
 // ---- Diagnostics (the Profiler's) ---------------------------------------------------------------------------------
 // md_render's switches (md_render_debug.h) for measuring: occlusion culling on or off; the compute raster of the
-// elements a few pixels across on or off. The main view rasterises again when they change.
-void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster);
+// elements a few pixels across on or off; their prefilter (supersampled against the elements about them) on or off.
+// The main view rasterises again when they change.
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, bool prefilter);
 // A line each into w: with raster, the switches and what md_render's latest completed raster of the main view did with
 // the elements; with kernels, what the driver reports of each kernel and raster pipeline of md_render, md_compose and
 // md_post (registers, ...: where it reports anything, as it names them)

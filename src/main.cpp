@@ -417,6 +417,7 @@ static void view_spin(ViewTransform* t, float deg) {
 static bool profiler_gpu_timing = true;     // the GPU's times in the profiler, while its window is open
 static bool profiler_occlusion  = true;     // md_render's switches, for measuring (md_render_bridge_debug)
 static bool profiler_compute_raster = true;
+static bool profiler_prefilter = true;
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
 // viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
@@ -433,6 +434,7 @@ struct Bench {
     double      timeout_s = 600.0;         // for the loading
     bool        occlusion = true;          // md_render's switches (md_render_bridge_debug)
     bool        compute_raster = true;
+    bool        prefilter = true;
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
@@ -848,7 +850,7 @@ int main(int argc, char** argv) {
         // The frame for the profiler, in sections: the start (events, ImGui's new frame, files, components' frame
         // ticks), the windows, the main viewport's input, the update of the state, its upload, the rendering
         profiler::set_gpu(bench.on || (state.show_profiler_window && profiler_gpu_timing));
-        if (bench.on) md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster);
+        if (bench.on) md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.prefilter);
         profiler::frame_begin();
         PUSH_GPU_SECTION("Start");
         application::update(&state.app);
@@ -5535,7 +5537,7 @@ static void bench_usage() {
         "  --warmup <n>             frames before the measurement (200)\n"
         "  --frames <n>             frames measured (600)\n"
         "  --timeout <s>            for the loading (600)\n"
-        "  --occlusion on|off, --compute-raster on|off   md_render's switches (on, on)\n"
+        "  --occlusion on|off, --compute-raster on|off, --prefilter on|off   md_render's switches (on, on, on)\n"
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
@@ -5567,6 +5569,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
         else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
+        else if (strcmp(a, "--prefilter") == 0)      { ok = ok && bench_on_off(v, &x); b->prefilter = x != 0; }
         else if (strcmp(a, "--ao") == 0) {
             ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);
             if (ok) b->ao = strcmp(v, "off") == 0 ? 0 : strcmp(v, "performance") == 0 ? 1 : 2;
@@ -5692,9 +5695,12 @@ static void draw_profiler_window(ApplicationState* data) {
             ImGui::SetItemTooltip("Elements and their clusters hidden behind what was drawn not drawn: tested against the previous "
                                   "raster's depth, then what that culled against this raster's");
             ImGui::Checkbox("Compute raster", &profiler_compute_raster);
-            ImGui::SetItemTooltip("Elements up to 6 pixels across rasterised in a compute kernel and copied into the raster's "
+            ImGui::SetItemTooltip("Elements up to 3 pixels across rasterised in a compute kernel and copied into the raster's "
                                   "targets at the start of each raster pass; off: all in hardware");
-            md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster);
+            ImGui::Checkbox("Prefilter", &profiler_prefilter);
+            ImGui::SetItemTooltip("The compute raster's pixels supersampled (8 points) against the elements their 3 x 3 pixels "
+                                  "hold, for colour and normal; off: each pixel its nearest element's at its centre");
+            md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster, profiler_prefilter);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderFloat("Spin", &profiler_spin, 0.0f, 2.0f, profiler_spin > 0.0f ? "%.2f deg a frame" : "off");
             ImGui::SetItemTooltip("The view turned about its up axis through what it looks at, the same angle every frame: "

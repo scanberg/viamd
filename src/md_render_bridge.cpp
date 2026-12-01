@@ -144,6 +144,7 @@ struct MdRenderBridge {
     bool      still = true;         // md_render did not rasterise this frame: nothing moved
     // The Profiler's switches (md_render_bridge_debug) as set, and md_render's counts of the latest completed raster
     bool      dbg_occlusion = true;
+    bool      dbg_prefilter = true;
     bool      dbg_compute = true;
     md_render_stats_t stats = {};
     bool      has_stats = false;
@@ -1876,22 +1877,25 @@ bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32
 
 // ---- Diagnostics --------------------------------------------------------------------------------------------------
 
-void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster) {
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, bool prefilter) {
     MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok || !b->view) return;
-    if (occlusion == b->dbg_occlusion && compute_raster == b->dbg_compute) return;
+    if (occlusion == b->dbg_occlusion && compute_raster == b->dbg_compute && prefilter == b->dbg_prefilter) return;
     uint32_t options = 0;
     if (!occlusion)      options |= MD_RENDER_DEBUG_NO_OCCLUSION;
     if (!compute_raster) options |= MD_RENDER_DEBUG_NO_COMPUTE_RASTER;
+    if (!prefilter)      options |= MD_RENDER_DEBUG_NO_PREFILTER;
     md_render_debug_view(b->view, options, 0.0f);
     b->dbg_occlusion = occlusion;
     b->dbg_compute   = compute_raster;
+    b->dbg_prefilter = prefilter;
 }
 
 void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t* w, bool raster, bool kernels) {
     const MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok) return;
-    if (raster) md_str_writer_fmt(w, "md_render: occlusion %s, compute raster %s\n", b->dbg_occlusion ? "on" : "off", b->dbg_compute ? "on" : "off");
+    if (raster) md_str_writer_fmt(w, "md_render: occlusion %s, compute raster %s, prefilter %s\n", b->dbg_occlusion ? "on" : "off",
+                                  b->dbg_compute ? "on" : "off", b->dbg_prefilter ? "on" : "off");
     if (raster && b->has_stats) {
         const md_render_stats_t& s = b->stats;
         md_str_writer_fmt(w, "md_render raster %u: elements %llu; drawn in hardware %u + %u, in compute %u + %u (phase 1 + 2); "
