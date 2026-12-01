@@ -145,6 +145,7 @@ struct MdRenderBridge {
     // The Profiler's switches (md_render_bridge_debug) as set, and md_render's counts of the latest completed raster
     bool      dbg_occlusion = true;
     bool      dbg_prefilter = true;
+    float     lod_atom_px   = 0.0f;         // md_render_bridge_lod
     bool      dbg_compute = true;
     md_render_stats_t stats = {};
     bool      has_stats = false;
@@ -627,6 +628,12 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
     case RepresentationType::SpaceFill:
         mr->type = MD_RENDER_MOL_REP_SPACEFILL;
         mr->params.spacefill.radius_scale = rep.sphere_fallback ? 1.0f : rep.scale.x;
+        if (b->lod_atom_px > 0.0f) {
+            // px/A where an atom of 1.7 A (at the scale) is lod_atom_px across, and 1.5 times that, where they begin to go
+            const float end = b->lod_atom_px / (2.0f * 1.7f * MD_MAX(mr->params.spacefill.radius_scale, 1e-3f));
+            mr->params.spacefill.residues[0] = 1.5f * end;
+            mr->params.spacefill.residues[1] = end;
+        }
         return true;
     case RepresentationType::Licorice:
         mr->type = MD_RENDER_MOL_REP_LICORICE;
@@ -1891,11 +1898,20 @@ void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool comput
     b->dbg_prefilter = prefilter;
 }
 
+void md_render_bridge_lod(ApplicationState* state, float atom_px) {
+    MdRenderBridge* b = state->md_render_bridge;
+    if (b) b->lod_atom_px = MD_MAX(atom_px, 0.0f);
+}
+
 void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t* w, bool raster, bool kernels) {
     const MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok) return;
     if (raster) md_str_writer_fmt(w, "md_render: occlusion %s, compute raster %s, prefilter %s\n", b->dbg_occlusion ? "on" : "off",
                                   b->dbg_compute ? "on" : "off", b->dbg_prefilter ? "on" : "off");
+    if (raster) {
+        if (b->lod_atom_px > 0.0f) md_str_writer_fmt(w, "md_render: spacefill's residue spheres where its atoms would be under %.1f px\n", b->lod_atom_px);
+        else                       md_str_writer_fmt(w, "md_render: spacefill's residue spheres off\n");
+    }
     if (raster && b->has_stats) {
         const md_render_stats_t& s = b->stats;
         md_str_writer_fmt(w, "md_render raster %u: elements %llu; drawn in hardware %u + %u, in compute %u + %u (phase 1 + 2); "

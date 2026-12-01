@@ -79,6 +79,10 @@ bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32
 // elements a few pixels across on or off; their prefilter (supersampled against the elements about them) on or off.
 // The main view rasterises again when they change.
 void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, bool prefilter);
+// Spacefill's far level of detail (md_render_mol's residues): where its atoms would be fewer than atom_px pixels across
+// (an atom of 1.7 A at the representation's scale), each residue a sphere of their volume instead, handing over residue
+// by residue as they shrink from 1.5 atom_px to atom_px. 0: atoms throughout.
+void md_render_bridge_lod(ApplicationState* state, float atom_px);
 // A line each into w: with raster, the switches and what md_render's latest completed raster of the main view did with
 // the elements; with kernels, what the driver reports of each kernel and raster pipeline of md_render, md_compose and
 // md_post (registers, ...: where it reports anything, as it names them)
