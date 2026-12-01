@@ -1822,7 +1822,7 @@ void init_system_data(ApplicationState* data) {
 
         // Calculate a default view transform to use later as a reset target
         ViewTransform default_view = {};
-        reset_view(&default_view, data->mold.state, (const md_bitset_t*)nullptr, data->view.camera.fov_y, data->view.region);
+        reset_view(&default_view, data->mold.state, (const md_bitset_t*)nullptr, data->view.camera.fov_y, view_aspect_ratio(*data));
 
         data->view.camera.near_plane = 1.0f;
         data->view.camera.far_plane = 100000.0f;
@@ -1846,15 +1846,21 @@ void init_system_data(ApplicationState* data) {
     // shown: the state a representation of them starts at
     es_nto_ready(data, 0);
 
-    // The SCF density the CPU paths read (the ESP, the critical points: the total density, the alpha one without
-    // it), into the density cache on the task pool while the geometry is shown: the first of them finds it there
-    // rather than reading it then (seconds on a protein). Only for a system with a basis to make a field of it with.
+    // The tiles of the SCF density the CPU paths read (the ESP, the critical points: the total density, the alpha one
+    // without it), built from its orbitals into the density cache on the task pool while the geometry is shown: the
+    // first of them finds them there. Only for a system with a basis to make a field of it with, at its atoms' places now.
     {
         const md_system_t& sys = data->mold.sys;
-        const md_str_t path = md_attributes_find(&sys.attributes, es_path::total_density) ? es_path::total_density : es_path::alpha_density;
+        const md_str_t path = md_qm_density_factors_available(&sys, es_path::total_density) ? es_path::total_density : es_path::alpha_density;
         const bool basis = md_attributes_find(&sys.attributes, MD_STR_LIT("basis/shell/atom_index")) != nullptr &&
                            md_attributes_find(&sys.attributes, MD_STR_LIT("basis/primitive/exponent")) != nullptr;
-        if (basis) density_cache_preload(density_cache_of(data), sys, path);
+        if (basis) {
+            md_temp_scope_t temp = md_temp_begin();
+            size_t num_atoms = 0;
+            const md_float3_t* xyz = basis_atom_positions_extract(&num_atoms, temp, sys, data->mold.state);
+            density_cache_preload(density_cache_of(data), sys, path, xyz, num_atoms);
+            md_temp_end(temp);
+        }
     }
 }
 
@@ -3002,7 +3008,7 @@ void load_workspace(ApplicationState* data, md_str_t filename) {
 
     // The camera flies in: from the whole system to where the workspace looked from. Without a
     // stored camera, both are the whole system (or the assembly shown).
-    reset_view(&data->view.camera, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, data->view.region, &data->mold.sys, data->view.assembly);
+    reset_view(&data->view.camera, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, view_aspect_ratio(*data), &data->mold.sys, data->view.assembly);
     if (data->view.assembly >= 0) {
         // Room to zoom out to all of the assembly
         data->view.trackball_param.max_distance = MD_MAX(data->view.trackball_param.max_distance, data->view.camera.distance * 10.0f);
@@ -3473,7 +3479,7 @@ void atom_attribute_select(AtomAttributeColoring* coloring, md_attribute_id_t ke
 // grows it; a narrower one leaves it alone, because it is scratch and only the maximum matters.
 
 #if MD_ENABLE_GPU
-static bool dmat_build_take(ApplicationState* state, bool wait);
+static void gpu_tiles_free(ApplicationState* state);
 static void localization_gpu_free(ApplicationState* state);
 static bool dpack_build_take(ApplicationState* state, bool wait);
 static bool gpu_density_jobs_cancel(ApplicationState* state, uint32_t vol_tex);
@@ -3496,21 +3502,8 @@ void system_gpu_data_free(ApplicationState* state) {
         state->mold.gpu_atoms = 0;
     }
     state->mold.gpu_atoms_hash = 0;
-    dmat_build_take(state, true);   // what a worker has under way: taken, then freed below
-    if (state->mold.gpu_dmat) {
-        md_gto_gpu_dmat_destroy(state->gpu_stream, state->mold.gpu_dmat);
-        state->mold.gpu_dmat = nullptr;
-    }
-    state->mold.gpu_dmat_key = 0;
-    state->mold.gpu_dmat_failed_key = 0;
-    localization_gpu_free(state);
-    dpack_build_take(state, true);
-    if (state->mold.gpu_dpack) {
-        md_gpu_free(state->gpu_stream, state->mold.gpu_dpack);
-        state->mold.gpu_dpack = 0;
-    }
-    state->mold.gpu_dpack_key = 0;
-    state->mold.gpu_dpack_failed_key = 0;
+    localization_gpu_free(state);   // it holds tiles: before them
+    gpu_tiles_free(state);          // the builds under way waited for; tiles still held go with what holds them
 #else
     (void)state;
 #endif
@@ -3547,9 +3540,8 @@ bool system_gpu_data_update(ApplicationState* state, double cutoff) {
     state->mold.gpu_atoms = md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_DEVICE, md_gto_gpu_atom_buffer_size(num_atoms)).gpu;
     state->mold.gpu_atoms_hash = 0;
 
-    // Density coefficients are the larger of the two packings, so one size covers both the density
-    // and the MO evaluation paths.
-    const size_t coeff_size = md_gto_gpu_coeff_size_density(num_cgtos);
+    // One orbital's coefficients (orbital_evaluate, orbital_coefficients_evaluate): a density is read from its tiles
+    const size_t coeff_size = md_gto_gpu_coeff_size_mo(1, num_cgtos);
     if (coeff_size > state->gpu_coeff_capacity) {
         if (state->gpu_coeff) {
             md_gpu_free(state->gpu_stream, state->gpu_coeff);
@@ -3970,157 +3962,90 @@ static bool gpu_normals_take(ApplicationState* state) {
     return normals;
 }
 
+// A slot is taken from its start until the volume holds its result, or it ended without one
+static bool gpu_volume_job_busy(const ApplicationState::GpuVolumeJob& j) {
+    return j.ready || j.task.running();
+}
+
 static ApplicationState::GpuVolumeJob* gpu_volume_job_acquire(ApplicationState* state) {
     for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        if (!state->gpu_volume_jobs[i].in_flight) {
-            state->gpu_volume_jobs[i] = ApplicationState::GpuVolumeJob{};
-            state->gpu_volume_jobs[i].in_flight = true;
-            state->gpu_volume_jobs[i].owner = state;
-            return &state->gpu_volume_jobs[i];
-        }
+        ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
+        if (gpu_volume_job_busy(j)) continue;
+        j.owner       = state;
+        j.tex_id      = 0;
+        j.src         = nullptr;
+        j.normals     = false;
+        j.grid        = {};
+        j.density_job = nullptr;
+        j.gpu_tex     = nullptr;
+        j.gpu_normals = nullptr;
+        j.gpu_model   = {};
+        j.gpu_ready   = {};
+        j.ready       = false;
+        j.t0          = 0;
+        j.label       = nullptr;
+        return &j;
     }
     return nullptr;
 }
 
 static bool gpu_volume_job_any_in_flight(const ApplicationState* state) {
     for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        if (state->gpu_volume_jobs[i].in_flight) return true;
+        if (gpu_volume_job_busy(state->gpu_volume_jobs[i])) return true;
     }
     return false;
 }
 
 static bool gpu_volume_job_in_flight_for(const ApplicationState* state, uint32_t tex_id) {
     for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        if (state->gpu_volume_jobs[i].in_flight && state->gpu_volume_jobs[i].tex_id == tex_id) return true;
+        const ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
+        if (j.tex_id == tex_id && gpu_volume_job_busy(j)) return true;
     }
     return false;
 }
 
-// Runs on the GL thread, from md_gpu_device_poll() in the frame loop.
-static void gpu_volume_job_complete(void* user) {
-    ApplicationState::GpuVolumeJob* job = (ApplicationState::GpuVolumeJob*)user;
-    ApplicationState* self = job->owner;
-    if (self && gpu_volume_is(job->tex_id)) {
-        // the copies done: the volume holds them
+// The copies not held by a volume, released (md_gpu_texture_destroy waits for the work issued before it)
+static void gpu_volume_job_free_copies(ApplicationState::GpuVolumeJob* job) {
+    if (job->gpu_tex) md_gpu_texture_destroy(job->gpu_tex);
+    if (job->gpu_normals) md_gpu_texture_destroy(job->gpu_normals);
+    job->gpu_tex = job->gpu_normals = nullptr;
+}
+
+// The copies held by the volume, once they are done (ready). On the main thread.
+static void gpu_volume_job_land(ApplicationState::GpuVolumeJob* job) {
+    if (!job->ready) return;
+    if (gpu_volume_is(job->tex_id)) {
         gpu_volume_set(job->tex_id, job->gpu_tex, job->gpu_normals, job->gpu_model, job->gpu_ready);
         job->gpu_tex = job->gpu_normals = nullptr;
     }
-    if (job->issued_job) {
-        MD_LOG_DEBUG("Density volume %dx%dx%d: %.1f ms from the request to the texture, on the GPU in pieces over the frames (" MD_GTO_GPU_GEMM_PIECES_REVISION ")",
-                     (int)job->grid.dim[0], (int)job->grid.dim[1], (int)job->grid.dim[2], md_tick_to_milliseconds(md_tick_now() - (md_tick_t)job->t0));
-        md_gto_gpu_job_end((md_gto_gpu_job_t*)job->issued_job);
-        job->issued_job = nullptr;
+    if (job->label) {
+        MD_LOG_DEBUG("%s %dx%dx%d: %.1f ms from the request to the volume, on the GPU in pieces over the frames (" MD_GTO_GPU_GEMM_PIECES_REVISION ")",
+                     job->label, (int)job->grid.dim[0], (int)job->grid.dim[1], (int)job->grid.dim[2], md_tick_to_milliseconds(md_tick_now() - (md_tick_t)job->t0));
     }
-    job->in_flight = false;
+    gpu_volume_job_free_copies(job);    // the volume gone meanwhile
+    job->ready = false;
 }
 
-// Used when no job slot is free, and when a caller genuinely needs the data before it returns.
+// No longer wanted: ended where it is (what it has on the stream completes, its copies are released after it), and a
+// result waiting to land dropped. Nothing of it reaches the volume.
+static void gpu_volume_job_drop(ApplicationState::GpuVolumeJob* job) {
+    job->task.cancel();
+    if (job->ready) {
+        gpu_volume_job_free_copies(job);
+        job->ready = false;
+    }
+}
+
 static bool gpu_volume_copy_make(ApplicationState* state, md_gpu_texture_t src, const md_grid_t& grid, bool normals,
                                  md_gpu_texture_t* out_tex, md_gpu_texture_t* out_normals);
 
-// The copies, held by the volume at once (what draws it waits for them)
+// Used when no job slot is free, and when a caller genuinely needs the data before it returns: the copies, held by the
+// volume at once (what draws it waits for them)
 static bool gpu_volume_readback_blocking(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, bool normals) {
     md_gpu_texture_t tex = nullptr, nrm = nullptr;
     if (!gpu_volume_copy_make(state, gpu_eval_target(state), grid, normals, &tex, &nrm)) return false;
     gpu_volume_set(vol_tex, tex, nrm, grid_texture_to_world(grid), md_gpu_stream_record(state->gpu_stream));
     return true;
-}
-
-static bool gpu_volume_readback_issue(ApplicationState* state, ApplicationState::GpuVolumeJob* job, uint32_t vol_tex, const md_grid_t& grid);
-
-// The density jobs not yet all issued: each, once its counts are there (wait: waited for), issued and its
-// readback queued. True when none is left.
-static bool gpu_density_jobs_issue(ApplicationState* state, bool wait) {
-    bool none = true;
-    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
-        if (!j.in_flight || !j.density_job) continue;
-        md_gto_gpu_job_t* dj = (md_gto_gpu_job_t*)j.density_job;
-        if (!md_gto_gpu_job_poll(dj, wait)) {
-            none = false;
-            continue;
-        }
-        j.density_job = nullptr;
-        j.issued_job = dj;      // kept for its progress until the readback lands (gpu_volume_job_complete)
-        gpu_volume_readback_issue(state, &j, j.tex_id, j.grid);
-        if (!j.in_flight && j.issued_job) {     // failed, or read back on the spot
-            md_gto_gpu_job_end(dj);
-            j.issued_job = nullptr;
-        }
-    }
-    return none;
-}
-
-static bool gpu_density_job_pending(const ApplicationState* state) {
-    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        if (state->gpu_volume_jobs[i].in_flight && state->gpu_volume_jobs[i].density_job) return true;
-    }
-    return false;
-}
-
-// What the GPU evaluations share - the atom positions, the coefficients, the dmat, the scratch volume - is
-// only changed once every density job is issued: one not yet issued reads them when it is. Waits for those.
-static void gpu_density_jobs_settle(ApplicationState* state) {
-    if (gpu_density_job_pending(state)) gpu_density_jobs_issue(state, true);
-}
-
-// The density jobs not yet all issued, of vol_tex (0: every one), dropped: what they have in flight completes,
-// nothing more is issued, and no readback is queued (the volume keeps what it held). True when any was.
-static bool gpu_density_jobs_cancel(ApplicationState* state, uint32_t vol_tex) {
-    bool any = false;
-    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
-        if (!j.in_flight || !j.density_job || (vol_tex && j.tex_id != vol_tex)) continue;
-        md_gto_gpu_job_t* dj = (md_gto_gpu_job_t*)j.density_job;
-        MD_LOG_DEBUG("Density volume: the evaluation under way no longer wanted, dropped at %.0f%% after %.1f ms", md_gto_gpu_job_progress(dj) * 100.0f,
-                     md_tick_to_milliseconds(md_tick_now() - (md_tick_t)j.t0));
-        md_gto_gpu_job_end(dj);
-        j = ApplicationState::GpuVolumeJob{};
-        any = true;
-    }
-    return any;
-}
-
-// Queues the copy of the evaluated region of gpu_volume into the volume vol_tex (gpu_volume.h). Returns once the copy is
-// recorded; the volume holds it later, from gpu_volume_job_complete(), which md_gpu_device_poll() calls on the main
-// thread.
-//
-// Returns true when the work was QUEUED -- not that the volume holds data.
-static bool gpu_volume_readback(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid) {
-    if (!state->gpu_stream || !gpu_eval_target(state)) {
-        return false;
-    }
-    if (!gpu_volume_is(vol_tex)) {
-        MD_LOG_ERROR("An evaluation into %u, which is not a volume (gpu_volume.h)", vol_tex);
-        return false;
-    }
-    const bool normals = gpu_normals_take(state);
-
-    // Never allow two outstanding readbacks for the same texture. Two reasons, both of which
-    // produce a wrong image rather than a slow one:
-    //
-    //  - a staging block can be most of a gigabyte, so N in flight is N times that;
-    //  - md_gpu_stream_sync does not fire user callbacks, only md_gpu_device_poll does. So a
-    //    blocking fallback taken while an older job is still pending would upload new data now and
-    //    let the older callback overwrite it with stale data next frame.
-    //
-    // Draining costs the stall we are trying to avoid, but only when the user outruns the GPU, and
-    // it keeps uploads strictly ordered.
-    if (gpu_volume_job_in_flight_for(state, vol_tex)) {
-        gpu_volume_jobs_drain(state);
-    }
-
-    ApplicationState::GpuVolumeJob* job = gpu_volume_job_acquire(state);
-    if (!job) {
-        gpu_volume_jobs_drain(state);
-        job = gpu_volume_job_acquire(state);
-    }
-    if (!job) {
-        return gpu_volume_readback_blocking(state, vol_tex, grid, normals);
-    }
-    job->src = gpu_eval_target(state);
-    job->normals = normals;
-    return gpu_volume_readback_issue(state, job, vol_tex, grid);
 }
 
 // A representation's volume (gpu_volume.h) of the region of the scratch src: copied into a texture of its own, and the
@@ -4162,57 +4087,163 @@ static bool gpu_volume_copy_make(ApplicationState* state, md_gpu_texture_t src, 
     return true;
 }
 
-// The copies of gpu_volume into textures of the volume's own on the GPU and their completion, queued (the volume holds
-// them once the copies are done); job is acquired
-static bool gpu_volume_readback_issue(ApplicationState* state, ApplicationState::GpuVolumeJob* job, uint32_t vol_tex, const md_grid_t& grid) {
-    if (!gpu_volume_is(vol_tex) ||
-        !gpu_volume_copy_make(state, job->src ? job->src : state->gpu_volume, grid, job->normals, &job->gpu_tex, &job->gpu_normals)) {
-        job->in_flight = false;
-        return false;
-    }
-    job->tex_id    = vol_tex;
-    job->gpu_model = grid_texture_to_world(grid);
+// The copies of the evaluated region of the scratch into the job's own textures, behind the evaluation on the stream,
+// and their point there. False when they could not be recorded (logged; nothing of them is left).
+static bool gpu_volume_job_copy(ApplicationState::GpuVolumeJob* job) {
+    ApplicationState* state = job->owner;
+    if (!gpu_volume_copy_make(state, job->src ? job->src : state->gpu_volume, job->grid, job->normals, &job->gpu_tex, &job->gpu_normals)) return false;
+    job->gpu_model = grid_texture_to_world(job->grid);
     job->gpu_ready = md_gpu_stream_record(state->gpu_stream);
-    if (!md_gpu_sync_on_complete(state->gpu_device, job->gpu_ready, gpu_volume_job_complete, job)) {
-        // held at once: what draws it waits for the copies
-        MD_LOG_ERROR("Failed to queue the volume completion; the volume is held before its copies are done");
-        gpu_volume_set(vol_tex, job->gpu_tex, job->gpu_normals, job->gpu_model, job->gpu_ready);
-        job->gpu_tex = job->gpu_normals = nullptr;
-        job->in_flight = false;
-    }
     return true;
 }
 
-// The readback of a density job's evaluation (a density, ELF or LOL: md_gto_gpu_job_t): its slot now, the copy once the
-// job is all issued (gpu_volume_jobs_poll). Takes the job. label: what it is, for the overlay (a static string).
-static bool gpu_volume_readback_after(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_gto_gpu_job_t* dj, const char* label) {
-    if (md_gto_gpu_job_poll(dj, false)) {
-        md_gto_gpu_job_end(dj);
-        return gpu_volume_readback(state, vol_tex, grid);
+// The evaluation's pieces issued as far as there is room (wait: all of them, its counts waited for), and the copies
+// behind them once they are all on the stream: 1 then, 0 before, -1 when the copies could not be recorded
+static int gpu_volume_job_issue(ApplicationState::GpuVolumeJob* job, bool wait) {
+    if (job->gpu_tex) return 1;
+    if (job->density_job && !md_gto_gpu_job_poll((md_gto_gpu_job_t*)job->density_job, wait)) return 0;
+    return gpu_volume_job_copy(job) ? 1 : -1;
+}
+
+// A step of the job (task_system::poll): its pieces, its copies, and done once the copies are done
+static task_system::Status gpu_volume_job_step(ApplicationState::GpuVolumeJob* job, double budget_ms) {
+    const int issued = gpu_volume_job_issue(job, budget_ms < 0.0);
+    if (job->density_job) task_system::set_progress(md_gto_gpu_job_progress((md_gto_gpu_job_t*)job->density_job));
+    if (issued < 0) return task_system::Status::Failed;
+    if (issued == 0) return task_system::Status::Running;
+    if (budget_ms < 0.0) md_gpu_sync_wait(job->gpu_ready);
+    if (!md_gpu_sync_is_complete(job->gpu_ready)) return task_system::Status::Running;
+    job->ready = true;
+    return task_system::Status::Completed;
+}
+
+// However it ended: the evaluation's job released, and the copies unless they wait to land
+static void gpu_volume_job_end(ApplicationState::GpuVolumeJob* job) {
+    if (job->density_job) md_gto_gpu_job_end((md_gto_gpu_job_t*)job->density_job);
+    job->density_job = nullptr;
+    if (!job->ready) gpu_volume_job_free_copies(job);
+}
+
+// label: listed in the overlay while it runs (a static string), NULL: not
+static void gpu_volume_job_start(ApplicationState::GpuVolumeJob* job, const char* label) {
+    job->t0 = (int64_t)md_tick_now();
+    job->label = label;
+    job->task.start_steps(label ? md_str_from_cstr(label) : md_str_t{},
+        [job](double budget_ms) { return gpu_volume_job_step(job, budget_ms); },
+        [job]() { gpu_volume_job_end(job); },
+        {},
+        false);     // not cancellable there: a representation's volume would keep the hash of what it never got
+}
+
+// One evaluation in flight per volume: one under way of vol_tex is no longer wanted once another is. Dropped, it
+// cannot land after the new one with older data.
+static void gpu_volume_jobs_drop_for(ApplicationState* state, uint32_t vol_tex) {
+    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
+        ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
+        if (j.tex_id == vol_tex && gpu_volume_job_busy(j)) gpu_volume_job_drop(&j);
     }
-    if (gpu_volume_job_in_flight_for(state, vol_tex)) {
-        // not to be: the representations wait for the last one (gpu_volume_job_in_flight_for). Ordered as the
-        // plain readback is
-        md_gto_gpu_job_poll(dj, true);
-        md_gto_gpu_job_end(dj);
-        return gpu_volume_readback(state, vol_tex, grid);
-    }
+}
+
+// A slot for vol_tex: those of the volume dropped first, the others drained when none is free. NULL: none (the caller
+// copies blocking)
+static ApplicationState::GpuVolumeJob* gpu_volume_job_take(ApplicationState* state, uint32_t vol_tex) {
+    gpu_volume_jobs_drop_for(state, vol_tex);
     ApplicationState::GpuVolumeJob* job = gpu_volume_job_acquire(state);
     if (!job) {
-        md_gto_gpu_job_poll(dj, true);
-        md_gto_gpu_job_end(dj);
-        return gpu_volume_readback(state, vol_tex, grid);
+        gpu_volume_jobs_drain(state);
+        job = gpu_volume_job_acquire(state);
+    }
+    return job;
+}
+
+// The density jobs not yet all issued, each issued now, its counts waited for, and its copies queued behind it
+static void gpu_density_jobs_issue_all(ApplicationState* state) {
+    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
+        ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
+        if (j.density_job && !j.gpu_tex && j.task.running() && gpu_volume_job_issue(&j, true) < 0) j.task.cancel();
+    }
+}
+
+static bool gpu_density_job_pending(const ApplicationState* state) {
+    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
+        const ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
+        if (j.density_job && !j.gpu_tex && j.task.running()) return true;
+    }
+    return false;
+}
+
+// What the GPU evaluations share - the atom positions, the coefficients, the dmat, the scratch volume - is
+// only changed once every density job is issued: one not yet issued reads them when it is. Issues those (outside of
+// their steps: the main thread's, as the steps are for now).
+static void gpu_density_jobs_settle(ApplicationState* state) {
+    if (gpu_density_job_pending(state)) gpu_density_jobs_issue_all(state);
+}
+
+// The density jobs not yet all issued, of vol_tex (0: every one), dropped: what they have in flight completes,
+// nothing more is issued, and no copy is queued (the volume keeps what it held). True when any was.
+static bool gpu_density_jobs_cancel(ApplicationState* state, uint32_t vol_tex) {
+    bool any = false;
+    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
+        ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
+        if (!j.density_job || j.gpu_tex || !j.task.running() || (vol_tex && j.tex_id != vol_tex)) continue;
+        MD_LOG_DEBUG("Density volume: the evaluation under way no longer wanted, dropped at %.0f%% after %.1f ms", md_gto_gpu_job_progress((md_gto_gpu_job_t*)j.density_job) * 100.0f,
+                     md_tick_to_milliseconds(md_tick_now() - (md_tick_t)j.t0));
+        j.task.cancel();
+        any = true;
+    }
+    return any;
+}
+
+// Queues the copy of the evaluated region of the scratch (gpu_eval_target), launched into the stream before the call,
+// into the volume vol_tex (gpu_volume.h). Returns once the copy is recorded; the volume holds it once it is done
+// (gpu_volume_jobs_poll, once a frame on the main thread).
+//
+// Returns true when the work was QUEUED -- not that the volume holds data.
+static bool gpu_volume_readback(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid) {
+    if (!state->gpu_stream || !gpu_eval_target(state)) {
+        return false;
+    }
+    if (!gpu_volume_is(vol_tex)) {
+        MD_LOG_ERROR("An evaluation into %u, which is not a volume (gpu_volume.h)", vol_tex);
+        return false;
+    }
+    const bool normals = gpu_normals_take(state);
+    ApplicationState::GpuVolumeJob* job = gpu_volume_job_take(state, vol_tex);
+    if (!job) {
+        return gpu_volume_readback_blocking(state, vol_tex, grid, normals);
     }
     job->tex_id = vol_tex;
     job->src = gpu_eval_target(state);
-    job->normals = gpu_normals_take(state);
     job->grid = grid;
-    job->density_job = dj;
-    job->t0 = md_tick_now();
-    job->label = label;
+    job->normals = normals;
+    if (!gpu_volume_job_copy(job)) return false;
+    gpu_volume_job_start(job, nullptr);
     return true;
 }
 
+// The copy of a density job's evaluation (a density, ELF or LOL: md_gto_gpu_job_t): its slot now, its pieces over the
+// frames and the copy once they are all issued (its step job). Takes the job. label: what it is, for the overlay (a
+// static string).
+static bool gpu_volume_readback_after(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_gto_gpu_job_t* dj, const char* label) {
+    if (!gpu_volume_is(vol_tex)) {
+        MD_LOG_ERROR("An evaluation into %u, which is not a volume (gpu_volume.h)", vol_tex);
+        md_gto_gpu_job_end(dj);
+        return false;
+    }
+    ApplicationState::GpuVolumeJob* job = gpu_volume_job_take(state, vol_tex);
+    if (!job) {
+        md_gto_gpu_job_poll(dj, true);
+        md_gto_gpu_job_end(dj);
+        return gpu_volume_readback_blocking(state, vol_tex, grid, gpu_normals_take(state));
+    }
+    job->tex_id = vol_tex;
+    job->src = gpu_eval_target(state);
+    job->grid = grid;
+    job->normals = gpu_normals_take(state);
+    job->density_job = dj;
+    gpu_volume_job_start(job, label);
+    return true;
+}
 // Queues the atom upload on gpu_stream if it is dirty. Any evaluation launched afterwards on the
 // same stream observes it. md_gpu_upload_begin writes straight into the destination when that is
 // safe and stages through a transient arena otherwise, so there is one path regardless of whether
@@ -4263,38 +4294,12 @@ static bool gpu_atoms_ensure_uploaded(ApplicationState* state, const md_system_t
     return true;
 }
 
-// The volumes' evaluations in the overlay: a slot's activity while its job runs (issued or not) and until its readback
-// lands, under the label it was given; not cancellable there (a representation's volume would keep the hash of what it
-// never got)
-static task_system::Activity g_volume_activity[ApplicationState::GPU_VOLUME_JOB_SLOTS];
-static const char*           g_volume_activity_label[ApplicationState::GPU_VOLUME_JOB_SLOTS];
-
-static void gpu_volume_activities_update(const ApplicationState* state) {
-    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
-        const ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
-        void* dj = j.density_job ? j.density_job : j.issued_job;
-        task_system::Activity& a = g_volume_activity[i];
-        const char* label = j.in_flight && dj ? (j.label ? j.label : "Volume") : nullptr;
-        if (label != g_volume_activity_label[i]) {
-            task_system::activity_end(&a);
-            g_volume_activity_label[i] = label;
-            if (label) {
-                a.cancellable = false;
-                a.progress.store(0.0f, std::memory_order_relaxed);
-                task_system::activity_begin(&a, md_str_from_cstr(label));
-            }
-        }
-        if (label) a.progress.store(md_gto_gpu_job_progress((md_gto_gpu_job_t*)dj), std::memory_order_relaxed);
-    }
-}
-
 #endif // MD_ENABLE_GPU
 
 void gpu_volume_jobs_poll(ApplicationState* state) {
     MD_ASSERT(state);
 #if MD_ENABLE_GPU
-    if (state->gpu_stream) gpu_density_jobs_issue(state, false);
-    gpu_volume_activities_update(state);
+    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) gpu_volume_job_land(&state->gpu_volume_jobs[i]);
 #else
     (void)state;
 #endif
@@ -4314,24 +4319,12 @@ void gpu_volume_jobs_drain(ApplicationState* state) {
     MD_ASSERT(state);
 #if MD_ENABLE_GPU
     if (!state->gpu_stream || !gpu_volume_job_any_in_flight(state)) return;
-    gpu_density_jobs_issue(state, true);
-    md_gpu_stream_sync(state->gpu_stream);
-    md_gpu_device_poll(state->gpu_device);   // this is what actually runs the callbacks
-
-    // Backstop: if a callback somehow did not fire, release the copies here rather than leaking
-    // them, since the pool may be about to go.
+    // the density jobs not yet issued first, all of them: each reads the scratch the one before it wrote
+    gpu_density_jobs_issue_all(state);
     for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
         ApplicationState::GpuVolumeJob& j = state->gpu_volume_jobs[i];
-        if (j.in_flight) {
-            if (j.density_job) md_gto_gpu_job_end((md_gto_gpu_job_t*)j.density_job);
-            if (j.issued_job) md_gto_gpu_job_end((md_gto_gpu_job_t*)j.issued_job);
-            j.density_job = nullptr;
-            j.issued_job = nullptr;
-            if (j.gpu_tex) md_gpu_texture_destroy(j.gpu_tex);
-            if (j.gpu_normals) md_gpu_texture_destroy(j.gpu_normals);
-            j.gpu_tex = j.gpu_normals = nullptr;
-            j.in_flight = false;
-        }
+        j.task.wait();      // its copies done
+        gpu_volume_job_land(&j);
     }
 #else
     (void)state;
@@ -4359,75 +4352,22 @@ md_float3_t* basis_atom_positions_extract(size_t* out_count, md_temp_scope_t tem
 // ---------------------------------------------------------------------------
 // Density evaluation
 // ---------------------------------------------------------------------------
-// A density in this table is an AO x AO matrix. It is either that on its own - the SCF densities,
-// the density properties - or the innermost two axes of something indexed by state, as the
-// transition densities are at {S,A,A}. Both are addressed the same way here: a path plus a slice
-// which narrows to one matrix. The caller names what it wants and this cares neither which of the
-// two shapes it came from, nor whether the values were stored or worked out on demand, because
-// md_attribute_slice_format answers the first and the extract answers the second.
-// The context a density is extracted through: a density built from its orbitals on demand (md_qm's providers)
-// spreads its tiles over the pool, at the priority of whoever asks. One per extraction, since a context is not
-// to be used by two threads at once.
-struct DensityIo {
-    md_attribute_io_t* io = md_attribute_io_create(task_system::executor(), md_get_heap_allocator());
-    DensityIo() = default;
-    DensityIo(const DensityIo&) = delete;
-    DensityIo& operator=(const DensityIo&) = delete;
-    ~DensityIo() { md_attribute_io_destroy(io); }
-};
-
-double* density_matrix_extract(size_t* out_dim, md_temp_scope_t temp, const md_system_t& sys, md_str_t density_path, const md_attribute_slice_t* slice_ptr) {
-    const md_attribute_slice_t slice = slice_ptr ? *slice_ptr : md_attribute_slice_all();
-    const md_attribute_t* attr = md_attributes_find(&sys.attributes, density_path);
-    if (!attr) {
-        MD_LOG_DEBUG("No density published at '" MD_STR_FMT "'", MD_STR_ARG(density_path));
-        return nullptr;
-    }
-
-    // Square or packed, stored or computed on demand: md_qm reads either, and says why when the
-    // slice does not narrow it to one symmetric matrix
-    const size_t dim = md_qm_extract_symmetric_f64(nullptr, 0, &sys.attributes, attr, slice, nullptr);
-    if (dim == 0) {
-        return nullptr;
-    }
-    double* dst = (double*)md_temp_alloc(temp, sizeof(double) * dim * dim);
-    DensityIo io;
-    if (!dst || md_qm_extract_symmetric_f64(dst, dim * dim, &sys.attributes, attr, slice, io.io) != dim) {
-        return nullptr;
-    }
-
-    if (out_dim) *out_dim = dim;
-    return dst;
-}
-
+// A density is never a matrix here: it is the factors it is the sum of (md_qm_density_factors: an SCF density's
+// orbitals, an excited state's attachment, detachment or difference factors, sliced by the state), made into tiles
+// once (density_cache.h) and read from those, on the device from their copy (density_gpu_tiles_prepare).
 // The density a representation's volume is evaluated from, for the sources that are one: its path and slice
-// (all of it: num_idx 0). False for the orbitals, and for a density property the system no longer has.
-static bool es_volume_density(md_str_t* out_path, md_attribute_slice_t* out_slice, const ElectronicStructureRepresentation& es, const md_system_t& sys) {
+// (all of it: num_idx 0). False for the orbitals.
+static bool es_volume_density(md_str_t* out_path, md_attribute_slice_t* out_slice, const ElectronicStructureRepresentation& es) {
     *out_slice = md_attribute_slice_all();
     switch (es.shown.source) {
-    case ElectronicStructureSource::TransitionDensity: {
-        md_str_t path = es_path::attachment_density;
-        switch (es.shown.transition_density_component) {
-        case ElectronicStructureTransitionDensityComponent::Detachment: path = es_path::detachment_density; break;
-        case ElectronicStructureTransitionDensityComponent::Difference: path = es_path::transition_diff;    break;
-        case ElectronicStructureTransitionDensityComponent::Attachment:
-        default: break;
-        }
-        // These are VIRTUAL: the slice is what tells the provider to reconstruct one state rather
-        // than all of them, and it is the only reason asking for one is affordable.
-        *out_path  = path;
+    case ElectronicStructureSource::TransitionDensity:
+        // published as factors, sliced by the state (md_qm_density_factors): its tiles are made of one state's
+        *out_path  = es_transition_density_path(es.shown.transition_density_component);
         *out_slice = md_attribute_slice_1((uint32_t)es.shown.excited_state_idx);
         return true;
-    }
     case ElectronicStructureSource::ElectronDensity:
         *out_path = es_electron_density_path(es.shown.spin);
         return true;
-    case ElectronicStructureSource::DensityProperty: {
-        const md_attribute_t* attr = md_attributes_get(&sys.attributes, es.shown.density_property_key);
-        if (!attr) return false;
-        *out_path = attr->path;
-        return true;
-    }
     default:
         return false;
     }
@@ -4439,12 +4379,14 @@ static bool es_volume_density(md_str_t* out_path, md_attribute_slice_t* out_slic
 // ---------------------------------------------------------------------------
 // ELF and LOL over a grid
 // ---------------------------------------------------------------------------
-// On the GPU by their own grid kernel (md_gto_gpu_localization_job_begin): the spins' density matrices in tiles,
-// built on the device from the orbitals over a GPU basis at the AO cutoff 1e-7 (ELF is made of small differences
-// in the tails), made by a pool task (localization_gpu_prepare) and kept until the orbitals change or the atoms
-// move out of the tiles' margin; the kernel issued into the GPU stream as a job in pieces, as the density's is, and its
-// volume read back as the density's (gpu_volume_readback_after): nothing waits. Without the kernel, as a surface field
-// on the CPU, in double (surface_field.h, es_source_volume_poll); slow.
+// On the GPU by their own grid kernel (md_gto_gpu_localization_job_begin): the spins' densities as their tiles on the
+// device, the ones every GPU path reads (density_gpu_tiles_prepare: the total density's for a closed shell, alpha's
+// and beta's otherwise, at DENSITY_TILES_CUTOFF), over a GPU basis of their own at the AO cutoff 1e-7 (ELF is made of
+// small differences in the tails: an AO cut at 1e-6 costs it far more than the tiles' pairs left out at 1e-6, 1.1e-4
+// where rho > 1e-3 on a protein), made by a pool task (localization_gpu_prepare) and kept until the orbitals change;
+// the kernel issued into the GPU stream as a job in pieces, as the density's is, and its volume read back as the
+// density's (gpu_volume_readback_after): nothing waits. Without the kernel, as a surface field on the CPU, in double
+// (surface_field.h, es_source_volume_poll); slow.
 //
 // No floor of rho. ELF is a ratio of two vanishing quantities far from the atoms (with a gaussian basis it goes to 1,
 // or in float to noise, there: nothing of the molecule); it is taken as Multiwfn has it, D + MD_QM_ELF_D_MIN (1e-5),
@@ -4452,74 +4394,51 @@ static bool es_volume_density(md_str_t* out_path, md_attribute_slice_t* out_slic
 // ratio and goes to 0 there itself. The CPU path, in double from the same float data, alike.
 #define ES_LOCALIZATION_RHO_MIN 0.0
 #define ES_LOCALIZATION_CUTOFF 1.0e-7
-// How far the atoms may move before the matrices' pattern is made again (bohr), as the density's (GPU_DMAT_MARGIN)
-#define ES_LOCALIZATION_MARGIN 1.0
 
 #if MD_ENABLE_GPU
 static bool gpu_evaluation_ready(const ApplicationState* state);
-static uint64_t density_dmat_key(const md_system_t& sys, md_str_t density_path);
 #endif
 
 #if MD_ENABLE_GPU
-// What the kernel reads, made by a pool task on a stream of its own (destroyed by the task once its work is done:
-// what it made is then ready for any stream), kept in state->mold.gpu_localization
+// What the kernel reads besides the densities' tiles: its GPU basis, made by a pool task on a stream of its own
+// (destroyed by the task once its work is done: what it made is then ready for any stream), and whether the shell is
+// closed (the spins' orbitals the same); kept in state->mold.gpu_localization
 struct LocalizationGpu {
     task_system::Job   task;            // a cancelled one (a load) made nothing to be taken
-    uint64_t           key = 0;         // the orbitals and occupations it is made of (density_dmat_key)
+    uint64_t           key = 0;         // the orbitals and occupations it is made of (density_tiles_key)
     const md_system_t* sys = nullptr;
-    md_float3_t*            xyz = nullptr;   // bohr, its copy: the positions the tiles' pattern is made for
-    size_t             num_atoms = 0;
     md_gpu_stream_t    stream = nullptr;
     md_gto_basis_t     basis = {};      // heap
     md_gto_gpu_basis_t gpu_basis = nullptr;
-    md_gto_gpu_dmat_t  dmat[2] = {};
-    uint32_t           num_spins = 0;   // 1: dmat[0] the total density of a closed shell; 2: alpha and beta
+    uint32_t           num_spins = 0;   // 1: the total density of a closed shell; 2: alpha and beta
     bool               ok = false;
     md_tick_t          t0 = 0;
+    std::shared_ptr<const DensityGpuTiles> tiles[2];    // the spins' (main thread): as density_gpu_tiles_prepare hands them out
 };
 
 // On a worker thread
 static void localization_gpu_build(LocalizationGpu* L) {
     md_allocator_i* heap = md_get_heap_allocator();
-    md_temp_scope_t temp = md_temp_begin();
-    md_allocator_i* alloc = md_temp_allocator(temp);
     bool ok = md_gto_basis_extract_attributes(&L->basis, &L->sys->attributes, heap);
     const md_gto_gpu_basis_desc_t bd = { .basis = &L->basis, .cutoff = ES_LOCALIZATION_CUTOFF };
     L->gpu_basis = ok ? md_gto_gpu_basis_create(L->stream, &bd) : nullptr;
     ok = ok && L->gpu_basis;
-    // a closed shell: the same orbitals and occupations in both spins, which are then one density, the total
-    double *ar = nullptr, *aw = nullptr, *br = nullptr, *bw = nullptr;
-    size_t ana = 0, bna = 0;
-    const size_t an = ok ? md_qm_density_orbitals(&ar, &aw, &ana, L->sys, es_path::alpha_density, alloc) : 0;
-    const size_t bn = ok ? md_qm_density_orbitals(&br, &bw, &bna, L->sys, es_path::beta_density, alloc) : 0;
-    const bool closed = an == bn && ana == bna && memcmp(ar, br, sizeof(double) * an * ana) == 0 && memcmp(aw, bw, sizeof(double) * an) == 0;
-    ok = ok && an > 0 && bn > 0;
+    // a closed shell: the same orbitals and occupations in both spins, which are then one density, the total. From the
+    // occupations alone (md_qm_density_spins_closed, md_qm_density_factor_count): the orbitals are not read
+    const bool closed = md_qm_density_spins_closed(L->sys);
     L->num_spins = closed ? 1 : 2;
-    for (uint32_t k = 0; ok && k < L->num_spins; ++k) {
-        const md_gto_gpu_dmat_desc_t dd = {
-            .basis = &L->basis, .atom_xyz = (const float*)L->xyz, .atom_xyz_stride = sizeof(md_float3_t), .cutoff = ES_LOCALIZATION_CUTOFF, .margin = ES_LOCALIZATION_MARGIN };
-        L->dmat[k] = md_gto_gpu_dmat_create(L->stream, &dd);
-        double* rows = k == 0 ? ar : br;
-        double* w = k == 0 ? aw : bw;
-        const size_t n = k == 0 ? an : bn;
-        if (closed) for (size_t i = 0; i < n; ++i) w[i] *= 2.0;     // the total
-        ok = L->dmat[k] && md_gto_gpu_dmat_build(L->stream, L->dmat[k], rows, w, n);
-    }
-    L->ok = ok;
-    md_temp_end(temp);
+    L->ok = ok && md_qm_density_factor_count(L->sys, es_path::alpha_density, nullptr, nullptr) > 0 &&
+                  md_qm_density_factor_count(L->sys, es_path::beta_density, nullptr, nullptr) > 0;
     md_gpu_stream_destroy(L->stream);   // once its work is done
     L->stream = nullptr;
-    md_temp_trim();
 }
 
 static void localization_gpu_destroy(LocalizationGpu* L, md_gpu_stream_t gl_stream) {
     // only once its task has ended
     L->task.cancel_and_wait();
-    for (int k = 0; k < 2; ++k) if (L->dmat[k]) md_gto_gpu_dmat_destroy(gl_stream, L->dmat[k]);
     if (L->gpu_basis) md_gto_gpu_basis_destroy(gl_stream, L->gpu_basis);
     if (L->stream) md_gpu_stream_destroy(L->stream);    // of a task cancelled before it ran
     md_gto_basis_free(&L->basis, md_get_heap_allocator());
-    free(L->xyz);
     delete L;
 }
 
@@ -4532,21 +4451,15 @@ static void localization_gpu_free(ApplicationState* state) {
 }
 
 // Whether ELF and LOL can be evaluated on the GPU now: 1 when what the kernel reads is there for the orbitals and
-// the atoms as they are, 0 while it is being made (begun here when it is not), -1 when there is no GPU or it
-// could not be made (then on the CPU)
+// the atoms as they are, 0 while it is being made (begun here when it is not: the basis, and the densities' tiles),
+// -1 when there is no GPU or it could not be made (then on the CPU)
 static int localization_gpu_prepare(ApplicationState* state) {
     if (!gpu_evaluation_ready(state) || !state->gpu_device) return -1;
     const md_system_t& sys = state->mold.sys;
-    const uint64_t key = density_dmat_key(sys, MD_STR_LIT("localization"));
+    const uint64_t key = density_tiles_key(sys, MD_STR_LIT("localization"), nullptr);   // the orbitals' versions
     if (key == state->mold.gpu_localization_failed_key) return -1;
     LocalizationGpu* L = (LocalizationGpu*)state->mold.gpu_localization;
     if (L && L->task.running()) return 0;
-
-    md_temp_scope_t temp = md_temp_begin();
-    MD_DEFER { md_temp_end(temp); };
-    size_t num_atoms = 0;
-    const md_float3_t* xyz = basis_atom_positions_extract(&num_atoms, temp, sys, state->mold.state);
-    if (!xyz) return -1;
     if (L && L->key == key) {
         if (L->task.status() != task_system::Status::Completed || !L->ok) {
             MD_LOG_ERROR("ELF and LOL: what their GPU kernel reads could not be made; evaluating them on the CPU");
@@ -4554,42 +4467,48 @@ static int localization_gpu_prepare(ApplicationState* state) {
             state->mold.gpu_localization_failed_key = key;
             return -1;
         }
-        bool valid = num_atoms == L->num_atoms;
-        for (uint32_t k = 0; valid && k < L->num_spins; ++k) valid = md_gto_gpu_dmat_pattern_valid(L->dmat[k], (const float*)xyz, sizeof(md_float3_t));
-        if (valid) return 1;
+        // the spins' tiles, as they are for the atoms where they are now (made again past their margin)
+        const md_str_t paths[2] = { L->num_spins == 1 ? es_path::total_density : es_path::alpha_density, es_path::beta_density };
+        int r = 1;
+        for (uint32_t k = 0; k < L->num_spins; ++k) {
+            const int rk = density_gpu_tiles_prepare(state, paths[k], nullptr, &L->tiles[k]);
+            r = rk < 0 || r < 0 ? -1 : MD_MIN(r, rk);
+        }
+        if (r < 0) {
+            MD_LOG_ERROR("ELF and LOL: the densities' tiles could not be made on the device; evaluating them on the CPU");
+            localization_gpu_free(state);
+            state->mold.gpu_localization_failed_key = key;
+        }
+        return r;
     }
-    // made (again): for other orbitals, or atoms beyond the margin
+    // made (again): for other orbitals
     if (L) localization_gpu_free(state);
     L = new LocalizationGpu();
     L->key = key;
     L->sys = &state->mold.sys;
     L->t0 = md_tick_now();
-    L->xyz = (md_float3_t*)malloc(sizeof(md_float3_t) * num_atoms);
-    L->num_atoms = num_atoms;
-    L->stream = L->xyz ? md_gpu_stream_create(state->gpu_device, MD_GPU_STREAM_COMPUTE, "ELF/LOL matrices") : nullptr;
+    L->stream = md_gpu_stream_create(state->gpu_device, MD_GPU_STREAM_COMPUTE, "ELF/LOL basis");
     if (!L->stream) {
-        free(L->xyz);
         delete L;
         return -1;
     }
-    md_memcpy(L->xyz, xyz, sizeof(md_float3_t) * num_atoms);
     state->mold.gpu_localization = L;
-    L->task.start(MD_STR_LIT("ELF/LOL density matrices"), [L]() { localization_gpu_build(L); });
+    L->task.start(MD_STR_LIT("ELF/LOL basis"), [L]() { localization_gpu_build(L); });
     return 0;
 }
 
 // ELF or LOL into vol_tex by the kernel, as a job read back as the density's is: its counting pass issued and nothing
 // waited for (the launch waited on the GL thread for the counts and whatever the stream held before them, then issued
 // every piece at once: minutes of GPU work ahead of the display for a protein), the pieces issued a few ahead of the
-// GPU over the frames (gpu_volume_jobs_poll). What it reads is there (localization_gpu_prepare).
+// GPU over the frames (a step job: task_system::poll). What it reads is there (localization_gpu_prepare).
 static bool localization_gpu_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, bool lol) {
     LocalizationGpu* L = (LocalizationGpu*)state->mold.gpu_localization;
-    if (!L || !L->ok || L->task.running()) return false;
+    if (!L || !L->ok || L->task.running() || !L->tiles[0] || (L->num_spins > 1 && !L->tiles[1])) return false;
     gpu_density_jobs_settle(state);     // the scratch volume is written below
     if (!gpu_atoms_ensure_uploaded(state, state->mold.sys, state->mold.state)) return false;
     md_gto_gpu_localization_desc_t desc = {
         .basis = L->gpu_basis, .atom_xyz = state->mold.gpu_atoms, .num_spins = L->num_spins,
-        .dmat = { L->dmat[0], L->num_spins > 1 ? L->dmat[1] : nullptr },
+        .dmat = { L->tiles[0]->dm, L->num_spins > 1 ? L->tiles[1]->dm : nullptr },
         .kind = lol ? MD_GTO_GPU_LOL : MD_GTO_GPU_ELF, .rho_min = ES_LOCALIZATION_RHO_MIN,
         .d_min = MD_QM_ELF_D_MIN,
         .out_tex = gpu_eval_target(state), .grid = &grid, .sample_offset = {0.5f, 0.5f, 0.5f},
@@ -4651,11 +4570,10 @@ static bool es_evaluate_into(ApplicationState* state, const ElectronicStructureR
         return orbital_evaluate(state, tex_id, grid, path, &slice, MD_GTO_EVAL_MODE_PSI, es_gto_op(es.shown.use_magnitude), DEFAULT_GTO_CUTOFF_VALUE);
     }
     case ElectronicStructureSource::TransitionDensity:
-    case ElectronicStructureSource::ElectronDensity:
-    case ElectronicStructureSource::DensityProperty: {
+    case ElectronicStructureSource::ElectronDensity: {
         md_str_t path = {};
         md_attribute_slice_t slice = {};
-        if (!es_volume_density(&path, &slice, es, state->mold.sys)) {
+        if (!es_volume_density(&path, &slice, es)) {
             return false;
         }
         // A spin difference is signed, so it is the one density the magnitude toggle applies to.
@@ -4831,6 +4749,7 @@ static bool electronic_structure_field_update(ApplicationState* state, Represent
     }
 #if MD_ENABLE_GPU
     desc.gpu_stream = state->gpu_stream;
+    if (surface_field_is_orbital_ratio(desc.kind)) density_gpu_tiles_prepare(state, es_path::total_density, nullptr, &desc.gpu_density_tiles);
 #endif
 
     const md_tick_t t0 = md_tick_now();
@@ -5004,49 +4923,12 @@ bool orbital_coefficients_evaluate(ApplicationState* state, uint32_t vol_tex, co
 }
 
 #if MD_ENABLE_GPU
-static void density_gpu_launch(ApplicationState* state, const md_grid_t& grid, md_gto_op_t op, md_gto_gpu_dmat_t dmat = nullptr, md_gto_gpu_job_t** out_job = nullptr,
-                               md_gpu_addr_t coeff = 0);
-
-bool density_matrix_evaluate_to_gpu_volume(ApplicationState* state, const md_grid_t& grid,
-                                           const double* density_matrix, size_t dim, md_gto_op_t op) {
-    MD_ASSERT(state);
-    if (!density_matrix || dim == 0 || !gpu_evaluation_ready(state)) {
-        return false;
-    }
-
-    const md_system_t&       sys       = state->mold.sys;
-    const md_system_state_t& sys_state = state->mold.state;
-
-    const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
-    if (num_cgtos != dim) {
-        MD_LOG_ERROR("The uploaded basis spans %zu atomic orbitals and the density matrix %zu", num_cgtos, dim);
-        return false;
-    }
-    gpu_density_jobs_settle(state);     // the inputs are changed below
-    if (!gpu_atoms_ensure_uploaded(state, sys, sys_state)) {
-        return false;
-    }
-
-    float* dst = (float*)md_gpu_upload_begin(state->gpu_stream, state->gpu_coeff, md_gto_gpu_coeff_size_density(num_cgtos));
-    if (!dst) {
-        return false;
-    }
-    md_gto_gpu_coeff_pack_density(dst, density_matrix, num_cgtos);
-    md_gpu_upload_end(state->gpu_stream);
-
-    density_gpu_launch(state, grid, op);
-    return true;
-}
-
-// The density kernel over whatever was last uploaded to the coefficient buffer, or over a dmat, or over coeff (a
-// packed triangle of its own). out_job: as a job (md_gto_gpu_density_job_begin), which the caller completes, instead
-// of a launch that waits for its counts
-static void density_gpu_launch(ApplicationState* state, const md_grid_t& grid, md_gto_op_t op, md_gto_gpu_dmat_t dmat, md_gto_gpu_job_t** out_job,
-                               md_gpu_addr_t coeff) {
+// The density kernel over a density's tiles on the device. out_job: as a job (md_gto_gpu_density_job_begin), which
+// the caller completes, instead of a launch that waits for its counts
+static void density_gpu_launch(ApplicationState* state, const md_grid_t& grid, md_gto_op_t op, md_gto_gpu_dmat_t dmat, md_gto_gpu_job_t** out_job) {
     md_gto_gpu_density_desc_t desc = {
         .basis         = state->mold.gpu_basis,
         .atom_xyz      = state->mold.gpu_atoms,
-        .coeff         = dmat ? 0 : (coeff ? coeff : state->gpu_coeff),
         .dmat          = dmat,
         .out_tex       = gpu_eval_target(state),
         .out_grad      = gpu_grad_target(state),
@@ -5061,307 +4943,208 @@ static void density_gpu_launch(ApplicationState* state, const md_grid_t& grid, m
     }
 }
 
-// How far the atoms may move before the dmat's pattern is made again (bohr): the pattern keeps the AO pairs
-// up to this much further apart, about 13% more tiles for a protein, and holds while no atom has moved
-// more than half of it.
-static constexpr double GPU_DMAT_MARGIN = 1.0;
-
-static bool density_is_scf(md_str_t density_path) {
+// Whether the density at path has tiles to be made (density_cache_tiles): an SCF density, or one published as factors
+static bool density_has_tiles(const md_system_t& sys, md_str_t density_path) {
     return md_str_eq(density_path, es_path::alpha_density) || md_str_eq(density_path, es_path::beta_density) ||
-           md_str_eq(density_path, es_path::total_density) || md_str_eq(density_path, es_path::difference_density);
+           md_str_eq(density_path, es_path::total_density) || md_str_eq(density_path, es_path::difference_density) ||
+           md_qm_density_factors_available(&sys, density_path);
 }
 
-// What a dmat holds: the density, and the versions of the orbitals and occupations it is made of
-static uint64_t density_dmat_key(const md_system_t& sys, md_str_t density_path) {
-    uint64_t key = md_hash64(density_path.ptr, density_path.len, 0x5cf0d3a7);
-    const md_str_t sources[4] = {es_path::alpha_coefficient, es_path::alpha_occupation, es_path::beta_coefficient, es_path::beta_occupation};
-    for (const md_str_t& p : sources) {
-        const md_attribute_t* a = md_attributes_find(&sys.attributes, p);
-        const uint64_t v = a ? md_attributes_version(&sys.attributes, a->id) : 0;
-        key = md_hash64(&v, sizeof(v), key);
-    }
-    return key ? key : 1;
-}
-
-// The density at density_path into dm, from its orbitals (md_qm_density_orbitals), on stream s
-static bool density_dmat_fill(md_gpu_stream_t s, md_gto_gpu_dmat_t dm, const md_system_t& sys, md_str_t density_path, size_t num_cgtos) {
-    md_temp_scope_t temp = md_temp_begin();
-    MD_DEFER { md_temp_end(temp); };
-    double* rows = nullptr;
-    double* weights = nullptr;
-    size_t num_ao = 0;
-    const size_t count = md_qm_density_orbitals(&rows, &weights, &num_ao, &sys, density_path, md_temp_allocator(temp));
-    if (count == 0 || num_ao != num_cgtos) {
-        return false;
-    }
-    return md_gto_gpu_dmat_build(s, dm, rows, weights, count);
-}
-
-// A dmat whose pattern is made where the atoms are (xyz, bohr), on stream s
-static md_gto_gpu_dmat_t density_dmat_pattern(md_gpu_stream_t s, const md_system_t& sys, const md_float3_t* xyz) {
-    md_temp_scope_t temp = md_temp_begin();
-    MD_DEFER { md_temp_end(temp); };
-    md_gto_basis_t basis = {};
-    if (!md_gto_basis_extract_attributes(&basis, &sys.attributes, md_temp_allocator(temp))) {
-        return nullptr;
-    }
-    // The cutoff of gpu_basis (system_gpu_data_update), whose radii the pattern is made with
-    const md_gto_gpu_dmat_desc_t desc = {
-        .basis = &basis, .atom_xyz = (const float*)xyz, .atom_xyz_stride = sizeof(md_float3_t),
-        .cutoff = DEFAULT_GTO_CUTOFF_VALUE, .margin = GPU_DMAT_MARGIN,
-    };
-    return md_gto_gpu_dmat_create(s, &desc);
-}
-
-// A dmat made on a worker thread, on a GPU stream of its own: the pattern, the orbitals and the build are for a
-// protein's total density a third of a second of the CPU, more than a second the first time the orbitals are
-// read, which the representations' frames do not wait for (density_dmat_prepare). Made anew rather than
-// refilled, because the one in use may be read by an evaluation still on the GPU.
-struct DmatBuild {
-    task_system::Job task;              // a cancelled one (a load) made nothing to be taken
-    uint64_t key = 0;
-    md_str_t path = {};                    // an es_path constant
-    const md_system_t* sys = nullptr;
-    md_float3_t* xyz = nullptr;              // bohr, its copy
-    size_t num_cgtos = 0;
-    md_gpu_stream_t stream = nullptr;   // the task's, destroyed by it once its work is done (its staging given back)
-    md_gto_gpu_dmat_t dmat = nullptr;
-    md_tick_t t0 = 0;
-};
-
-static void dmat_build_destroy(DmatBuild* b, md_gpu_stream_t gl_stream) {
-    // only once its task has ended (dmat_build_take)
-    if (b->dmat) md_gto_gpu_dmat_destroy(gl_stream, b->dmat);
-    if (b->stream) md_gpu_stream_destroy(b->stream);    // of a task cancelled before it ran: nothing on it
-    free(b->xyz);
-    delete b;
-}
-
-// The build under way, taken once it is done: its dmat becomes the one in use. wait: waited for if it is not
-// done. Returns false while it is under way.
-static bool dmat_build_take(ApplicationState* state, bool wait) {
-    DmatBuild* b = (DmatBuild*)state->mold.gpu_dmat_build;
-    if (!b) return true;
-    if (wait) b->task.wait();
-    if (b->task.running()) return false;
-    state->mold.gpu_dmat_build = nullptr;
-    const bool made = b->task.status() == task_system::Status::Completed;
-    if (made && b->dmat) {
-        gpu_density_jobs_settle(state);     // one not yet issued reads the dmat in use
-        // its build is done on the GPU: the task waited for it before it ended (destroying its stream)
-        if (state->mold.gpu_dmat) md_gto_gpu_dmat_destroy(state->gpu_stream, state->mold.gpu_dmat);
-        state->mold.gpu_dmat = b->dmat;
-        state->mold.gpu_dmat_key = b->key;
-        b->dmat = nullptr;
-        MD_LOG_DEBUG("The density matrix of '" MD_STR_FMT "' made in %.1f ms (on a worker thread)", MD_STR_ARG(b->path), md_tick_to_milliseconds(md_tick_now() - b->t0));
-    } else if (made) {
-        state->mold.gpu_dmat_failed_key = b->key;     // made where it is asked for (density_dmat_ensure), which may fail as loudly
-    }
-    dmat_build_destroy(b, state->gpu_stream);
+static bool slice_equal(const md_attribute_slice_t& a, const md_attribute_slice_t& b) {
+    if (a.num_idx != b.num_idx) return false;
+    for (uint32_t i = 0; i < a.num_idx; ++i) if (a.idx[i] != b.idx[i]) return false;
     return true;
 }
 
-// Any other density a representation evaluates, as the packed float triangle the kernel reads: a transition density
-// is made by its provider on every read (seconds for a protein: md_attributes.h, VIRTUAL ATTRIBUTES), a density
-// property read from its file, either on the GL thread a stall of the frame as long. Extracted on a worker thread
-// straight into a device buffer of its own (the upload's staging), on a GPU stream of its own, and kept for the
-// evaluations that follow (state->mold.gpu_dpack): a new resolution or frame of the same density reads it again
-// from the device.
-struct DensityPackBuild {
+// The densities' tiles on the device (DensityGpuTiles, density_cache.h): one per density of the system (an excited
+// state's: per state, the DENSITY_CACHE_MAX_SLICED last used), the upload (md_gto_gpu_dmat_upload) of the density
+// cache's tiles (density_cache_tiles: kept since the load, or built from the factors), made by a pool task on a GPU
+// stream of its own and kept while the factors keep their versions and the atoms stay within the tiles' margin. Made
+// anew rather than refilled: the ones in use may be read by work still on the GPU, and are held by what reads them.
+struct GpuTilesBuild {
     task_system::Job task;              // a cancelled one (a load) made nothing to be taken
     uint64_t key = 0;
-    md_str_t path = {};                    // an es_path constant, or a path owned by the system's attribute table
+    std::string path;
     md_attribute_slice_t slice = {};
     const md_system_t* sys = nullptr;
-    size_t num_cgtos = 0;
-    md_gpu_stream_t stream = nullptr;   // the task's, destroyed by it once its uploads are done
-    md_gpu_addr_t buf = 0;
-    bool ok = false;
+    DensityCache* cache = nullptr;
+    std::vector<md_float3_t> xyz;       // bohr, its copy
+    md_gpu_stream_t stream = nullptr;   // the task's, destroyed by it once its upload is done
+    md_gto_gpu_dmat_t dm = nullptr;
+    std::shared_ptr<const DensityTiles> src;
     md_tick_t t0 = 0;
 };
 
-// What a packed density holds: the attribute, the slice of it and its version
-static uint64_t density_pack_key(const md_system_t& sys, const md_attribute_t& attr, const md_attribute_slice_t& slice) {
-    uint64_t key = md_hash64(attr.path.ptr, attr.path.len, 0x3a9d07c1);
-    key = md_hash64(&slice.num_idx, sizeof(slice.num_idx), key);
-    if (slice.num_idx > 0) key = md_hash64(slice.idx, sizeof(uint32_t) * slice.num_idx, key);
-    const uint64_t v = md_attributes_version(&sys.attributes, attr.id);
-    key = md_hash64(&v, sizeof(v), key);
-    return key ? key : 1;
+struct GpuTilesEntry {
+    std::string path;
+    md_attribute_slice_t slice = {};
+    uint64_t key = 0;                   // density_tiles_key of what tiles are made of
+    std::shared_ptr<const DensityGpuTiles> tiles;
+    uint64_t failed_key = 0;            // what could not be made (no factors): not tried again
+    GpuTilesBuild* build = nullptr;     // under way
+    uint64_t used = 0;                  // when it was last asked for (GpuTilesRegistry::clock)
+};
+
+struct GpuTilesRegistry {
+    std::vector<std::unique_ptr<GpuTilesEntry>> entries;    // where they are does not move as others are added
+    uint64_t clock = 0;
+};
+
+static bool gpu_tiles_take(ApplicationState* state, GpuTilesEntry& e, bool wait);
+
+static GpuTilesEntry& gpu_tiles_entry(ApplicationState* state, md_str_t path, const md_attribute_slice_t& slice) {
+    GpuTilesRegistry*& r = (GpuTilesRegistry*&)state->mold.gpu_tiles;
+    if (!r) r = new GpuTilesRegistry();
+    for (const std::unique_ptr<GpuTilesEntry>& e : r->entries) {
+        if (md_str_eq(md_str_t{e->path.data(), e->path.size()}, path) && slice_equal(e->slice, slice)) {
+            e->used = ++r->clock;
+            return *e;
+        }
+    }
+    if (slice.num_idx) {
+        // a new sliced one: the least recently used of the others goes once there are as many as are kept (what holds
+        // its tiles keeps them; the builds under way are waited for, and the jobs reading them issued first)
+        size_t n = 0, oldest = r->entries.size();
+        for (size_t i = 0; i < r->entries.size(); ++i) {
+            if (!r->entries[i]->slice.num_idx) continue;
+            ++n;
+            if (oldest == r->entries.size() || r->entries[i]->used < r->entries[oldest]->used) oldest = i;
+        }
+        if (n >= DENSITY_CACHE_MAX_SLICED) {
+            gpu_tiles_take(state, *r->entries[oldest], true);
+            gpu_density_jobs_settle(state);
+            r->entries.erase(r->entries.begin() + (ptrdiff_t)oldest);
+        }
+    }
+    r->entries.push_back(std::make_unique<GpuTilesEntry>());
+    GpuTilesEntry& e = *r->entries.back();
+    e.path.assign(path.ptr, path.len);
+    e.slice = slice;
+    e.used = ++r->clock;
+    return e;
 }
 
-// The build under way, taken once it is done: its buffer becomes the one in use. wait: waited for if it is not
-// done. Returns false while it is under way.
-static bool dpack_build_take(ApplicationState* state, bool wait) {
-    DensityPackBuild* b = (DensityPackBuild*)state->mold.gpu_dpack_build;
+// On a worker thread
+static void gpu_tiles_build_run(GpuTilesBuild* b) {
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_gto_basis_t basis = {};
+    if (md_gto_basis_extract_attributes(&basis, &b->sys->attributes, heap)) {
+        if (md_gto_basis_num_atoms(&basis) == b->xyz.size()) {
+            b->src = density_cache_tiles(b->cache, *b->sys, md_str_t{b->path.data(), b->path.size()}, b->slice.num_idx ? &b->slice : nullptr, &basis,
+                                         b->xyz[0].elem, sizeof(md_float3_t));
+            if (b->src) b->dm = md_gto_gpu_dmat_upload(b->stream, &b->src->dm);
+        }
+        md_gto_basis_free(&basis, heap);
+    }
+    md_gpu_stream_destroy(b->stream);   // once its upload is done: the tiles are then ready for any stream
+    b->stream = nullptr;
+    md_temp_trim();
+}
+
+static void gpu_tiles_build_destroy(GpuTilesBuild* b, md_gpu_stream_t gl_stream) {
+    // only once its task has ended
+    if (b->dm) md_gto_gpu_dmat_destroy(gl_stream, b->dm);
+    if (b->stream) md_gpu_stream_destroy(b->stream);    // of a task cancelled before it ran: nothing on it
+    delete b;
+}
+
+// The build under way of e, taken once it is done: its tiles become the ones handed out. wait: waited for if it is
+// not done. Returns false while it is under way.
+static bool gpu_tiles_take(ApplicationState* state, GpuTilesEntry& e, bool wait) {
+    GpuTilesBuild* b = e.build;
     if (!b) return true;
     if (wait) b->task.wait();
     if (b->task.running()) return false;
-    state->mold.gpu_dpack_build = nullptr;
-    const bool made = b->task.status() == task_system::Status::Completed;
-    if (made && b->ok) {
-        gpu_density_jobs_settle(state);     // one not yet all issued reads the buffer in use
-        if (state->mold.gpu_dpack) md_gpu_free(state->gpu_stream, state->mold.gpu_dpack);
-        state->mold.gpu_dpack = b->buf;
-        state->mold.gpu_dpack_key = b->key;
-        b->buf = 0;
-        MD_LOG_DEBUG("The density '" MD_STR_FMT "' extracted to the device in %.1f ms (on a worker thread)", MD_STR_ARG(b->path), md_tick_to_milliseconds(md_tick_now() - b->t0));
-    } else if (made) {
-        state->mold.gpu_dpack_failed_key = b->key;   // extracted where it is asked for, which fails as loudly
+    e.build = nullptr;
+    if (b->task.status() == task_system::Status::Completed) {
+        if (b->dm) {
+            gpu_density_jobs_settle(state);     // one not yet issued reads the tiles in use
+            auto t = std::make_shared<DensityGpuTiles>();
+            t->dm = b->dm;
+            t->src = b->src;
+            t->stream = state->gpu_stream;
+            b->dm = nullptr;
+            e.tiles = t;
+            e.key = b->key;
+            md_gto_gpu_dmat_info_t info;
+            md_gto_gpu_dmat_info(&info, t->dm);
+            MD_LOG_DEBUG("The tiles of '" MD_STR_FMT "'%s on the device in %.1f ms (on a worker thread): %zu of %zu tile pairs, %.1f MB",
+                         (int)e.path.size(), e.path.data(), e.slice.num_idx ? " (a slice)" : "", md_tick_to_milliseconds(md_tick_now() - b->t0), info.num_tiles, info.num_tiles_total,
+                         info.bytes / (1024.0 * 1024.0));
+        } else {
+            e.failed_key = b->key;
+        }
     }
-    if (b->buf) md_gpu_free(state->gpu_stream, b->buf);
-    if (b->stream) md_gpu_stream_destroy(b->stream);    // of a task cancelled before it ran: nothing on it
-    delete b;
+    gpu_tiles_build_destroy(b, state->gpu_stream);
     return true;
 }
 
-
-// For the representations' evaluations, which wait for it without waiting on it: true when the dmat holds the
-// SCF density at density_path for the atoms where they are (the evaluation can be issued), or when the density
-// does not go through one; false while it is being made on a worker thread, which this begins when it is not.
-static bool density_dmat_prepare(ApplicationState* state, md_str_t density_path) {
-    if (!density_is_scf(density_path) || !gpu_evaluation_ready(state) || !state->gpu_device) {
-        return true;
-    }
-    if (!dmat_build_take(state, false)) return false;
+int density_gpu_tiles_prepare(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice_ptr,
+                              std::shared_ptr<const DensityGpuTiles>* out) {
+    if (out) out->reset();
     const md_system_t& sys = state->mold.sys;
-    const uint64_t key = density_dmat_key(sys, density_path);
-    if (key == state->mold.gpu_dmat_failed_key) return true;
+    if (!state->gpu_device || !state->gpu_stream || !density_has_tiles(sys, density_path)) return -1;
+    const md_attribute_slice_t slice = slice_ptr ? *slice_ptr : md_attribute_slice_all();
+    GpuTilesEntry& e = gpu_tiles_entry(state, density_path, slice);
+    if (!gpu_tiles_take(state, e, false)) return 0;
+    const uint64_t key = density_tiles_key(sys, density_path, slice.num_idx ? &slice : nullptr);
+    if (key == e.failed_key) return -1;
 
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
     size_t num_atoms = 0;
     const md_float3_t* xyz = basis_atom_positions_extract(&num_atoms, temp, sys, state->mold.state);
-    if (!xyz || num_atoms != md_gto_gpu_basis_num_atoms(state->mold.gpu_basis)) {
-        return true;    // the evaluation fails as it would have
-    }
-    if (state->mold.gpu_dmat && state->mold.gpu_dmat_key == key && md_gto_gpu_dmat_pattern_valid(state->mold.gpu_dmat, (const float*)xyz, sizeof(md_float3_t))) {
-        return true;
+    if (!xyz || num_atoms == 0) return -1;
+    if (e.tiles && e.key == key && md_gto_gpu_dmat_pattern_valid(e.tiles->dm, (const float*)xyz, sizeof(md_float3_t))) {
+        if (out) *out = e.tiles;
+        return 1;
     }
 
-    DmatBuild* b = new DmatBuild();
+    GpuTilesBuild* b = new GpuTilesBuild();
     b->key = key;
-    b->path = density_path;
+    b->path.assign(density_path.ptr, density_path.len);
+    b->slice = slice;
     b->sys = &state->mold.sys;
-    b->num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
+    b->cache = density_cache_of(state);
+    b->xyz.assign(xyz, xyz + num_atoms);
     b->t0 = md_tick_now();
-    b->xyz = (md_float3_t*)malloc(sizeof(md_float3_t) * num_atoms);
-    b->stream = b->xyz ? md_gpu_stream_create(state->gpu_device, MD_GPU_STREAM_COMPUTE, "density matrix") : nullptr;
-    if (!b->stream) {
-        free(b->xyz);
-        delete b;
-        return true;    // made where it is asked for
-    }
-    md_memcpy(b->xyz, xyz, sizeof(md_float3_t) * num_atoms);
-    b->task.start(MD_STR_LIT("Density matrix: preparing"), [b]() {
-        b->dmat = density_dmat_pattern(b->stream, *b->sys, b->xyz);
-        if (b->dmat && !density_dmat_fill(b->stream, b->dmat, *b->sys, b->path, b->num_cgtos)) {
-            md_gto_gpu_dmat_destroy(b->stream, b->dmat);
-            b->dmat = nullptr;
-        }
-        md_gpu_stream_destroy(b->stream);   // once its work is done: the dmat is then ready for any stream
-        b->stream = nullptr;
-        md_temp_trim();     // the orbitals were read into this worker's temp arenas
-    });
-    state->mold.gpu_dmat_build = b;
-    return false;
-}
-
-// For the representations' evaluations, as density_dmat_prepare and for any density: true when the density at
-// density_path (sliced) can be issued now - an SCF density's dmat made, any other's packed triangle on the device
-// (state->mold.gpu_dpack) - or when it is not to be had this way (evaluated as it would have been); false while it
-// is being made on a worker thread, which this begins when it is not.
-static bool density_pack_prepare(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice_ptr) {
-    const md_attribute_slice_t s = slice_ptr ? *slice_ptr : md_attribute_slice_all();
-    if (s.num_idx == 0 && density_is_scf(density_path)) {
-        if (!density_dmat_prepare(state, density_path)) return false;
-        // through the dmat, unless it could not be made of the orbitals (not published): through the packed triangle
-        if (state->mold.gpu_dmat_failed_key != density_dmat_key(state->mold.sys, density_path)) return true;
-    }
-    if (!gpu_evaluation_ready(state) || !state->gpu_device) {
-        return true;
-    }
-    if (!dpack_build_take(state, false)) return false;
-    const md_system_t& sys = state->mold.sys;
-    const md_attribute_t* attr = md_attributes_find(&sys.attributes, density_path);
-    if (!attr) return true;
-    const uint64_t key = density_pack_key(sys, *attr, s);
-    if ((state->mold.gpu_dpack && key == state->mold.gpu_dpack_key) || key == state->mold.gpu_dpack_failed_key) return true;
-    const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
-    if (md_qm_extract_packed_symmetric_f32(nullptr, 0, &sys.attributes, attr, s, nullptr) != num_cgtos) {
-        return true;    // the evaluation fails as it would have, and says why
-    }
-
-    DensityPackBuild* b = new DensityPackBuild();
-    b->key = key;
-    b->path = attr->path;
-    b->slice = s;
-    b->sys = &state->mold.sys;
-    b->num_cgtos = num_cgtos;
-    b->t0 = md_tick_now();
-    b->stream = md_gpu_stream_create(state->gpu_device, MD_GPU_STREAM_COMPUTE, "packed density");
+    b->stream = md_gpu_stream_create(state->gpu_device, MD_GPU_STREAM_COMPUTE, "density tiles");
     if (!b->stream) {
         delete b;
-        return true;    // extracted where it is asked for
+        return -1;
     }
-    b->task.start(MD_STR_LIT("Density matrix: reading"), [b]() {
-        const md_attribute_t* a = md_attributes_find(&b->sys->attributes, b->path);
-        const size_t len = b->num_cgtos * (b->num_cgtos + 1) / 2;
-        if (a) {
-            b->buf = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, sizeof(float) * len).gpu;
-            float* dst = b->buf ? (float*)md_gpu_upload_begin(b->stream, b->buf, sizeof(float) * len) : nullptr;
-            if (dst) {
-                DensityIo io;
-                const bool extracted = md_qm_extract_packed_symmetric_f32(dst, len, &b->sys->attributes, a, b->slice, io.io) == b->num_cgtos;
-                b->ok = md_gpu_upload_end(b->stream) && extracted;
-            }
-        }
-        md_gpu_stream_destroy(b->stream);   // once its uploads are done: the buffer is then ready for any stream
-        b->stream = nullptr;
-        md_temp_trim();     // what the provider made in this worker's temp arenas
-    });
-    state->mold.gpu_dpack_build = b;
-    return false;
+    b->task.start(MD_STR_LIT("Density matrix: its tiles to the GPU"), [b]() { gpu_tiles_build_run(b); });
+    e.build = b;
+    return 0;
 }
 
-// The SCF density at density_path (orbital/{alpha,beta,total,difference}/density) in state->mold.gpu_dmat,
-// built on the device from its orbitals (md_qm_density_orbitals): on this thread unless a worker has made it
-// (density_dmat_prepare), and one under way is waited for. False for any other density, or one whose orbitals
-// are not published or that is zero: those go through the packed matrix.
-static bool density_dmat_ensure(ApplicationState* state, md_str_t density_path) {
-    if (!density_is_scf(density_path) || !state->gpu_stream || !state->mold.gpu_basis) {
-        return false;
+std::shared_ptr<const DensityGpuTiles> density_gpu_tiles_ensure(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice) {
+    std::shared_ptr<const DensityGpuTiles> t;
+    // at most twice: a build under way may be of what is no longer wanted (other factors, atoms since moved)
+    for (int i = 0; i < 3; ++i) {
+        const int r = density_gpu_tiles_prepare(state, density_path, slice, &t);
+        if (r != 0) return t;
+        gpu_tiles_take(state, gpu_tiles_entry(state, density_path, slice ? *slice : md_attribute_slice_all()), true);
     }
-    dmat_build_take(state, true);
-    const md_system_t& sys = state->mold.sys;
-    const uint64_t key = density_dmat_key(sys, density_path);
+    return nullptr;
+}
 
-    md_temp_scope_t temp = md_temp_begin();
-    MD_DEFER { md_temp_end(temp); };
-    size_t num_atoms = 0;
-    const md_float3_t* xyz = basis_atom_positions_extract(&num_atoms, temp, sys, state->mold.state);
-    if (!xyz || num_atoms != md_gto_gpu_basis_num_atoms(state->mold.gpu_basis)) {
-        return false;
-    }
-    // A pattern made where the atoms were: kept while they stay within the margin, else made again
-    if (state->mold.gpu_dmat && !md_gto_gpu_dmat_pattern_valid(state->mold.gpu_dmat, (const float*)xyz, sizeof(md_float3_t))) {
-        md_gto_gpu_dmat_destroy(state->gpu_stream, state->mold.gpu_dmat);
-        state->mold.gpu_dmat = nullptr;
-    }
-    if (!state->mold.gpu_dmat) {
-        state->mold.gpu_dmat = density_dmat_pattern(state->gpu_stream, sys, xyz);
-        state->mold.gpu_dmat_key = 0;
-        if (!state->mold.gpu_dmat) {
-            return false;
-        }
-    }
-    if (key != state->mold.gpu_dmat_key) {
-        if (!density_dmat_fill(state->gpu_stream, state->mold.gpu_dmat, sys, density_path, md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis))) {
-            return false;
-        }
-        state->mold.gpu_dmat_key = key;
-    }
-    return true;
+// Every density's tiles let go of (those still held by what reads them go with it), the builds under way waited for
+static void gpu_tiles_free(ApplicationState* state) {
+    GpuTilesRegistry* r = (GpuTilesRegistry*)state->mold.gpu_tiles;
+    if (!r) return;
+    for (const std::unique_ptr<GpuTilesEntry>& e : r->entries) gpu_tiles_take(state, *e, true);
+    delete r;
+    state->mold.gpu_tiles = nullptr;
+}
+
+// For the representations' evaluations, which wait for it without waiting on it: true when the density at density_path
+// (sliced) has its tiles on the device for the atoms where they are (density_gpu_tiles_prepare: the evaluation can be
+// issued), or when they are not to be had (the evaluation fails, and says why); false while they are being made on a
+// worker thread, which this begins when they are not.
+static bool density_tiles_prepare(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice) {
+    if (!gpu_evaluation_ready(state) || !state->gpu_device) return true;
+    return density_gpu_tiles_prepare(state, density_path, slice) != 0;
 }
 
 static bool density_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
@@ -5382,63 +5165,30 @@ static bool density_to_gpu_volume(ApplicationState* state, const md_grid_t& grid
     }
     gpu_density_jobs_settle(state);     // the inputs are changed below
 
-    const md_system_t&       sys       = state->mold.sys;
-    const md_system_state_t& sys_state = state->mold.state;
-    const md_attribute_slice_t s = slice ? *slice : md_attribute_slice_all();
-    const md_attribute_t* attr = md_attributes_find(&sys.attributes, density_path);
-    if (!attr) {
-        MD_LOG_DEBUG("No density published at '" MD_STR_FMT "'", MD_STR_ARG(density_path));
+    const md_system_t& sys = state->mold.sys;
+    if (!gpu_atoms_ensure_uploaded(state, sys, state->mold.state)) {
         return false;
     }
 
+    // Through the density's tiles on the device (density_gpu_tiles_ensure), the one copy of it there: no matrix on the
+    // host, and only the AO pairs the evaluation reads. Kept until the next evaluation has been issued (gpu_tiles_take
+    // settles the jobs before it lets go of them)
+    const std::shared_ptr<const DensityGpuTiles> t = density_gpu_tiles_ensure(state, density_path, slice);
+    if (!t) {
+        MD_LOG_ERROR("No density to evaluate at '" MD_STR_FMT "': it is made of factors (orbitals, or an excited state's) the system does not have",
+                     MD_STR_ARG(density_path));
+        return false;
+    }
     const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
-    const size_t dim = md_qm_extract_packed_symmetric_f32(nullptr, 0, &sys.attributes, attr, s, nullptr);
-    if (dim == 0) {
+    if (num_cgtos != t->src->dm.num_ao) {
+        MD_LOG_ERROR("The uploaded basis spans %zu atomic orbitals and the density's tiles %u", num_cgtos, t->src->dm.num_ao);
         return false;
     }
-    if (num_cgtos != dim) {
-        MD_LOG_ERROR("The uploaded basis spans %zu atomic orbitals and the density matrix %zu", num_cgtos, dim);
-        return false;
-    }
-    if (!gpu_atoms_ensure_uploaded(state, sys, sys_state)) {
-        return false;
-    }
-
-    // An SCF density through the dmat, built on the device from its orbitals: no matrix on the host, and
-    // only the AO pairs the evaluation reads
-    if (s.num_idx == 0 && density_dmat_ensure(state, density_path)) {
-        density_gpu_launch(state, grid, op, state->mold.gpu_dmat, out_job);
-        return true;
-    }
-
-    // Extracted on a worker thread for a representation (density_pack_prepare): on the device already
-    dpack_build_take(state, false);
-    if (state->mold.gpu_dpack && state->mold.gpu_dpack_key == density_pack_key(sys, *attr, s)) {
-        density_gpu_launch(state, grid, op, nullptr, out_job, state->mold.gpu_dpack);
-        return true;
-    }
-
-    // Straight into the upload buffer: the packed float triangle is exactly what the kernel reads, so
-    // a packed attribute - a density property read from its file - never exists in any other form
-    float* dst = (float*)md_gpu_upload_begin(state->gpu_stream, state->gpu_coeff, md_gto_gpu_coeff_size_density(num_cgtos));
-    if (!dst) {
-        return false;
-    }
-    DensityIo io;
-    const bool extracted = md_qm_extract_packed_symmetric_f32(dst, dim * (dim + 1) / 2, &sys.attributes, attr, s, io.io) == dim;
-    md_gpu_upload_end(state->gpu_stream);
-    if (!extracted) {
-        return false;
-    }
-
-    density_gpu_launch(state, grid, op, nullptr, out_job);
+    density_gpu_launch(state, grid, op, t->dm, out_job);
     return true;
 }
 #endif
 
-// The backend choice, over a density matrix the caller already holds. density_evaluate below is
-// this plus the extract, and a caller which has cached the matrix - the QM residue does, because
-// the transition densities are rebuilt on every read - calls this one and skips the rebuild.
 bool gpu_volume_evaluation_available(const ApplicationState* state) {
 #if MD_ENABLE_GPU
     return state && gpu_evaluation_ready(state);
@@ -5446,23 +5196,6 @@ bool gpu_volume_evaluation_available(const ApplicationState* state) {
     (void)state;
     return false;
 #endif
-}
-
-bool density_matrix_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid,
-                             const double* density_matrix, size_t dim, md_gto_op_t op) {
-    MD_ASSERT(state);
-    if (!density_matrix || dim == 0) {
-        return false;
-    }
-
-#if MD_ENABLE_GPU
-    if (gpu_evaluation_ready(state)) {
-        return density_matrix_evaluate_to_gpu_volume(state, grid, density_matrix, dim, op) && gpu_volume_readback(state, vol_tex, grid);
-    }
-#endif
-    (void)vol_tex; (void)grid; (void)op;
-    gpu_evaluation_unavailable("a density");
-    return false;
 }
 
 bool density_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_str_t density_path,
@@ -5581,7 +5314,6 @@ static uint64_t es_source_hash(const ApplicationState* state, const ElectronicSt
     h = md_hash64(&es.shown.orbital_idx,                  sizeof(es.shown.orbital_idx), h);
     h = md_hash64(&es.shown.excited_state_idx,            sizeof(es.shown.excited_state_idx), h);
     h = md_hash64(&es.shown.nto_lambda_idx,               sizeof(es.shown.nto_lambda_idx), h);
-    h = md_hash64(&es.shown.density_property_key,         sizeof(es.shown.density_property_key), h);
     return h;
 }
 
@@ -5591,10 +5323,10 @@ static int es_source_ready(ApplicationState* state, const ElectronicStructureRep
 #if MD_ENABLE_GPU
     // a density job under way, of any representation: an evaluation now would wait for its counts
     if (gpu_density_job_pending(state)) return 0;
-    // a density's matrix, made on a worker thread (an SCF density's dmat, another's packed triangle)
+    // a density's tiles on the device, made on a worker thread
     md_str_t path = {};
     md_attribute_slice_t slice = {};
-    if (es_volume_density(&path, &slice, es, state->mold.sys) && !density_pack_prepare(state, path, &slice)) return 0;
+    if (es_volume_density(&path, &slice, es) && !density_tiles_prepare(state, path, slice.num_idx ? &slice : nullptr)) return 0;
 #endif
     if (es.shown.source == ElectronicStructureSource::NaturalTransitionOrbital && !es_nto_ready(state, (size_t)es.shown.excited_state_idx)) return 0;
     if (electronic_structure_source_is_surface_field(es.shown.source)) return -1;   // as a surface field, into the volume
@@ -5728,11 +5460,13 @@ static int es_source_volume_poll(ApplicationState* state, Representation* rep, c
     // field is made of (an electrostatic potential's distribution) and evaluates again
     desc.source_hash = es_source_hash(state, g);
     desc.band_hash   = 1;
+    desc.density_cache = density_cache_of(state);
     if (surface_field_uses_basis(kind)) {
         desc.basis_atom_xyz = basis_atom_positions_extract(&desc.num_basis_atoms, temp, sys, state->mold.state);
     }
 #if MD_ENABLE_GPU
     desc.gpu_stream = state->gpu_stream;
+    if (surface_field_is_orbital_ratio(desc.kind)) density_gpu_tiles_prepare(state, es_path::total_density, nullptr, &desc.gpu_density_tiles);
 #endif
     SurfaceFieldVolume& fv = es.source_vol;
     if (!surface_field_update(&fv, desc)) return -1;
@@ -5793,8 +5527,8 @@ bool electronic_structure_representation_update(ApplicationState* state, Represe
         }
         // What the evaluation needs, which the frame does not wait for: the volume's last evaluation off the GPU
         // (its readback in flight: a new one now would wait for it, and the volume's texture be remade under
-        // it), and a density's matrix, made on a worker thread (an SCF density's dmat, another's packed
-        // triangle). Until then the volume shown stays, and this is asked again next frame.
+        // it), and a density's tiles on the device, made on a worker thread. Until then the volume shown stays,
+        // and this is asked again next frame.
         if (needs_volume) {
             // (a density job under way of any representation, not yet all issued: an evaluation now would issue
             // all it has left at once)
@@ -5802,8 +5536,8 @@ bool electronic_structure_representation_update(ApplicationState* state, Represe
             md_attribute_slice_t slice = {};
             if ((es.density_vol.gpu && gpu_volume_job_in_flight_for(state, es.density_vol.gpu)) || gpu_density_job_pending(state)) {
                 ready = false;
-            } else if (es_volume_density(&path, &slice, es, state->mold.sys)) {
-                ready = density_pack_prepare(state, path, &slice);
+            } else if (es_volume_density(&path, &slice, es)) {
+                ready = density_tiles_prepare(state, path, slice.num_idx ? &slice : nullptr);
             }
         }
 #endif
@@ -5856,33 +5590,13 @@ bool electronic_structure_representation_update(ApplicationState* state, Represe
     return done;
 }
 
-// Every leaf under the density property group is one property, in the table's own path order. The
-// label is the attribute's own, falling back to the last segment of its path when the file gave it
-// none - both borrowed from the table, so nothing is copied and nothing has to be freed.
-//
-// Counts past 'cap' on purpose: the return value is how many the system HAS, so a caller with a
-// fixed buffer can tell that it saw all of them.
-size_t density_properties_gather(DensityProperty out[], size_t cap, const md_system_t& sys) {
-    size_t count = 0;
-    for (md_attribute_iter_t it = md_attributes_iter(&sys.attributes, es_path::density_property); md_attributes_next(&it);) {
-        const md_attribute_t* attr = it.attr;
-        if (out && count < cap) {
-            const md_str_t label = md_str_empty(attr->label) ? md_attribute_leaf(attr) : attr->label;
-            out[count] = { .key = attr->id, .label = label };
-        }
-        count += 1;
-    }
-    return count;
-}
-
 ElectronicStructureSourceFlags es_source_mask(const md_system_t& sys) {
     ElectronicStructureSourceFlags mask = 0;
 
     if (attribute_exists(sys, es_path::alpha_coefficient))  mask |= ElectronicStructureSourceFlag_MolecularOrbital;
-    if (attribute_exists(sys, es_path::alpha_density))      mask |= ElectronicStructureSourceFlag_ElectronDensity;
+    if (md_qm_density_factors_available(&sys, es_path::alpha_density)) mask |= ElectronicStructureSourceFlag_ElectronDensity;
     if (attribute_exists(sys, es_path::nto_particle))       mask |= ElectronicStructureSourceFlag_NaturalTransitionOrbital;
-    if (attribute_exists(sys, es_path::attachment_density)) mask |= ElectronicStructureSourceFlag_TransitionDensity;
-    if (density_properties_gather(nullptr, 0, sys) > 0)        mask |= ElectronicStructureSourceFlag_DensityProperty;
+    if (md_qm_density_factors_available(&sys, es_path::attachment_density)) mask |= ElectronicStructureSourceFlag_TransitionDensity;
     // ELF and LOL take the occupied orbitals' gradients: the orbitals with their occupations, and a basis whose
     // derivatives are within what is evaluated (no g functions)
     if (attribute_exists(sys, es_path::alpha_coefficient) && md_qm_kinetic_available(&sys)) {
@@ -5914,23 +5628,6 @@ bool electronic_structure_select_available_source(ElectronicStructureRepresentat
                 electronic_structure_set_source_defaults(es);
                 break;
             }
-        }
-    }
-
-    // The same rule the representation window applies when it draws: a key naming none of the
-    // properties this system has is replaced by the first one.
-    if (es->shown.source == ElectronicStructureSource::DensityProperty) {
-        DensityProperty props[DensityProperty::MaxCount];
-        const size_t num_props = MD_MIN(density_properties_gather(props, MD_COUNTOF(props), sys), MD_COUNTOF(props));
-        bool found = false;
-        for (size_t i = 0; i < num_props; ++i) {
-            if (props[i].key == es->shown.density_property_key) {
-                found = true;
-                break;
-            }
-        }
-        if (!found && num_props > 0) {
-            es->shown.density_property_key = props[0].key;
         }
     }
 
@@ -7020,7 +6717,6 @@ InteractionSurfaceViewTransformResult interaction_surface_view_transform_apply(V
             input.screen_size = state.surface_size;
             input.dolly_delta = scroll_delta;
             input.fov_y = args.camera.fov_y;
-            input.ndc_center = args.view_shift;
 
             TrackballFlags flags = TrackballFlags_None;
             if (state.active) {
@@ -7232,7 +6928,7 @@ void file_queue_process(ApplicationState* state) {
                         recompute_atom_visibility_mask(state);
                         state->mold.interpolate_system_state = true;
                         state->mold.dirty_gpu_buffers |= MolBit_ClearVelocity;
-                        reset_view(&state->view.camera, state->mold.state, &state->representation.visibility_mask, state->view.camera.fov_y, state->view.region);
+                        reset_view(&state->view.camera, state->mold.state, &state->representation.visibility_mask, state->view.camera.fov_y, view_aspect_ratio(*state));
                     }
                 }
             }
@@ -7240,7 +6936,7 @@ void file_queue_process(ApplicationState* state) {
     }
 }
 
-void reset_view(ViewTransform* transform, const md_system_state_t& state, const md_bitset_t* mask, float fov_y, const ViewRegion& region, const md_system_t* sys, int assembly) {
+void reset_view(ViewTransform* transform, const md_system_state_t& state, const md_bitset_t* mask, float fov_y, float aspect_ratio, const md_system_t* sys, int assembly) {
     MD_ASSERT(transform);
     if (!state.num_atoms) return;
 
@@ -7287,7 +6983,7 @@ void reset_view(ViewTransform* transform, const md_system_state_t& state, const 
             md_float3x3_t A = {};
             md_unitcell_A_extract(A.elem, &state.unitcell);
             const md_float3_t cell_offset = -md_float3x3_mul_float3(A, md_float3_set1(0.5f));
-            *transform = camera_compute_default_view(xyz, n, nullptr, n, nullptr, fov_y, region);
+            *transform = camera_compute_default_view(xyz, n, nullptr, n, nullptr, fov_y, aspect_ratio);
             transform->position = transform->position + cell_offset;
             return;
         }
@@ -7322,13 +7018,13 @@ void reset_view(ViewTransform* transform, const md_system_state_t& state, const 
         md_float3_t aabb_min = {}, aabb_max = {};
         md_geom_aabb(aabb_min.elem, aabb_max.elem, (const float*)state.xyz, 0, indices, count);
         const md_float3_t center = (aabb_min + aabb_max) * 0.5f;
-        transform->distance = camera_fit_distance(state.xyz, indices, count, center, transform->orientation, fov_y, region);
+        transform->distance = camera_fit_distance(state.xyz, indices, count, center, transform->orientation, fov_y, aspect_ratio);
         transform->position = center + cell_offset + transform->orientation * md_float3_set(0, 0, transform->distance);
         return;
     }
 
     // See camera_compute_default_view for what it considers a good view of what
-    *transform = camera_compute_default_view(state.xyz, state.num_atoms, indices, count, has_cell ? &A : nullptr, fov_y, region);
+    *transform = camera_compute_default_view(state.xyz, state.num_atoms, indices, count, has_cell ? &A : nullptr, fov_y, aspect_ratio);
     transform->position = transform->position + cell_offset;
 }
 
@@ -7430,6 +7126,10 @@ void ViamdEventHandler::process_events(const viamd::Event* events, size_t num_ev
                 if (!rep.type_is_valid || !representation_shown(*state, rep)) continue;
                 if (rep.type == RepresentationType::Glyphs && glyphs_update(&rep.glyphs, state->mold.sys, state->mold.state)) {
                     picking_range_reserve(NULL, space, PickingDomain_Glyph, glyphs_count(rep.glyphs), rep.node.id);
+                }
+                if (rep.type == RepresentationType::VdwSurface) {
+                    // its spheres and points on the frame, as the glyphs' (it picks as the atoms: nothing to reserve)
+                    vdw_surface_update(&rep.vdw, state->mold.sys, state->mold.state);
                 }
                 const size_t count = representation_weak_bond_count(*state, rep);
                 if (count > 0) picking_range_reserve(NULL, space, PickingDomain_Bond, count, rep.node.id);

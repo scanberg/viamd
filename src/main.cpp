@@ -43,7 +43,6 @@
 #include <gfx/camera_utils.h>
 #include <gfx/postprocessing_utils.h>
 #include <iso_meshes.h>
-#include <gpu_job.h>
 #include <md_render_bridge.h>
 #include <density_map.h>
 #include <app/imgui_impl_md_gpu.h>
@@ -90,9 +89,9 @@
 #define NOTIFICATION_DISPLAY_TIME_IN_SECONDS 5.0
 #define MEASURE_EVALUATION_TIME 1
 #define VIAMD_RECOMPUTE_ORBITAL_PER_FRAME 0
-// What a frame spends issuing the GPU jobs' next pieces, all of them (gpu_job.h): the pieces are the GPU's time, this
-// is the frame's
-#define GPU_JOBS_BUDGET_MS 6.0
+// What a frame spends advancing the step jobs, all of them (task_system::poll): issuing the next pieces of the work on
+// the GPU, whose pieces are the GPU's time, this is the frame's
+#define STEP_JOBS_BUDGET_MS 6.0
 
 // Global data for application
 // Grows mask by the atoms within radius (Angstrom) of those it holds, within viable_mask when given
@@ -365,13 +364,25 @@ static inline bool screenshot_offscreen(const ApplicationState* state) {
     return screenshot_pending(state) && state->screenshot.hide_gui;
 }
 
-// Where the view's focus is seen (ViewRegion): where the windows leave it uncovered, moved over in clip space by this. Not
-// in a screenshot without the windows, which shows it in the middle.
-static inline md_float2_t view_shift(const ApplicationState* state) {
-    return screenshot_offscreen(state) ? md_float2_t{0, 0} : state->view.shift;
-}
+// The main view in the framebuffer (view.screen_pos, view.screen_size at its pixels per point): its pixels, x, y from the
+// framebuffer's bottom left. All of the framebuffer before the view has a size.
+struct ViewPixels {
+    int x = 0, y = 0;
+    uint32_t width = 0, height = 0;
+};
 
-static ViewRegion main_view_uncovered_region(const ApplicationState& state, const ImGuiWindow* canvas);
+static ViewPixels view_pixels(const ApplicationState* state) {
+    const int fb_w = (int)state->app.framebuffer.width, fb_h = (int)state->app.framebuffer.height;
+    const md_float2_t pos = state->view.screen_pos, size = state->view.screen_size;
+    if (!(size.x > 0.0f && size.y > 0.0f)) return {0, 0, (uint32_t)MD_MAX(fb_w, 0), (uint32_t)MD_MAX(fb_h, 0)};
+    const ImVec2 scl = ImGui::GetIO().DisplayFramebufferScale;
+    const ImVec2 org = ImGui::GetMainViewport()->Pos;
+    const int x0 = MD_CLAMP((int)roundf((pos.x - org.x) * scl.x), 0, fb_w);
+    const int y0 = MD_CLAMP((int)roundf((pos.y - org.y) * scl.y), 0, fb_h);
+    const int x1 = MD_CLAMP((int)roundf((pos.x + size.x - org.x) * scl.x), x0, fb_w);
+    const int y1 = MD_CLAMP((int)roundf((pos.y + size.y - org.y) * scl.y), y0, fb_h);
+    return {x0, fb_h - y1, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0)};
+}
 
 //static void update_density_volume_texture(ApplicationState* state);
 
@@ -391,7 +402,7 @@ static void draw_async_task_window(ApplicationState* state);
 static void draw_script_editor_window(ApplicationState* state);
 static void draw_script_reference_window(ApplicationState* state);
 static void open_script_reference(ApplicationState* state, md_str_t topic, bool take_focus = true);
-static void draw_coordinate_system_widget_window(ViewTransform* target, const ViewTransform& current);
+static void draw_coordinate_system_widget_window(ViewTransform* target, const ViewTransform& current, md_float2_t view_pos, md_float2_t view_size);
 
 static void draw_debug_window(ApplicationState* state);
 static void draw_profiler_window(ApplicationState* state);
@@ -631,7 +642,6 @@ int main(int argc, char** argv) {
     app_settings::bind(MD_STR_LIT("keep_representations"), &state.settings.keep_representations);
     app_settings::bind(MD_STR_LIT("exact_isosurfaces"), &state.settings.exact_isosurfaces);
     app_settings::bind(MD_STR_LIT("isosurface_rendering"), &state.settings.isosurface_rendering);
-    app_settings::bind(MD_STR_LIT("focus_in_free_space"), &state.settings.focus_in_free_space);
     app_settings::bind(MD_STR_LIT("font_size"), &state.settings.font_size);
     app_settings::on_apply(apply_font_size, &state);
     // What the computer can handle, not what a figure looks like: kept per user as it is, never in a workspace
@@ -833,10 +843,12 @@ int main(int argc, char** argv) {
         PUSH_GPU_SECTION("Start");
         application::update(&state.app);
         
-        // This needs to happen first (in imgui events) to enable docking of imgui windows
-#if VIAMD_IMGUI_ENABLE_DOCKSPACE
-        ImGui::CreateDockspace();
-#endif
+        // First, so that windows dock into it. What they leave free is the main view (view.screen_pos)
+        {
+            const ImRect view_rect = ImGui::CreateDockspace();
+            state.view.screen_pos  = vec_cast(view_rect.Min);
+            state.view.screen_size = vec_cast(view_rect.GetSize());
+        }
 
         const size_t num_frames  = run_num_frames(&state);
         const size_t last_frame  = num_frames > 0 ? num_frames - 1 : 0;
@@ -859,9 +871,9 @@ int main(int argc, char** argv) {
             md_gpu_device_poll(state.gpu_device);
         }
 #endif
-        // The GPU work over frames (gpu_job.h): every job advanced, a few ms in all
-        gpu_jobs_poll(GPU_JOBS_BUDGET_MS);
-        // The density evaluations whose counts have come back: the rest of them issued, their readbacks queued
+        // The work over frames (task_system step jobs, the GPU's): every job advanced, a few ms in all
+        task_system::poll(STEP_JOBS_BUDGET_MS);
+        // The volumes evaluated on the GPU whose results the step jobs above have brought back: into their GL textures
         gpu_volume_jobs_poll(&state);
         // What the isosurface meshes' pool tasks left behind that nobody wants any more
         iso_meshes_collect();
@@ -893,18 +905,16 @@ int main(int argc, char** argv) {
 
         //ImGui::ShowDemoWindow();
 
-        draw_coordinate_system_widget_window(&state.view.target, state.view.camera);
+        draw_coordinate_system_widget_window(&state.view.target, state.view.camera, state.view.screen_pos, state.view.screen_size);
         draw_representation_legends(state);
         POP_GPU_SECTION();
 
         PUSH_GPU_SECTION("Viewport");
-        ImGui::BeginCanvas("Main interaction window", true);
-        const ImGuiWindow* canvas_window = ImGui::GetCurrentWindow();
+        // Over the main view, where the docked windows leave it (view.screen_pos)
+        ImGui::BeginCanvas("Main interaction window", ImRect(vec_cast(state.view.screen_pos), vec_cast(state.view.screen_pos + state.view.screen_size)), true);
         ImVec2 view_size = ImGui::GetContentRegionAvail();
         // The planes of the representations first (es_planes.h): while the mouse is theirs, the view neither turns nor picks
-        // (over the whole viewport, as the scene is drawn: the canvas's content starts under its menu bar)
-        const ImGuiViewport* main_viewport = ImGui::GetMainViewport();
-        const bool planes_capture = es_planes_gizmo(&state, vec_cast(main_viewport->Pos), vec_cast(main_viewport->Size));
+        const bool planes_capture = es_planes_gizmo(&state, state.view.screen_pos, state.view.screen_size);
         if (planes_capture) ImGui::BeginDisabled();
         InteractionSurfaceState surface_state = interaction_surface(interaction_surface_main, vec_cast(view_size));
         if (planes_capture) ImGui::EndDisabled();
@@ -918,7 +928,7 @@ int main(int argc, char** argv) {
         if (surface_state.hovered) {
             // md_render is asked about the pixel under the mouse (rows from the top of the scene drawn, which covers
             // the window as the canvas's bottom does), and its newest answer is the hit
-            const float pixel_scale = (float)state.target.width / (float)MD_MAX(state.app.framebuffer.width, 1);
+            const float pixel_scale = (float)state.target.width / (float)MD_MAX(view_pixels(&state).width, 1u);
             const ImVec2 px = ImVec2(surface_state.mouse_local.x, surface_state.surface_size.y - surface_state.mouse_local.y) *
                               ImGui::GetIO().DisplayFramebufferScale * pixel_scale;
             md_render_bridge_pick(&state, px.x, (float)state.target.height - px.y);
@@ -984,20 +994,17 @@ int main(int argc, char** argv) {
         InteractionSurfaceViewTransformArgs view_args = {
             .camera = state.view.camera,
             .trackball_param = state.view.trackball_param,
-            .view_shift = state.view.shift,
         };
 
         InteractionSurfaceViewTransformResult view_result = interaction_surface_view_transform_apply(&state.view.target, surface_state, view_args);
         if (view_result.reset_requested) {
-            // What is focused on is seen in the middle of what the windows leave in view, rather than behind them
-            state.view.region = state.settings.focus_in_free_space ? main_view_uncovered_region(state, canvas_window) : ViewRegion{};
             ViewTransform reset_transform = {};
             if (hit.depth < 1.0f) {
                 reset_transform.distance = state.view.target.distance;
                 reset_transform.orientation = state.view.camera.orientation;
                 reset_transform.position = hit.world_pos + state.view.camera.orientation * md_float3_set(0, 0, state.view.target.distance);
             } else {
-                reset_view(&reset_transform, state.mold.state, &state.representation.visibility_mask, state.view.camera.fov_y, state.view.region,
+                reset_view(&reset_transform, state.mold.state, &state.representation.visibility_mask, state.view.camera.fov_y, view_aspect_ratio(state),
                            &state.mold.sys, state.view.assembly);
             }
             state.view.target = reset_transform;
@@ -1006,7 +1013,6 @@ int main(int argc, char** argv) {
         draw_context_popup(&state, state.context_menu_hit);
 
         camera_animate(&state.view.camera, state.view.target, state.app.timing.delta_s);
-        camera_animate_shift(&state.view.shift, view_region_center(state.view.region), state.app.timing.delta_s);
 
         ImGuiWindow* win = ImGui::GetCurrentContext()->HoveredWindow;
         if (win && strcmp(win->Name, "Main interaction window") == 0) {
@@ -1399,7 +1405,9 @@ int main(int argc, char** argv) {
                 ImDrawList* dl = window->DrawList;
                 MD_ASSERT(dl);
 
-                const md_float2_t res = { (float)state.app.window.width, (float)state.app.window.height };
+                // Over the main view (view.screen_pos)
+                const md_float2_t org = state.view.screen_pos;
+                const md_float2_t res = state.view.screen_size;
                 const md_float4x4_t mvp = state.view.param.matrix.curr.proj_no_jitter * state.view.param.matrix.curr.view;
 
                 // Script text
@@ -1433,7 +1441,7 @@ int main(int argc, char** argv) {
                     const ImVec2 text_size = ImGui::CalcTextSize(str.beg(), str.end());
 
                     if (-1 < c.x && c.x < 1 && -1 < c.y && c.y < 1 && -1 < c.z && c.z < 1) {
-                        ImVec2 tc = {(c.x * 0.5f + 0.5f) * res.x, (-c.y * 0.5f + 0.5f) * res.y};
+                        ImVec2 tc = {org.x + (c.x * 0.5f + 0.5f) * res.x, org.y + (-c.y * 0.5f + 0.5f) * res.y};
                         ImVec2 p0 = tc - text_size * 0.5f;
                         ImVec2 p1 = tc + text_size * 0.5f;
                         dl->AddRectFilled(p0 - rect_padding, p1 + rect_padding, rect_color, rect_rounding);
@@ -1500,7 +1508,7 @@ int main(int argc, char** argv) {
                 state.view.target.position = md_float4x4_mul_float3(state.mold.unitcell_transform, state.view.target.position, 1.0f);
             }
             else {
-                reset_view(&state.view.target, state.mold.state, (const md_bitset_t*)nullptr, state.view.camera.fov_y, state.view.region, &state.mold.sys, state.view.assembly);
+                reset_view(&state.view.target, state.mold.state, (const md_bitset_t*)nullptr, state.view.camera.fov_y, view_aspect_ratio(state), &state.mold.sys, state.view.assembly);
             }
         }
 
@@ -1612,13 +1620,12 @@ int main(int argc, char** argv) {
         surface_field_free(&state.representation.reps[i].electronic_structure.field_vol);
         surface_field_free(&state.representation.reps[i].electronic_structure.source_vol);
     }
-    gpu_jobs_cancel_all();          // the GPU jobs left: their pieces in flight complete, their memory goes after them
     iso_meshes_shutdown(&state);    // what the isosurface meshes' pool tasks made, on the GPU stream
     // Its preload is a pool job: before the pool goes. Whatever else reads it was waited for above (the fields' builds)
     density_cache_destroy(state.mold.density_cache);
     state.mold.density_cache = nullptr;
     VIAMD_LOG_DEBUG("Shutting down task system...");
-    task_system::shutdown();
+    task_system::shutdown();        // the step jobs left end first: their pieces in flight complete, their memory goes after
 
 #if MD_ENABLE_GPU
     if (state.gpu_device) {
@@ -1719,38 +1726,7 @@ static void update_view_param(ApplicationState* data) {
         param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
     }
 
-    // What the view is focused on is seen where the windows leave it uncovered (view_shift)
-    const md_float2_t shift = view_shift(data);
-    if (shift != md_float2_t{0, 0}) {
-        const md_float4x4_t to_shifted   = md_float4x4_translate( shift.x,  shift.y, 0.0f);
-        const md_float4x4_t from_shifted = md_float4x4_translate(-shift.x, -shift.y, 0.0f);
-        param.matrix.curr.proj           = to_shifted * param.matrix.curr.proj;
-        param.matrix.curr.proj_no_jitter = to_shifted * param.matrix.curr.proj_no_jitter;
-        param.matrix.inv.proj            = param.matrix.inv.proj * from_shifted;
-    }
-
     param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
-}
-
-// The part of the main view that the windows leave in view, as a region of it: the main view is drawn over all of
-// the main viewport, behind the windows. All of it when they leave too little to show anything in.
-static ViewRegion main_view_uncovered_region(const ApplicationState& state, const ImGuiWindow* canvas) {
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const ImRect bounds = ImRect(viewport->Pos, viewport->Pos + viewport->Size);
-    const ImRect rect = ImGui::LargestUncoveredRect(bounds, canvas);
-
-    ViewRegion region = {.aspect_ratio = (float)state.target.width / (float)state.target.height};
-
-    // Smallest side, relative to that of the viewport, that is still worth fitting into
-    const float MIN_SIDE = 0.25f;
-    if (ImMin(rect.GetWidth(), rect.GetHeight()) >= MIN_SIDE * ImMin(bounds.GetWidth(), bounds.GetHeight())) {
-        // Normalized device coordinates have y up
-        const ImVec2 p0 = (rect.Min - bounds.Min) / bounds.GetSize();
-        const ImVec2 p1 = (rect.Max - bounds.Min) / bounds.GetSize();
-        region.min = {p0.x * 2.0f - 1.0f, 1.0f - p1.y * 2.0f};
-        region.max = {p1.x * 2.0f - 1.0f, 1.0f - p0.y * 2.0f};
-    }
-    return region;
 }
 
 // ### DRAW WINDOWS ###
@@ -1833,7 +1809,8 @@ static void draw_main_menu(ApplicationState* data) {
                                         "FXAA, or no anti-aliasing, upscales each frame on its own: softer.\n"
                                         "Screenshots are rendered at the full resolution.");
                 uint32_t rw = 0, rh = 0;
-                render_size(data, data->app.framebuffer.width, data->app.framebuffer.height, &rw, &rh);
+                const ViewPixels vpx = view_pixels(data);
+                render_size(data, vpx.width, vpx.height, &rw, &rh);
                 char size_text[32];
                 snprintf(size_text, sizeof(size_text), "%u x %u", rw, rh);
                 ImGui::SetNextItemWidth(prop::control_width_before(size_text));
@@ -1860,7 +1837,7 @@ static void draw_main_menu(ApplicationState* data) {
                 ImGui::Combo("##camera", (int*)(&data->view.mode), "Perspective\0Orthographic\0");
                 ImGui::SameLine(0.0f, gap);
                 if (ImGui::Button(reset_label)) {
-                    reset_view(&data->view.target, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, data->view.region,
+                    reset_view(&data->view.target, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, view_aspect_ratio(*data),
                                &data->mold.sys, data->view.assembly);
                 }
                 ImGui::SetItemTooltip("Frame what is shown again, from the default direction");
@@ -1920,7 +1897,7 @@ static void draw_main_menu(ApplicationState* data) {
                         // its extent: the view frames it
                         data->view.assembly = chosen;
                         assembly_transforms(&data->view.assembly_transforms, &data->view.assembly_copy_offset, data->mold.sys, chosen, persistent_alloc);
-                        reset_view(&data->view.target, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, data->view.region, &data->mold.sys, chosen);
+                        reset_view(&data->view.target, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, view_aspect_ratio(*data), &data->mold.sys, chosen);
                         // Room to zoom out to all of it
                         data->view.trackball_param.max_distance = MD_MAX(data->view.trackball_param.max_distance, data->view.target.distance * 10.0f);
                     }
@@ -2211,10 +2188,13 @@ static void draw_main_menu(ApplicationState* data) {
                 }
 
                 switch (data->screenshot.resolution) {
-                case ScreenshotResolution::Window:
-                    data->screenshot.res_x = data->app.framebuffer.width;
-                    data->screenshot.res_y = data->app.framebuffer.height;
+                case ScreenshotResolution::View: {
+                    // The main view's, as it is shown
+                    const ViewPixels vpx = view_pixels(data);
+                    data->screenshot.res_x = (int)vpx.width;
+                    data->screenshot.res_y = (int)vpx.height;
                     break;
+                }
                 case ScreenshotResolution::FHD:
                     data->screenshot.res_x = 1920;
                     data->screenshot.res_y = 1080;
@@ -2536,15 +2516,6 @@ static void draw_main_menu(ApplicationState* data) {
             }
             ImGui::SetItemTooltip("Keep representations when loading new topology (does not apply for workspaces)\n");
 
-            if (ImGui::Checkbox("Focus in Free Space", &data->settings.focus_in_free_space)) {
-                if (!data->settings.focus_in_free_space) {
-                    // Back to the middle of the whole view
-                    data->view.region = {};
-                }
-                app_settings::mark_dirty();
-            }
-            ImGui::SetItemTooltip("Double clicking the view frames what it focuses on in the largest part of the view\nthat no window covers, rather than in the middle of the whole view");
-
             // Font
             int font_size_idx = nearest_font_size_index(data->settings.font_size);
             if (ImGui::Combo("Font Size", &font_size_idx, font_size_names, (int)MD_COUNTOF(font_size_names))) {
@@ -2776,7 +2747,7 @@ void draw_load_dataset_window(ApplicationState* data) {
                     create_default_representations(data);
                 }
                 data->animation = {};
-                reset_view(&data->view.target, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, data->view.region);
+                reset_view(&data->view.target, data->mold.state, &data->representation.visibility_mask, data->view.camera.fov_y, view_aspect_ratio(*data));
             }
             [[fallthrough]];
         }
@@ -3555,8 +3526,8 @@ static void draw_async_task_window(ApplicationState* data) {
     constexpr double MIN_SECONDS = 0.25;
 
     // Everything under way over time, in one list (task_system activities): the pool's labelled jobs (what the GPU
-    // evaluations wait for: density matrices, fields, orbitals read on demand), the GPU jobs (gpu_job.h: the surface
-    // fields, the isosurface meshes) and the volumes evaluated on the GPU (gpu_volume_jobs_poll)
+    // evaluations wait for: density matrices, fields, orbitals read on demand), the step jobs (the surface fields and
+    // the isosurface meshes and the volumes evaluated on the GPU)
     task_system::ActivityInfo all[32];
     const size_t num_all = task_system::activity_list(all, MD_COUNTOF(all));
     task_system::ActivityInfo activities[32];
@@ -3566,11 +3537,6 @@ static void draw_async_task_window(ApplicationState* data) {
         if (all[i].seconds >= MIN_SECONDS || is_evaluate) activities[num_activities++] = all[i];
     }
     bool any_task_label_visible = num_activities > 0;
-    // and what the components have under way that the task system does not show, such as the analytic critical
-    // point search of the QM module: asked for through an event, as a component may not be built
-    TaskProgressRequest component_progress = {};
-    viamd::event_system_broadcast_event(viamd::EventType_ViamdTaskProgressRequest, viamd::EventPayloadType_TaskProgressRequest, &component_progress);
-    any_task_label_visible |= component_progress.count > 0;
 
     // The representations shown whose filter, or the context of their groups, is not valid: they show what it picked
     // when it last was, or nothing (representation_filter_invalid). Said once it has stayed so for a moment, so that a
@@ -3593,9 +3559,9 @@ static void draw_async_task_window(ApplicationState* data) {
     any_task_label_visible |= num_invalid > 0;
     
     if (any_task_label_visible) {
-        ImGuiViewport* viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(viewport->Pos + ImVec2(data->app.window.width - WIDTH - MARGIN,
-                                                       ImGui::GetCurrentContext()->FontSize + ImGui::GetStyle().FramePadding.y * 2.f + MARGIN));
+        // In the top right corner of the main view (view.screen_pos), not over the windows docked about it
+        const md_float2_t org = data->view.screen_pos, ext = data->view.screen_size;
+        ImGui::SetNextWindowPos(ImVec2(org.x + ext.x - WIDTH - MARGIN, org.y + MARGIN));
         ImGui::SetNextWindowSize(ImVec2(WIDTH, 0));
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0.5f));
         ImGui::Begin("##Async Info", 0,
@@ -3629,19 +3595,6 @@ static void draw_async_task_window(ApplicationState* data) {
                     if (is_evaluate) {
                         script::eval_interrupt(data->script.eval);
                     }
-                }
-                ImGui::PopID();
-            }
-        }
-        for (size_t i = 0; i < component_progress.count; i++) {
-            const TaskProgress& p = component_progress.items[i];
-            snprintf(buf, sizeof(buf), "%s %.0f%%", p.label, p.fraction * 100.f);
-            ImGui::ProgressBar(p.fraction, ImVec2(ImGui::GetContentRegionAvail().x - (size + pad), 0), buf);
-            if (p.cancel) {
-                ImGui::SameLine();
-                ImGui::PushID((int)i);
-                if (ImGui::DeleteButton((const char*)ICON_FA_XMARK "##component task", ImVec2(size, size))) {
-                    *p.cancel = 1;
                 }
                 ImGui::PopID();
             }
@@ -7173,7 +7126,9 @@ void write_screenshot(md_str_t path, const uint32_t* rgba, uint32_t width, uint3
     VIAMD_LOG_SUCCESS("Screenshot saved to: '" MD_STR_FMT "'", MD_STR_ARG(path));
 }
 
-static void draw_coordinate_system_widget_window(ViewTransform* target, const ViewTransform& current) {
+// In the main view, view_pos and view_size (view.screen_pos): where the user put it (with Alt), kept within the view, so that
+// a window docked beside the view does not hide it
+static void draw_coordinate_system_widget_window(ViewTransform* target, const ViewTransform& current, md_float2_t view_pos, md_float2_t view_size) {
     const int def_size = 150;
     const int min_size = 100;
     const int max_size = 500;
@@ -7191,6 +7146,14 @@ static void draw_coordinate_system_widget_window(ViewTransform* target, const Vi
     const bool editable = ImGui::IsKeyDown(ImGuiMod_Alt);
 
     int window_flags = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (!editable && view_size.x > 0.0f && view_size.y > 0.0f) {
+        if (const ImGuiWindow* last = ImGui::FindWindowByName("Coordinate Widget")) {
+            const ImVec2 lo = vec_cast(view_pos);
+            const ImVec2 hi = ImMax(lo, vec_cast(view_pos + view_size) - last->Size);
+            const ImVec2 pos = ImClamp(last->Pos, lo, hi);
+            if (pos.x != last->Pos.x || pos.y != last->Pos.y) ImGui::SetNextWindowPos(pos);
+        }
+    }
     if (!editable) {
         window_flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoNavFocus;
     }
@@ -7260,8 +7223,6 @@ static uint64_t scene_key(const ApplicationState* state) {
                               c.distance, c.near_plane, c.far_plane, c.fov_y};
     h = md_hash64(camera, sizeof(camera), h);
     h = md_hash64(&state->view.mode, sizeof(state->view.mode), h);
-    const md_float2_t shift = view_shift(state);
-    h = md_hash64(&shift, sizeof(shift), h);
     h = md_hash64(&state->mold.unitcell_transform, sizeof(state->mold.unitcell_transform), h);
 
     // How it looks
@@ -7420,10 +7381,11 @@ static void render(ApplicationState* state) {
     const bool screenshot = screenshot_pending(state);
     const bool offscreen  = screenshot_offscreen(state);
 
-    // The image shown, and the scene it is made of: the render scale of it, upscaled as it is resolved. A screenshot
-    // without the GUI is at its own resolution, in full.
-    uint32_t out_width  = state->app.framebuffer.width;
-    uint32_t out_height = state->app.framebuffer.height;
+    // The image shown, of the main view's size (view_pixels), and the scene it is made of: the render scale of it,
+    // upscaled as it is resolved. A screenshot without the GUI is at its own resolution, in full.
+    const ViewPixels vpx = view_pixels(state);
+    uint32_t out_width  = vpx.width;
+    uint32_t out_height = vpx.height;
     uint32_t scene_width  = out_width;
     uint32_t scene_height = out_height;
     if (offscreen) {
@@ -7485,7 +7447,7 @@ static void render(ApplicationState* state) {
         overlay.state = state;
         overlay.alloc = state->allocator.frame;
         overlay.px_per_point = ImGui::GetIO().DisplayFramebufferScale.x * (float)MD_MAX(state->target.out_height, 1U) /
-                               (float)MD_MAX(state->app.framebuffer.height, 1);
+                               (float)MD_MAX(vpx.height, 1U);
         if (window) es_planes_overlay(&overlay);
         script_overlay(&overlay, state);
         viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderOverlay, viamd::EventPayloadType_Overlay, &overlay);
@@ -7503,10 +7465,16 @@ static void render(ApplicationState* state) {
     // far it has come
     if (!offscreen) {
         present(true);
+        // In the main view (view.screen_pos); about it, under the windows docked there, the scene's background, so that
+        // they look as they do over the view
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImDrawList* dl = ImGui::GetBackgroundDrawList(vp);
+        const md_float3_t bg = state->visuals.background.color;
+        dl->AddRectFilled(vp->Pos, vp->Pos + vp->Size, ImGui::ColorConvertFloat4ToU32(ImVec4(bg.x, bg.y, bg.z, 1.0f)));
         const ImTextureID image = ImGui_ImplMdGpu_TextureID(md_render_bridge_image(state));
         if (image != ImTextureID_Invalid) {
-            ImGuiViewport* vp = ImGui::GetMainViewport();
-            ImGui::GetBackgroundDrawList(vp)->AddImage(image, vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y));
+            const ImVec2 p0 = vec_cast(state->view.screen_pos);
+            dl->AddImage(image, p0, p0 + vec_cast(state->view.screen_size));
         }
     } else {
         const uint32_t total = MD_MAX(settle_frames(state), 1u);
@@ -7617,6 +7585,10 @@ static uint64_t opaque_scene_hash(const ApplicationState* state) {
         }
         if (rep.type == RepresentationType::Glyphs) {
             const uint64_t c = glyphs_hash(rep.glyphs);
+            h = md_hash64(&c, sizeof(c), h);
+        }
+        if (rep.type == RepresentationType::VdwSurface) {
+            const uint64_t c = vdw_surface_hash(rep.vdw);
             h = md_hash64(&c, sizeof(c), h);
         }
         if (rep.type == RepresentationType::DipoleMoment) {

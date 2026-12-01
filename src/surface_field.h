@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <memory>
 
 #include <core/md_grid.h>
 #include <core/md_unit.h>
@@ -37,7 +38,7 @@ struct SurfaceFieldPointsWork;
 // NOTHING HERE BLOCKS. Making what the field is evaluated from (reading a QM density and building
 // md_gto_int's distribution of it: seconds on a protein; the ionization energy's orbitals, and their fields on
 // the device) runs on a worker thread, the evaluation on the GPU as a job in pieces of a few ms of GPU time
-// (md_gto_int's, md_gto_iso's: a GpuJob, gpu_job.h, advanced once a frame), and its readback is waited for by
+// (md_gto_int's, md_gto_iso's: a step job, task_system.h, advanced once a frame), and its readback is waited for by
 // looking. An update works out what is wanted and starts it; surface_field_poll, once a frame while
 // surface_field_busy, takes what has finished. Until new values arrive a surface keeps the ones it
 // has. What is under way is listed in the overlay (task_system activities: the preparation, the CPU's
@@ -76,7 +77,8 @@ enum class SurfaceFieldKind {
     // with which the electrons at r are held, on average. Mapped onto an isodensity surface, its lowest
     // values are where the least tightly held electrons are - the sites an electrophile or a radical
     // attacks - and it is never below |e_HOMO|. Hartree. Made of the canonical orbitals, their occupations
-    // and their energies (md_qm_alie_orbitals); not for natural orbitals, and not for a file without
+    // and their energies (md_qm_alie_orbitals; of more than DENSITY_FIELD_PRODUCTS_MAX of them, the numerator's
+    // tiles, md_qm_alie_dmat_build, over the density's); not for natural orbitals, and not for a file without
     // orbital energies. Kohn-Sham orbital energies give lower values than Hartree-Fock ones, as usual.
     AverageLocalIonizationEnergy,
 
@@ -96,31 +98,40 @@ enum class SurfaceFieldKind {
     // surface rho = c it is c / |grad rho|, how far the surface moves along its normal per relative change of the
     // density - a change d rho / rho moves it by L d rho / rho - so it shows where the boundary of the electron cloud
     // is soft (large L) and where stiff (small L), as when the density is compressed under pressure (GOSTSHYP). Bohr.
-    // Made of the total density's orbitals (md_qm_density_orbitals) and its gradient: on the CPU by md_gto_iso in
-    // double, on the GPU by md_gto_iso_gpu_evaluate_launch's gradients.
+    // Made of the total density (its orbitals' products, or of more than DENSITY_FIELD_PRODUCTS_MAX its tiles) and its
+    // gradient: on the CPU by md_gto_iso in double, on the GPU by md_gto_iso_gpu_evaluate_launch's gradients.
     DensityScaleLength,
 
-    // The GOSTSHYP wall of a run under pressure (gostshyp.h): the potential of its Gaussians, V1 = sum_j p_j g_j,
-    // whose expectation value is the wall's energy; and the potential the electrons feel, the Fock operator's
-    // V1 - V2, sum_j p_j g_j (1 + 2 zeta_j lambda_j n_j.(r - c_j)). Hartree. Analytic sums of the tesserae's
-    // Gaussians, placed rigidly on the QM atoms as they are; zero beyond the cavity's reach.
-    GostshypWallPotential,
-    GostshypEffectivePotential,
+    // The GOSTSHYP cavity of a run under pressure (gostshyp.h, in the paper's terms): the model potential
+    // sum_j G_j = sum_j p_j G~_j, whose expectation value is the GOSTSHYP energy; and the Fock contribution V^GOST, the
+    // potential the electrons feel, sum_j p_j G~_j (1 + 2 omega_j lambda_j n_j.(r - r_j)). Hartree. Analytic sums of the
+    // tesserae's Gaussians, placed rigidly on the QM atoms as they are; zero beyond the cavity's reach. (The names of
+    // the values are older than the terms, and workspaces store them.)
+    GostshypWallPotential,          // the model potential
+    GostshypEffectivePotential,     // the Fock contribution
 
-    // rho(r) V1(r): where the energy of the GOSTSHYP wall is, integrating to it. Hartree / bohr^3. The density made of
-    // the total density's orbitals (md_qm_density_orbitals), evaluated only where the wall reaches: zero elsewhere.
+    // rho(r) V1(r): where the energy of the GOSTSHYP wall is, integrating to it. Hartree / bohr^3. The total density as
+    // the scale length's, evaluated only where the wall reaches: zero elsewhere.
     GostshypEnergyDensity,
 
-    // The QM region's ground state electron density, of both spins: made of the total density's orbitals
-    // (md_qm_density_orbitals), as the ratios above. Electrons / bohr^3.
+    // The QM region's ground state electron density, of both spins: as the scale length's. Electrons / bohr^3.
     ElectronDensity,
 
     // The electron localization function (ELF, md_qm_elf) and the localized orbital locator (LOL, md_qm_lol) of the
     // ground state, of both spins together: in [0, 1]. Made of each spin's density, its gradient and its kinetic energy
-    // density (md_qm_kinetic_orbitals), in double on the CPU. A volume of the whole of either is made faster on the
+    // density, from the spin's tiles (md_gto_dmat_evaluate: the density cache's, as the GPU's kernel reads them), in
+    // double on the CPU. A volume of the whole of either is made faster on the
     // GPU by its own kernel (viamd.cpp); this is what colours a surface, and the volume without that kernel.
     ElectronLocalization,
     LocalizedOrbitalLocator,
+
+    // The potential of the C-PCM surface charges of a run in a continuum solvent: the reaction field of the polarized
+    // solvent, phi(r) = sum_j q_j erf(zeta_j |r - r_j|) / |r - r_j|, each tessera's charge a Gaussian of exponent zeta_j^2
+    // (md_vlx publishes them, vlx/scf/cpcm/tessera/*), placed rigidly on the QM atoms as they are. What the molecule's
+    // electrons feel of the solvent (their energy in it -phi), mapped onto an isodensity surface as the electrostatic
+    // potential is, in its units; inside the cavity smooth and of the sign opposite to the molecule's own potential
+    // where that is strongest. Evaluated as the ESP is, by md_gto_int: exact, on the GPU where there is one.
+    CpcmPotential,
     Count
 };
 
@@ -223,11 +234,27 @@ struct SurfaceFieldDesc {
     // outlive the volume.
     md_gpu_stream_t          gpu_stream = nullptr;
 
-    // Optional: where the QM density the ESP is made of is kept once read (density_cache.h), so that making the ESP
-    // again - another geometry, or back to it from another field - does not read it from its file again. Null: read
-    // each time. Must outlive the volume (the application's is).
+    // Optional: where the tiles of the QM densities are kept once built (density_cache.h): the ESP's, and those of the
+    // fields made of a density of more than DENSITY_FIELD_PRODUCTS_MAX orbitals (the ratios', the electron density's)
+    // or of ELF and LOL, so that making them again - back to one from another field, or a geometry within the tiles'
+    // margin - does not build them again. Null: built each time. Must outlive the volume (the application's is).
     struct DensityCache*     density_cache = nullptr;
+
+#if MD_ENABLE_GPU
+    // Optional, for the orbital ratios (surface_field_is_orbital_ratio): the total density's tiles on the device
+    // (density_gpu_tiles_prepare), which the GPU set of their density field reads rather than building its own
+    // (md_gto_iso_field_set_gpu_dmat), held for as long as that set lives. Null: the set builds them, or, for a field of
+    // the density's tiles, there is no set (on the CPU).
+    std::shared_ptr<const struct DensityGpuTiles> gpu_density_tiles;
+#endif
 };
+
+// The fields that are ratios of orbital densities (the ionization and attachment energies, the density scale length):
+// made of the total density's field, on the device a set of md_gto_iso
+static inline bool surface_field_is_orbital_ratio(SurfaceFieldKind kind) {
+    return kind == SurfaceFieldKind::AverageLocalIonizationEnergy || kind == SurfaceFieldKind::LocalElectronAttachmentEnergy ||
+           kind == SurfaceFieldKind::DensityScaleLength;
+}
 
 // Whether the field is made of the QM region's basis, at basis_atom_xyz (SurfaceFieldDesc)
 static inline bool surface_field_uses_basis(SurfaceFieldKind kind) {

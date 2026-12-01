@@ -4,64 +4,92 @@
 #include <md_system.h>
 #include <md_attributes.h>
 #include <md_qm.h>
+#include <md_gto.h>
+#include <md_gto_dmat.h>
 #include <core/md_allocator.h>
+#include <core/md_common.h>
 #include <core/md_hash.h>
 #include <core/md_log.h>
 #include <core/md_os.h>
+#include <core/md_vec_math.h>
 
 #include <mutex>
 #include <string>
 #include <vector>
 
-PackedDensity::~PackedDensity() {
-    if (tri) md_free(md_get_heap_allocator(), tri, sizeof(double) * (dim * (dim + 1) / 2));
+DensityTiles::~DensityTiles() {
+    md_gto_dmat_free(&dm);
 }
+
+#if MD_ENABLE_GPU
+DensityGpuTiles::~DensityGpuTiles() {
+    if (dm) md_gto_gpu_dmat_destroy(stream, dm);
+}
+#endif
 
 struct DensityCache {
     struct Entry {
         std::string path;
+        md_attribute_slice_t slice = {};
         uint64_t    key = 0;
-        std::shared_ptr<const PackedDensity> density;
+        uint64_t    used = 0;       // when it was last handed out (DensityCache::clock)
+        std::shared_ptr<const DensityTiles> tiles;
     };
     std::mutex         mutex;
     std::vector<Entry> entries;
+    uint64_t           clock = 0;
     task_system::Job   preload;     // density_cache_preload's; ~Job cancels and waits for it
 };
 
-// What a density is made of: its attribute's version, and the orbitals' (an SCF density computed from them, as a
-// file without the matrix publishes it, is a virtual attribute whose version need not follow theirs)
-static uint64_t density_key(const md_system_t& sys, const md_attribute_t* attr) {
-    static const md_str_t sources[4] = {
-        MD_STR_INIT("orbital/alpha/coefficient"), MD_STR_INIT("orbital/alpha/occupation"),
-        MD_STR_INIT("orbital/beta/coefficient"),  MD_STR_INIT("orbital/beta/occupation"),
-    };
-    uint64_t key = md_hash64(attr->path.ptr, attr->path.len, 0x7d1c4be3a6f50291ull);
-    uint64_t v = md_attributes_version(&sys.attributes, attr->id);
-    key = md_hash64(&v, sizeof(v), key);
-    for (const md_str_t& p : sources) {
-        const md_attribute_t* a = md_attributes_find(&sys.attributes, p);
-        v = a ? md_attributes_version(&sys.attributes, a->id) : 0;
+static md_attribute_slice_t slice_of(const md_attribute_slice_t* slice) {
+    return slice ? *slice : md_attribute_slice_all();
+}
+
+static bool slice_eq(const md_attribute_slice_t& a, const md_attribute_slice_t& b) {
+    if (a.num_idx != b.num_idx) return false;
+    for (uint32_t i = 0; i < a.num_idx; ++i) if (a.idx[i] != b.idx[i]) return false;
+    return true;
+}
+
+uint64_t density_tiles_key(const md_system_t& sys, md_str_t path, const md_attribute_slice_t* slice_ptr) {
+    const md_attribute_slice_t slice = slice_of(slice_ptr);
+    uint64_t key = md_hash64(path.ptr, path.len, 0x3c6ef372fe94f82bull);
+    key = md_hash64(&slice.num_idx, sizeof(slice.num_idx), key);
+    if (slice.num_idx) key = md_hash64(slice.idx, sizeof(uint32_t) * slice.num_idx, key);
+    // what md_qm_density_factors reads: the factors published beside the density, or an SCF density's orbitals
+    std::string sources[4];
+    if (md_qm_density_factors_available(&sys, path)) {
+        const std::string p(path.ptr, path.len);
+        sources[0] = p + "/factor";
+        sources[1] = p + "/weight";
+    } else {
+        sources[0] = "orbital/alpha/coefficient";
+        sources[1] = "orbital/alpha/occupation";
+        sources[2] = "orbital/beta/coefficient";
+        sources[3] = "orbital/beta/occupation";
+    }
+    for (const std::string& p : sources) {
+        if (p.empty()) continue;
+        const md_attribute_t* a = md_attributes_find(&sys.attributes, md_str_t{p.data(), p.size()});
+        const uint64_t v = a ? md_attributes_version(&sys.attributes, a->id) : 0;
         key = md_hash64(&v, sizeof(v), key);
     }
     return key ? key : 1;
 }
 
-static std::shared_ptr<const PackedDensity> density_read(const md_system_t& sys, const md_attribute_t* attr, md_attribute_io_t* io) {
-    const md_attribute_slice_t all = md_attribute_slice_all();
-    const size_t n = md_qm_extract_packed_symmetric_f64(nullptr, 0, &sys.attributes, attr, all, io);
-    if (n == 0) return {};
-    const size_t len = n * (n + 1) / 2;
-    auto d = std::make_shared<PackedDensity>();
-    d->tri = (double*)md_alloc(md_get_heap_allocator(), sizeof(double) * len);
-    if (!d->tri) {
-        MD_LOG_ERROR("Density '" MD_STR_FMT "': no memory for its %.1f MB", MD_STR_ARG(attr->path), sizeof(double) * len / (1024.0 * 1024.0));
+// The density's tiles, built from its factors a block at a time where they are orbitals read from a file
+// (md_qm_density_dmat_build): the whole occupied block is never held
+static std::shared_ptr<const DensityTiles> tiles_build(const md_system_t& sys, md_str_t path, const md_attribute_slice_t* slice,
+                                                       const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride) {
+    if (!md_qm_density_factors_available(&sys, path)) return {};
+    auto t = std::make_shared<DensityTiles>();
+    const md_gto_dmat_desc_t desc = { .basis = basis, .atom_xyz = atom_xyz, .atom_xyz_stride = atom_xyz_stride,
+                                      .cutoff = DENSITY_TILES_CUTOFF, .margin = DENSITY_TILES_MARGIN };
+    if (!md_gto_dmat_init(&t->dm, &desc, md_get_heap_allocator()) ||
+        md_qm_density_dmat_build(&t->dm, &sys, path, slice, 0, task_system::executor()) == 0) {
         return {};
     }
-    d->dim = n;
-    if (md_qm_extract_packed_symmetric_f64(d->tri, len, &sys.attributes, attr, all, io) != n) {
-        return {};
-    }
-    return d;
+    return t;
 }
 
 DensityCache* density_cache_create() {
@@ -78,45 +106,76 @@ void density_cache_clear(DensityCache* cache) {
     cache->entries.clear();
 }
 
-std::shared_ptr<const PackedDensity> density_cache_packed(DensityCache* cache, const md_system_t& sys, md_str_t path, md_attribute_io_t* io) {
-    const md_attribute_t* attr = md_attributes_find(&sys.attributes, path);
-    if (!attr) return {};
-    if (!cache) return density_read(sys, attr, io);
+std::shared_ptr<const DensityTiles> density_cache_tiles(DensityCache* cache, const md_system_t& sys, md_str_t path, const md_attribute_slice_t* slice_ptr,
+                                                         const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride) {
+    if (!basis || !atom_xyz) return {};
+    const md_attribute_slice_t slice = slice_of(slice_ptr);
+    const md_attribute_slice_t* sl = slice.num_idx ? &slice : nullptr;
+    if (!cache) return tiles_build(sys, path, sl, basis, atom_xyz, atom_xyz_stride);
 
-    const uint64_t key = density_key(sys, attr);
+    const uint64_t key = density_tiles_key(sys, path, sl);
     const std::string name(path.ptr, path.len);
-    // held while it reads: another asking for it waits for this read rather than making its own
+    // held while it builds: another asking for it waits for this build rather than making its own
     std::lock_guard<std::mutex> lock(cache->mutex);
     size_t slot = cache->entries.size();
     for (size_t i = 0; i < cache->entries.size(); ++i) {
-        if (cache->entries[i].path != name) continue;
-        if (cache->entries[i].key == key) return cache->entries[i].density;
-        slot = i;   // of other versions of what it is made of: replaced
+        DensityCache::Entry& e = cache->entries[i];
+        if (e.path != name || !slice_eq(e.slice, slice)) continue;
+        const DensityTiles* t = e.tiles.get();
+        if (e.key == key && t && t->dm.num_shells == basis->num_shells && md_gto_dmat_pattern_valid(&t->dm, atom_xyz, atom_xyz_stride)) {
+            e.used = ++cache->clock;
+            return e.tiles;
+        }
+        slot = i;   // of other factors, or of atoms that have moved too far: replaced
         break;
     }
     const md_tick_t t0 = md_tick_now();
-    std::shared_ptr<const PackedDensity> d = density_read(sys, attr, io);
-    if (!d) return {};
-    MD_LOG_DEBUG("Density '" MD_STR_FMT "': %zu atomic orbitals read in %.0f ms, kept as the packed triangle in double (%.1f MB)",
-                 MD_STR_ARG(path), d->dim, md_tick_to_milliseconds(md_tick_now() - t0), sizeof(double) * (d->dim * (d->dim + 1) / 2) / (1024.0 * 1024.0));
-    if (slot == cache->entries.size()) cache->entries.push_back({});
-    cache->entries[slot].path = name;
-    cache->entries[slot].key = key;
-    cache->entries[slot].density = d;
-    return d;
+    std::shared_ptr<const DensityTiles> t = tiles_build(sys, path, sl, basis, atom_xyz, atom_xyz_stride);
+    if (!t) return {};
+    MD_LOG_DEBUG("Density '" MD_STR_FMT "'%s: %llu of %llu tile pairs (%.1f MB in double) built from its factors in %.0f ms", MD_STR_ARG(path),
+                 slice.num_idx ? " (a slice)" : "", (unsigned long long)t->dm.num_tiles, (unsigned long long)t->dm.nt * (t->dm.nt + 1) / 2,
+                 2048.0 * t->dm.num_tiles / (1024.0 * 1024.0), md_tick_to_milliseconds(md_tick_now() - t0));
+    if (slot == cache->entries.size()) {
+        // a new sliced one: the least recently used of the others goes once there are as many as are kept
+        if (slice.num_idx) {
+            size_t n = 0, oldest = cache->entries.size();
+            for (size_t i = 0; i < cache->entries.size(); ++i) {
+                if (!cache->entries[i].slice.num_idx) continue;
+                ++n;
+                if (oldest == cache->entries.size() || cache->entries[i].used < cache->entries[oldest].used) oldest = i;
+            }
+            if (n >= DENSITY_CACHE_MAX_SLICED) slot = oldest;
+        }
+        if (slot == cache->entries.size()) cache->entries.push_back({});
+    }
+    DensityCache::Entry& e = cache->entries[slot];
+    e.path = name;
+    e.slice = slice;
+    e.key = key;
+    e.used = ++cache->clock;
+    e.tiles = t;
+    return t;
 }
 
-void density_cache_preload(DensityCache* cache, const md_system_t& sys, md_str_t path) {
-    if (!cache || !md_attributes_find(&sys.attributes, path)) return;
+void density_cache_preload(DensityCache* cache, const md_system_t& sys, md_str_t path, const md_float3_t* atom_xyz, size_t num_atoms) {
+    if (!cache || !atom_xyz || num_atoms == 0) return;
     const md_system_t* s = &sys;
-    // a static path or the caller's: copied, so that the job holds its own
+    // a static path or the caller's, and the positions: copied, so that the job holds its own
     std::string name(path.ptr, path.len);
-    cache->preload.start(MD_STR_LIT("Density matrix: reading"), [cache, s, name]() {
-        // through the pool's executor: a density computed from its orbitals (a file without the matrix) is spread
-        // over it (task_system: a job's loops run in it and stop with it)
-        md_attribute_io_t* io = md_attribute_io_create(task_system::executor(), md_get_heap_allocator());
-        density_cache_packed(cache, *s, md_str_t{name.data(), name.size()}, io);
-        md_attribute_io_destroy(io);
+    std::vector<float> xyz(3 * num_atoms);
+    for (size_t i = 0; i < num_atoms; ++i) {
+        xyz[3 * i + 0] = atom_xyz[i].x;
+        xyz[3 * i + 1] = atom_xyz[i].y;
+        xyz[3 * i + 2] = atom_xyz[i].z;
+    }
+    cache->preload.start(MD_STR_LIT("Density matrix: building its tiles"), [cache, s, name, xyz = std::move(xyz), num_atoms]() {
+        md_allocator_i* heap = md_get_heap_allocator();
+        md_gto_basis_t basis = {};
+        if (!md_gto_basis_extract_attributes(&basis, &s->attributes, heap)) return;
+        if (md_gto_basis_num_atoms(&basis) <= num_atoms) {
+            density_cache_tiles(cache, *s, md_str_t{name.data(), name.size()}, nullptr, &basis, xyz.data(), 0);
+        }
+        md_gto_basis_free(&basis, heap);
         md_temp_trim();
     });
 }
@@ -126,7 +185,7 @@ size_t density_cache_bytes(DensityCache* cache) {
     std::lock_guard<std::mutex> lock(cache->mutex);
     size_t bytes = 0;
     for (const DensityCache::Entry& e : cache->entries) {
-        if (e.density) bytes += sizeof(double) * (e.density->dim * (e.density->dim + 1) / 2);
+        if (e.tiles) bytes += sizeof(double) * 256 * e.tiles->dm.num_tiles;
     }
     return bytes;
 }
