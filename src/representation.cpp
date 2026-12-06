@@ -1940,17 +1940,28 @@ void create_default_representations(ApplicationState* state) {
         const md_system_t& sys = state->mold.sys;
         size_t num_chains = 0;
         size_t chain_res_count = 0;
+        // Whether the chain ids tell the strands apart: each strand has one, and they are not all the same. One id over
+        // every strand (MDAnalysis writes chain X for every atom of a system it has no chain ids for) would color them
+        // all alike, where a GRO file of the same system gives each its own color.
+        md_chain_idx_t first_chain = -1;
+        bool every_strand_in_chain = true;
+        bool chain_ids_differ = false;
         for (size_t i = 0; i < md_system_part_count(&sys); ++i) {
             if (md_system_part_kind(&sys, i) == MD_PART_KIND_PEPTIDE) {
+                const md_urange_t r = md_system_part_residue_range(&sys, i);
+                const md_chain_idx_t chain = r.beg < r.end ? md_system_chain_find_by_residue_idx(&sys, r.beg) : -1;
+                if (chain < 0) every_strand_in_chain = false;
                 if (num_chains++ == 0) {
-                    const md_urange_t r = md_system_part_residue_range(&sys, i);
                     chain_res_count = r.end - r.beg;
+                    first_chain = chain;
+                } else if (chain != first_chain) {
+                    chain_ids_differ = true;
                 }
             }
         }
         if (num_chains > 1) {
-            // By the chain ids the data gives, else by the strands themselves
-            color = md_system_chain_count(&sys) > 0 ? ColorMapping::ChainId : ColorMapping::PartIndex;
+            // By the chain ids the data gives where they tell the strands apart, else by the strands themselves
+            color = every_strand_in_chain && chain_ids_differ ? ColorMapping::ChainId : ColorMapping::PartIndex;
         } else if (chain_res_count < 20) {
             type = RepresentationType::BallAndStick;
             color = ColorMapping::Type;

@@ -173,6 +173,8 @@ struct Ctx {
     // [chain] Whether the residues of the chain have sequence ids no other residue of it has, so that
     // resid(i) in chain("A") picks one: 0 not yet known, 1 they have, 2 they have not
     uint8_t* chain_seq = nullptr;
+    // Whether the chains are written at all (script_chain_ids_tell_apart): where they are not, no residue is in one
+    bool chains = false;
     // [part] The position of a strand of a polymer among the strands, as polymer(i) counts them, -1 for a part which is
     // none. Made when first asked for (strand_position).
     int32_t* strand_pos = nullptr;
@@ -182,14 +184,15 @@ static void ctx_init(Ctx* c, const md_system_t& sys, md_bitset_t sel, md_allocat
     c->sys  = &sys;
     c->temp = temp;
     c->sel  = sel;
+    c->chains = script_chain_ids_tell_apart(sys);
     const size_t num_chains = md_system_chain_count(&sys);
     c->chain_seq = (uint8_t*)md_alloc(temp, num_chains + 1);
     md_memset(c->chain_seq, 0, num_chains + 1);
 }
 
-// The chain of a residue (md_chain_data_t), -1 for none
+// The chain of a residue (md_chain_data_t), -1 for none, and for every residue where the chains tell nothing apart
 static int32_t res_chain(const Ctx& c, int32_t res) {
-    return res >= 0 ? md_system_chain_find_by_residue_idx(c.sys, (size_t)res) : -1;
+    return c.chains && res >= 0 ? md_system_chain_find_by_residue_idx(c.sys, (size_t)res) : -1;
 }
 
 // The chain of a part: that of its first residue. The residues of a part are of one chain, or of none.
@@ -1474,6 +1477,15 @@ md_array(ScriptSuggestion) script_suggest_measurement(script::Language lang, md_
 
     md_arena_allocator_destroy(temp);
     return out;
+}
+
+bool script_chain_ids_tell_apart(const md_system_t& sys) {
+    const size_t num_chains = md_system_chain_count(&sys);
+    if (num_chains != 1) return num_chains > 1;
+    size_t covered = 0;
+    const md_urange_t* end = md_system_chain_run_end(&sys, 0);
+    for (const md_urange_t* it = md_system_chain_run_beg(&sys, 0); it && it < end; ++it) covered += it->end - it->beg;
+    return covered < sys.residue.count;
 }
 
 int script_print_position(char* buf, size_t cap, script::Language lang, const char* unit, int64_t idx) {

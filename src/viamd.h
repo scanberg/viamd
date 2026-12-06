@@ -2283,30 +2283,7 @@ static inline void mask_set_fragment(md_bitmask_t* mask, md_fragment_idx_t frag,
     }
 }
 
-static inline void mask_set_chain(md_bitmask_t* mask, size_t chain_idx, const md_system_t& sys) {
-    const md_urange_t* end = md_system_chain_run_end(&sys, chain_idx);
-    for (const md_urange_t* it = md_system_chain_run_beg(&sys, chain_idx); it && it < end; ++it) {
-        const md_urange_t range = md_system_chain_run_atom_range(&sys, *it);
-        if (range.beg < range.end) md_bitmask_set_range(mask, range.beg, range.end);
-    }
-}
-
-// What Chain granularity takes of a residue: its chain (md_chain_data_t), else its part (the data gives it no chain
-// id: a strand of a polymer is a part, as polymer(i) of the script has it, and so is a ligand or a water), else the
-// residue itself
-static inline void mask_set_chain_of_res(md_bitmask_t* mask, size_t res_idx, const md_system_t& sys) {
-    const md_chain_idx_t chain = md_system_chain_find_by_residue_idx(&sys, res_idx);
-    if (chain >= 0) {
-        mask_set_chain(mask, (size_t)chain, sys);
-        return;
-    }
-    const md_part_idx_t part = md_system_part_find_by_residue_idx(&sys, res_idx);
-    const md_urange_t r = part >= 0 ? md_system_part_atom_range(&sys, (size_t)part) : md_system_residue_atom_range(&sys, res_idx);
-    if (r.beg < r.end) md_bitmask_set_range(mask, r.beg, r.end);
-}
-
-// Grows the mask to whole fragments, residues, parts, chains or molecules: those it has any atom of. A chain is not one range of atoms (the waters
-// filed under a chain come after every polymer), so what is touched is found first and set after.
+// Grows the mask to whole fragments, residues, parts or molecules: those it has any atom of.
 static inline void grow_mask_by_selection_granularity(md_bitmask_t* mask, SelectionGranularity granularity, const md_system_t& sys) {
     MD_ASSERT(mask);
     if (granularity == SelectionGranularity::Atom || md_bitmask_empty(mask)) return;
@@ -2355,7 +2332,7 @@ static inline void grow_mask_by_selection_granularity(md_bitmask_t* mask, Select
         }
         break;
     case SelectionGranularity::Molecule: {
-        // Without molecules a molecule is taken to be its part, as at Chain granularity outside a chain
+        // Without molecules a molecule is taken to be its part
         if (sys.molecule.count == 0) {
             grow_mask_by_selection_granularity(mask, SelectionGranularity::Part, sys);
             break;

@@ -271,9 +271,11 @@ static void tooltip_append_residue(md_str_writer_t* sb, const md_system_t& sys, 
     }
 }
 
-// The chain of a place (md_chain_data_t), -1 for one in none
+// The chain of a place (md_chain_data_t), -1 for one in none, and for every place where the chain ids tell nothing apart
+// (script_chain_ids_tell_apart): one id over the whole system is no hint
 static int tooltip_place_chain(const md_system_t& sys, const TooltipPlace& place) {
-    return place.res_idx >= 0 ? md_system_chain_find_by_residue_idx(&sys, (size_t)place.res_idx) : -1;
+    if (place.res_idx < 0 || !script_chain_ids_tell_apart(sys)) return -1;
+    return md_system_chain_find_by_residue_idx(&sys, (size_t)place.res_idx);
 }
 
 // The position of the part among the strands of the polymers, as polymer(i) counts them: -1 for a part which is no strand
@@ -334,13 +336,13 @@ static void tooltip_index_pair(md_str_writer_t* sb, script::Language lang, const
     }
 }
 
-// "residue(56) part(3) chain(1)", after whatever sb holds: the place in the script's terms, residue[55] part[2] chain[0]
-// in VIAL. The part is given where it is
-// less than its molecule (a glycan, a strand bonded to another). Then what it is filed under: its chain, else the strand
-// of a polymer it is by its position (polymer(2)), else its molecule by its position among the molecules.
+// "residue(56) part(3) polymer(1)", after whatever sb holds: the place in the script's terms, residue[55] part[2]
+// polymer[0] in VIAL. The part is given where it is less than its molecule (a glycan, a strand bonded to another). Then
+// the strand of a polymer it is by its position (polymer(2)), else its molecule by its position among the molecules.
+// Never its chain: a chain is a label of the file, which may file ligands and waters under it and give one id to the
+// whole system, and its position counts ids, not strands. The chain id is the title's hint (tooltip_append_place).
 // Positions are written as the script's language writes them (script_write_position): atom(5) or particle[4]
 static void tooltip_append_index(md_str_writer_t* sb, const md_system_t& sys, const TooltipPlace& place, script::Language lang) {
-    const int chain = tooltip_place_chain(sys, place);
     int atom = place.atom_idx;
     if (atom == -1 && place.res_idx != -1) atom = (int)md_system_residue_atom_range(&sys, place.res_idx).beg;
     const md_molecule_idx_t mol = atom != -1 ? md_system_molecule_find_by_atom_idx(&sys, (size_t)atom) : -1;
@@ -353,10 +355,6 @@ static void tooltip_append_index(md_str_writer_t* sb, const md_system_t& sys, co
         if (part_atoms.end - part_atoms.beg < mol_size) {
             script_write_position(sb, lang, "part", part);
         }
-    }
-    if (chain != -1) {
-        script_write_position(sb, lang, "chain", chain);
-        return;
     }
     const int pos = tooltip_polymer_position(sys, part);
     if (pos >= 0) {
@@ -858,11 +856,9 @@ static void tooltip_chain_gap(PickingTooltipTextRequest* req, const ApplicationS
 
     md_str_writer_t index = md_str_writer_create(req->alloc);
     tooltip_index_pair(&index, state.script.language, "residue", res_idx, (int64_t)res_idx + 1);
-    const md_chain_idx_t chain = md_system_chain_find_by_residue_idx(&sys, res_idx);
     const int strand = tooltip_polymer_position(sys, place[0].part_idx);
     const md_molecule_idx_t mol = range.beg < range.end ? md_system_molecule_find_by_atom_idx(&sys, range.beg) : -1;
-    if (chain != -1)       script_write_position(&index, state.script.language, "chain", chain);
-    else if (strand != -1) script_write_position(&index, state.script.language, "polymer", strand);
+    if (strand != -1)      script_write_position(&index, state.script.language, "polymer", strand);
     else if (mol != -1)    script_write_position(&index, state.script.language, "molecule", mol);
     tooltip_row_list(req, MD_STR_LIT("index"), index);
 }

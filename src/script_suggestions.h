@@ -45,6 +45,12 @@ md_array(ScriptSuggestion) script_suggest_selection(script::Language lang, md_st
 // [N:1][C:2]..., one and two bonds out, wherever it occurs. Empty for any other number of atoms.
 md_array(ScriptSuggestion) script_suggest_measurement(script::Language lang, md_str_t ident, const int32_t* atoms, size_t count, const md_system_t& sys, md_allocator_i* alloc);
 
+// Whether the chain ids the data gives tell anything in the system apart: not where it gives none, nor where it gives
+// every residue the one id (MDAnalysis writes chain X for every atom of a system it has no chain ids for; a crystal
+// structure may file its ligands and waters under its one chain). Such a chain is the whole system and names nothing,
+// so the lines here, the tooltip and its index write no chain for it, as for a file which gives none.
+bool script_chain_ids_tell_apart(const md_system_t& sys);
+
 // A unit of the system by its position (from 0), as the script's language writes it, appended to sb after a space
 // unless sb is empty: mdscript counts from 1 with a call, atom(5) residue(12); VIAL from 0 with a subscript,
 // particle[4] residue[11] (mdscript's atom counts every particle, as VIAL's particle does). unit: "atom", "residue",
