@@ -13,6 +13,7 @@
 #include <md_gto.h>
 #include <core/md_grid.h>
 #include <script_engine.h>
+#include <system_labels.h>
 #include <string>
 #include <memory>
 #include <md_gl.h>
@@ -2151,30 +2152,14 @@ struct LoadDataPayload {
 };
 
 // A picking tooltip, gathered from every handler that recognises the hit and drawn as one window: a title names what
-// is under the cursor, then rows give one property each, drawn as two aligned columns (key, value). Handlers add to it
-// with tooltip_title and tooltip_row; a title after rows begins a new section. What goes in one: PICKING TOOLTIP in
-// viamd.cpp.
-enum class TooltipLineKind : uint8_t { Title, Row };
-
-struct TooltipLine {
-    TooltipLineKind kind = TooltipLineKind::Title;
-    md_str_t key  = {};    // Row only, and must live for the frame (a literal, a label of the system, frame memory)
-    md_str_t text = {};
-};
-
+// is under the cursor, then rows give one property each, drawn as two aligned columns (key, value). Handlers add to
+// text with tooltip_title and tooltip_row (system_labels.h), the lines every tooltip is made of; a title after rows
+// begins a new section. What goes in one: PICKING TOOLTIP in viamd.cpp.
 struct PickingTooltipTextRequest {
     const ApplicationState& app;
     const PickingHit& hit;
-    md_allocator_i* alloc = nullptr;    // Frame memory, for the lines and their text
-    md_array(TooltipLine) lines = 0;
+    TooltipLines text;      // In frame memory
 };
-
-// In UTF-8 escapes: not every compiler reads the source as UTF-8
-#define TOOLTIP_SEP      " \xC2\xB7 "   // ' · ' between the parts of a title
-#define TOOLTIP_ANGSTROM "\xC3\x85"     // Å
-
-void tooltip_title(PickingTooltipTextRequest* req, const char* format, ...);
-void tooltip_row(PickingTooltipTextRequest* req, md_str_t key, const char* format, ...);
 
 enum ViewFitRound {
     ViewFitRound_Highlight = 0,

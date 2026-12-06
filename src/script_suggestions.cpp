@@ -1495,8 +1495,12 @@ int script_print_position(char* buf, size_t cap, script::Language lang, const ch
     return snprintf(buf, cap, "%s(%lld)", unit, (long long)idx + 1);
 }
 
-void script_write_position(md_str_writer_t* sb, script::Language lang, const char* unit, int64_t idx) {
+void script_write_position(md_writer_i* w, script::Language lang, const char* unit, int64_t idx) {
     char buf[64];
     script_print_position(buf, sizeof(buf), lang, unit, idx);
-    md_str_writer_fmt(sb, "%s%s", md_str_writer_empty(sb) ? "" : " ", buf);
+    md_writef(w, "%s%s", md_writer_tell(w) == 0 ? "" : " ", buf);
+}
+
+void script_write_position(md_str_writer_t* sb, script::Language lang, const char* unit, int64_t idx) {
+    script_write_position(&sb->w, lang, unit, idx);
 }

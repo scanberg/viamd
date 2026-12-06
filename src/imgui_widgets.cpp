@@ -2,6 +2,9 @@
 #include <imgui_widgets.h>
 #include <imgui_internal.h>
 #include <core/md_vec_math.h>
+#include <system_labels.h>
+
+#include <stdio.h>
 
 namespace ImGui {
 
@@ -706,6 +709,45 @@ bool CoordinateSystemWidget(md_quat_t* out_orientation, const md_quat_t& in_orie
         }
     }
     return false;
+}
+
+static void TooltipText(md_str_t str) {
+    if (md_str_empty(str)) {
+        ImGui::TextUnformatted("");
+    } else {
+        ImGui::TextUnformatted(str.ptr, str.ptr + str.len);
+    }
+}
+
+void DrawTooltipLines(const TooltipLine* lines, size_t count) {
+    bool table_open = false;
+    int  num_tables = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const TooltipLine& line = lines[i];
+        if (line.kind == TooltipLineKind::Title) {
+            if (table_open) {
+                ImGui::EndTable();
+                table_open = false;
+            }
+            if (i > 0) ImGui::Separator();
+            TooltipText(line.text);
+        } else {
+            if (!table_open) {
+                char id[16];
+                snprintf(id, sizeof(id), "##rows%d", num_tables++);
+                table_open = ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingFixedFit);
+                if (!table_open) continue;
+            }
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            TooltipText(line.key);
+            ImGui::PopStyleColor();
+            ImGui::TableSetColumnIndex(1);
+            TooltipText(line.text);
+        }
+    }
+    if (table_open) ImGui::EndTable();
 }
 
 }  // namespace ImGui

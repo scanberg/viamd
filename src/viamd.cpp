@@ -45,6 +45,7 @@
 
 #include <imgui.h>
 #include <imgui_notify.h>
+#include <imgui_widgets.h>
 #include <es_planes.h>
 #include <implot.h>
 #include <implot_internal.h>
@@ -160,7 +161,10 @@ void init_volume(Volume* vol, const md_grid_t& grid, GLenum format) {
 // says that it is a particle that is described. Each row gives one property, grouped by what it means
 // rather than by the bitfield it is stored in: kind, role, chemistry, region, source. Keys, and values that are our own
 // words, are lower case; names from the file (atoms, residues, chains, entities) and element symbols are printed as
-// given. A row with nothing to say is left out. The index row spells the object in the script's terms, from 1.
+// given. A row with nothing to say is left out. The index row spells the object in the script's terms.
+//
+// How the primitives are named, the residue's lines and the index are system_labels.h's, which the components' own
+// tooltips and tables use as well, so that a residue reads the same wherever it is shown.
 //
 // The font carries Latin-1, Greek and U+2010-2027 (application.cpp): the middle dot, the en dash, Å, °, ², φ and ψ
 // print; an arrow, the minus sign U+2212 and the prime U+2032 do not, so '-', '/' and "'" stand in for them.
@@ -176,48 +180,6 @@ static void extract_xyzw_from_mask(md_float4_t* out_xyzw, const md_bitset_t* mas
         const size_t i = it.idx;
         out_xyzw[count++] = md_float4_from_float3(md_state_coord(state, i), md_atom_mass(&sys->atom, i));
     }
-}
-
-static md_str_t tooltip_vprintf(md_allocator_i* alloc, const char* format, va_list args) {
-    va_list args_len;
-    va_copy(args_len, args);
-    const int len = vsnprintf(NULL, 0, format, args_len);
-    va_end(args_len);
-    if (len <= 0) return {};
-
-    char* buf = (char*)md_alloc(alloc, (size_t)len + 1);
-    vsnprintf(buf, (size_t)len + 1, format, args);
-    return {buf, (size_t)len};
-}
-
-void tooltip_title(PickingTooltipTextRequest* req, const char* format, ...) {
-    MD_ASSERT(req && req->alloc);
-    va_list args;
-    va_start(args, format);
-    const TooltipLine line = {.kind = TooltipLineKind::Title, .text = tooltip_vprintf(req->alloc, format, args)};
-    va_end(args);
-    md_array_push(req->lines, line, req->alloc);
-}
-
-void tooltip_row(PickingTooltipTextRequest* req, md_str_t key, const char* format, ...) {
-    MD_ASSERT(req && req->alloc);
-    va_list args;
-    va_start(args, format);
-    const TooltipLine line = {.kind = TooltipLineKind::Row, .key = key, .text = tooltip_vprintf(req->alloc, format, args)};
-    va_end(args);
-    md_array_push(req->lines, line, req->alloc);
-}
-
-// A row of a list built in sb, left out when the list is empty
-static void tooltip_row_list(PickingTooltipTextRequest* req, md_str_t key, const md_str_writer_t& sb) {
-    if (!md_str_writer_empty(&sb)) {
-        tooltip_row(req, key, "%s", md_str_writer_to_cstr(&sb));
-    }
-}
-
-static void tooltip_list_add(md_str_writer_t* sb, const char* item) {
-    if (!md_str_writer_empty(sb)) *sb += ", ";
-    *sb += item;
 }
 
 // A lower case copy, for names the system spells capitalised ("Carbon") where the tooltip uses them as words
@@ -239,211 +201,6 @@ static void tooltip_unit_suffix(char* buf, size_t cap, md_unit_t unit) {
     }
 }
 
-// Where an atom sits: its residue and its part, -1 for either it is not in
-struct TooltipPlace {
-    int res_idx = -1;
-    int part_idx = -1;
-    int atom_idx = -1;      // An atom of it, which tells its molecule
-};
-
-static TooltipPlace tooltip_place_of_atom(const md_system_t& sys, size_t atom_idx) {
-    return {
-        .res_idx = md_system_residue_find_by_atom_idx(&sys, atom_idx),
-        .part_idx = md_system_part_find_by_atom_idx(&sys, atom_idx),
-        .atom_idx = (int)atom_idx,
-    };
-}
-
-static TooltipPlace tooltip_place_of_residue(const md_system_t& sys, int res_idx) {
-    return {
-        .res_idx = res_idx,
-        .part_idx = res_idx >= 0 ? md_system_part_find_by_residue_idx(&sys, (size_t)res_idx) : -1,
-    };
-}
-
-// "ALA 42", or the residue's index when it has no name
-static void tooltip_append_residue(md_str_writer_t* sb, const md_system_t& sys, int res_idx) {
-    const md_str_t name = md_system_residue_name(&sys, res_idx);
-    if (!md_str_empty(name)) {
-        md_str_writer_fmt(sb, MD_STR_FMT " %d", MD_STR_ARG(name), md_system_residue_seq_id(&sys, res_idx));
-    } else {
-        md_str_writer_fmt(sb, "residue %d", res_idx + 1);
-    }
-}
-
-// The chain of a place (md_chain_data_t), -1 for one in none, and for every place where the chain ids tell nothing apart
-// (script_chain_ids_tell_apart): one id over the whole system is no hint
-static int tooltip_place_chain(const md_system_t& sys, const TooltipPlace& place) {
-    if (place.res_idx < 0 || !script_chain_ids_tell_apart(sys)) return -1;
-    return md_system_chain_find_by_residue_idx(&sys, (size_t)place.res_idx);
-}
-
-// The position of the part among the strands of the polymers, as polymer(i) counts them: -1 for a part which is no strand
-static int tooltip_polymer_position(const md_system_t& sys, int part_idx) {
-    if (part_idx < 0 || !md_part_kind_is_polymer(md_system_part_kind(&sys, (size_t)part_idx))) return -1;
-    int pos = 0;
-    for (int p = 0; p < part_idx; ++p) pos += md_part_kind_is_polymer(md_system_part_kind(&sys, (size_t)p)) ? 1 : 0;
-    return pos;
-}
-
-// "chain A", the id the data gives the chain (md_chain_data_t: a chain is only where the data names one)
-static void tooltip_append_chain(md_str_writer_t* sb, const md_system_t& sys, int chain) {
-    md_str_writer_fmt(sb, "chain " MD_STR_FMT, MD_STR_ARG(md_system_chain_id(&sys, (size_t)chain)));
-}
-
-// The rest of a title: " · ALA 42 · chain A" for one place, and for the two ends of a bond that crosses over
-// " · ALA 42 / GLY 43 · chain A" or " · CYS 10 · chain A / CYS 50 · chain B". A place in no chain is named by its
-// residue alone; where it is in a script's terms (polymer(2), molecule(7)) is the index row's.
-static void tooltip_append_place(md_str_writer_t* sb, const md_system_t& sys, const TooltipPlace& a, const TooltipPlace* b = nullptr) {
-    auto sep = [sb]() { if (!md_str_writer_empty(sb)) *sb += TOOLTIP_SEP; };
-    const int chain_a = tooltip_place_chain(sys, a);
-    const int chain_b = b ? tooltip_place_chain(sys, *b) : -1;
-    const bool two_chains = b && chain_b != chain_a;
-    const bool two_residues = b && b->res_idx != a.res_idx;
-
-    if (a.res_idx != -1) {
-        sep();
-        tooltip_append_residue(sb, sys, a.res_idx);
-        if (two_residues && !two_chains && b->res_idx != -1) {
-            *sb += " / ";
-            tooltip_append_residue(sb, sys, b->res_idx);
-        }
-    }
-    if (chain_a != -1) {
-        sep();
-        tooltip_append_chain(sb, sys, chain_a);
-    }
-    if (two_chains && (b->res_idx != -1 || chain_b != -1)) {
-        *sb += " / ";
-        if (b->res_idx != -1) {
-            tooltip_append_residue(sb, sys, b->res_idx);
-            if (chain_b != -1) *sb += TOOLTIP_SEP;
-        }
-        if (chain_b != -1) {
-            tooltip_append_chain(sb, sys, chain_b);
-        }
-    }
-}
-
-// Two units: atom(3) atom(9) in v1, and particle[[2, 8]] in VIAL, which measurements take as their one argument
-static void tooltip_index_pair(md_str_writer_t* sb, script::Language lang, const char* kind, int64_t a, int64_t b) {
-    if (lang == script::Language::V2) {
-        const char* sep = md_str_writer_empty(sb) ? "" : " ";
-        md_str_writer_fmt(sb, "%s%s[[%lld, %lld]]", sep, strcmp(kind, "atom") ? kind : "particle", (long long)a, (long long)b);
-    } else {
-        script_write_position(sb, lang, kind, a);
-        script_write_position(sb, lang, kind, b);
-    }
-}
-
-// "residue(56) part(3) polymer(1)", after whatever sb holds: the place in the script's terms, residue[55] part[2]
-// polymer[0] in VIAL. The part is given where it is less than its molecule (a glycan, a strand bonded to another). Then
-// the strand of a polymer it is by its position (polymer(2)), else its molecule by its position among the molecules.
-// Never its chain: a chain is a label of the file, which may file ligands and waters under it and give one id to the
-// whole system, and its position counts ids, not strands. The chain id is the title's hint (tooltip_append_place).
-// Positions are written as the script's language writes them (script_write_position): atom(5) or particle[4]
-static void tooltip_append_index(md_str_writer_t* sb, const md_system_t& sys, const TooltipPlace& place, script::Language lang) {
-    int atom = place.atom_idx;
-    if (atom == -1 && place.res_idx != -1) atom = (int)md_system_residue_atom_range(&sys, place.res_idx).beg;
-    const md_molecule_idx_t mol = atom != -1 ? md_system_molecule_find_by_atom_idx(&sys, (size_t)atom) : -1;
-
-    if (place.res_idx != -1) script_write_position(sb, lang, "residue", place.res_idx);
-    const int32_t part = place.part_idx;
-    if (part != -1 && mol != -1) {
-        const md_urange_t part_atoms = md_system_part_atom_range(&sys, (size_t)part);
-        const size_t mol_size = md_system_molecule_atom_count(&sys, (size_t)mol);
-        if (part_atoms.end - part_atoms.beg < mol_size) {
-            script_write_position(sb, lang, "part", part);
-        }
-    }
-    const int pos = tooltip_polymer_position(sys, part);
-    if (pos >= 0) {
-        script_write_position(sb, lang, "polymer", pos);
-        return;
-    }
-    if (mol != -1) script_write_position(sb, lang, "molecule", mol);
-}
-
-// What a place is of: its part, by its name and its kind as part(name=, kind=) take them (the name its type's
-// description, an mmCIF entity's, or inferred: the kind of a polymer, the residue names of anything else), and its
-// molecule, by its type, where that says more than the part (a glycoprotein, a molecule of a topology, named as the
-// topology names it)
-static void tooltip_part_and_molecule_rows(PickingTooltipTextRequest* req, const md_system_t& sys, const TooltipPlace& place) {
-    md_str_t part_name = {};
-    if (place.part_idx != -1) {
-        const md_str_t name = md_vial_part_name(&sys, (size_t)place.part_idx);
-        const char* kind = md_vial_part_kind(&sys, (size_t)place.part_idx);
-        if (md_str_empty(name) || md_str_eq_cstr(name, kind)) {
-            tooltip_row(req, MD_STR_LIT("part"), "%s", kind);
-        } else {
-            tooltip_row(req, MD_STR_LIT("part"), MD_STR_FMT " (%s)", MD_STR_ARG(name), kind);
-        }
-        part_name = name;
-    }
-    int atom = place.atom_idx;
-    if (atom == -1 && place.res_idx != -1) atom = (int)md_system_residue_atom_range(&sys, place.res_idx).beg;
-    const md_molecule_idx_t mol = atom != -1 ? md_system_molecule_find_by_atom_idx(&sys, (size_t)atom) : -1;
-    if (mol != -1) {
-        const md_molecule_type_idx_t type = md_system_molecule_type_idx(&sys, (size_t)mol);
-        const md_str_t name = type != -1 ? md_system_molecule_type_name(&sys, (size_t)type) : md_str_t{};
-        if (!md_str_empty(name) && !md_str_eq(name, part_name)) {
-            tooltip_row(req, MD_STR_LIT("molecule"), MD_STR_FMT, MD_STR_ARG(name));
-        }
-    }
-}
-
-// A fragment (md_fragment.h) by its name, as fragment(name) selects it: "phenyl", "peptide", "C3 linker". Its kind,
-// which a script does not select by, only where it has no name
-static void tooltip_append_fragment(md_str_writer_t* sb, const md_system_t& sys, md_fragment_idx_t frag) {
-    const md_str_t name = md_system_fragment_name(&sys, frag);
-    if (!md_str_empty(name)) {
-        *sb += name;
-    } else {
-        *sb += md_str_from_cstr(md_fragment_kind_str(md_system_fragment_kind(&sys, frag)));
-    }
-}
-
-// The fragment row of an atom: what chemical piece of its molecule it is in, and, as fragments and residues do not
-// nest, the other residues that piece is of: "ester, with POPC 12". The fragments are of the
-// system's bonds, which the frame shown may have changed.
-static void tooltip_fragment_row(PickingTooltipTextRequest* req, const md_system_t& sys, size_t atom_idx) {
-    const md_fragment_idx_t frag = md_system_fragment_find_by_atom_idx(&sys, atom_idx);
-    if (frag == MD_FRAGMENT_NONE) return;
-
-    md_str_writer_t sb = md_str_writer_create(req->alloc);
-    tooltip_append_fragment(&sb, sys, frag);
-
-    const md_residue_idx_t own = md_system_residue_find_by_atom_idx(&sys, atom_idx);
-    md_residue_idx_t res[4];
-    const size_t num_res = md_system_fragment_residues(res, MD_COUNTOF(res), &sys, frag);
-    size_t shown = 0;
-    for (size_t i = 0; i < MD_MIN(num_res, MD_COUNTOF(res)); ++i) {
-        if (res[i] == own) continue;
-        sb += shown == 0 ? MD_STR_LIT(", with ") : MD_STR_LIT(", ");
-        tooltip_append_residue(&sb, sys, res[i]);
-        shown += 1;
-    }
-    // Of more residues than were looked up (a residue of its own is among them)
-    if (num_res > MD_COUNTOF(res)) {
-        md_str_writer_fmt(&sb, " and %zu more", num_res - MD_COUNTOF(res));
-    }
-    tooltip_row_list(req, MD_STR_LIT("fragment"), sb);
-}
-
-// The atom's name, else its element's symbol, else its index
-static void tooltip_append_atom_name(md_str_writer_t* sb, const md_system_t& sys, size_t atom_idx) {
-    md_str_t name = md_atom_name(&sys.atom, atom_idx);
-    if (md_str_empty(name)) {
-        const md_atomic_number_t z = md_atom_atomic_number(&sys.atom, atom_idx);
-        if (z) name = md_atomic_number_symbol(z);
-    }
-    if (!md_str_empty(name)) {
-        *sb += name;
-    } else {
-        md_str_writer_fmt(sb, "atom %zu", atom_idx + 1);
-    }
-}
-
 // An attribute's row as a script reads it: bfactor(s) for the B-factors, attr(name, of=s) with the name below atom/ for
 // the others; the label, which is the representation's, only for one outside atom/
 static md_str_t tooltip_attribute_key(const md_attribute_t* attr) {
@@ -456,7 +213,7 @@ static md_str_t tooltip_attribute_key(const md_attribute_t* attr) {
 // Values of the attribute table for one atom: the field a visible representation is coloured by, at the variant it
 // shows, which is the value behind the colour; then every field with one value per atom (a partial charge, a B-factor,
 // an occupancy). Fields the atom's rows already give from the system itself are skipped, as are absent values.
-static void tooltip_atom_attribute_rows(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t atom_idx) {
+static void tooltip_atom_attribute_rows(TooltipLines* req, const ApplicationState& state, uint32_t atom_idx) {
     const md_system_t& sys = state.mold.sys;
 
     struct Field {
@@ -512,15 +269,15 @@ static void tooltip_atom_attribute_rows(PickingTooltipTextRequest* req, const Ap
     }
 }
 
-static void tooltip_atom(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t atom_idx) {
+static void tooltip_atom(TooltipLines* req, const ApplicationState& state, uint32_t atom_idx) {
     const md_system_t& sys = state.mold.sys;
-    const TooltipPlace place = tooltip_place_of_atom(sys, atom_idx);
+    const LabelPlace place = label_place_of_atom(sys, atom_idx);
 
     // Titled by what it is, as every tooltip is: "particle · CA · ALA5 · A". The kind row says which: atom, bead, virtual
     md_str_writer_t title = md_str_writer_create(req->alloc);
     title += MD_STR_LIT("particle" TOOLTIP_SEP);
-    tooltip_append_atom_name(&title, sys, atom_idx);
-    tooltip_append_place(&title, sys, place);
+    label_append_atom_name(&title.w, sys, atom_idx);
+    label_append_place(&title.w, sys, place);
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
     const md_atomic_number_t z        = md_atom_atomic_number(&sys.atom, atom_idx);
@@ -567,7 +324,7 @@ static void tooltip_atom(PickingTooltipTextRequest* req, const ApplicationState&
     tooltip_row_list(req, MD_STR_LIT("role"), role);
 
     // The chemical piece of its molecule it is in
-    tooltip_fragment_row(req, sys, atom_idx);
+    context_fragment_row(req, sys, atom_idx);
 
     // Its chemistry: a row per keyword of particle() which selects it, keyed as the keyword and with the value as a
     // script writes it, unquoted (hybridization='sp2', aromatic=True, hydrogens=1, formal_charge=-1). A row says what
@@ -596,7 +353,7 @@ static void tooltip_atom(PickingTooltipTextRequest* req, const ApplicationState&
 
     md_str_writer_t index = md_str_writer_create(req->alloc);
     script_write_position(&index, state.script.language, "atom", atom_idx);
-    tooltip_append_index(&index, sys, place, state.script.language);
+    label_append_index(&index.w, sys, place, state.script.language);
     tooltip_row_list(req, MD_STR_LIT("index"), index);
 }
 
@@ -620,7 +377,7 @@ static md_bond_idx_t tooltip_stored_bond(const md_system_t& sys, md_atom_pair_t 
 
 // A bond of the system, one formed in the frame shown, or two atoms a representation draws a bond between which none
 // joins (picked_bond)
-static void tooltip_bond(PickingTooltipTextRequest* req, const ApplicationState& state, md_atom_pair_t pair, md_bond_flags_t flags, PickedBondSource source) {
+static void tooltip_bond(TooltipLines* req, const ApplicationState& state, md_atom_pair_t pair, md_bond_flags_t flags, PickedBondSource source) {
     const md_system_t& sys = state.mold.sys;
     const md_system_state_t& sys_state = state.mold.state;
     const int order = md_bond_order(flags);
@@ -631,18 +388,18 @@ static void tooltip_bond(PickingTooltipTextRequest* req, const ApplicationState&
     if (order == MD_BOND_ORDER_QUADRUPLE) symbol = '$';
     if (flags & (MD_BOND_FLAG_AROMATIC | MD_BOND_FLAG_DELOCALIZED)) symbol = ':';
 
-    const TooltipPlace place[2] = {
-        tooltip_place_of_atom(sys, pair.idx[0]),
-        tooltip_place_of_atom(sys, pair.idx[1]),
+    const LabelPlace place[2] = {
+        label_place_of_atom(sys, pair.idx[0]),
+        label_place_of_atom(sys, pair.idx[1]),
     };
 
     // "bond · C1-C2 · LIG1"; two atoms a representation joins with no bond are a pair
     md_str_writer_t title = md_str_writer_create(req->alloc);
     title += source == PickedBondSource::Unbonded ? MD_STR_LIT("pair" TOOLTIP_SEP) : MD_STR_LIT("bond" TOOLTIP_SEP);
-    tooltip_append_atom_name(&title, sys, pair.idx[0]);
+    label_append_atom_name(&title.w, sys, pair.idx[0]);
     title += symbol;
-    tooltip_append_atom_name(&title, sys, pair.idx[1]);
-    tooltip_append_place(&title, sys, place[0], &place[1]);
+    label_append_atom_name(&title.w, sys, pair.idx[1]);
+    label_append_place(&title.w, sys, place[0], &place[1]);
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
     // What it is, as bond() selects it: its kind, its order and, below, its origin, each as the keyword writes it
@@ -670,12 +427,12 @@ static void tooltip_bond(PickingTooltipTextRequest* req, const ApplicationState&
         const md_fragment_idx_t f0 = md_system_fragment_find_by_atom_idx(&sys, pair.idx[0]);
         const md_fragment_idx_t f1 = md_system_fragment_find_by_atom_idx(&sys, pair.idx[1]);
         if (f0 != MD_FRAGMENT_NONE && f0 == f1) {
-            tooltip_fragment_row(req, sys, pair.idx[0]);
+            context_fragment_row(req, sys, pair.idx[0]);
         } else if (f0 != MD_FRAGMENT_NONE && f1 != MD_FRAGMENT_NONE) {
             md_str_writer_t frags = md_str_writer_create(req->alloc);
-            tooltip_append_fragment(&frags, sys, f0);
+            label_append_fragment(&frags.w, sys, f0);
             frags += " / ";
-            tooltip_append_fragment(&frags, sys, f1);
+            label_append_fragment(&frags.w, sys, f1);
             tooltip_row_list(req, MD_STR_LIT("fragments"), frags);
         }
     }
@@ -702,7 +459,7 @@ static void tooltip_bond(PickingTooltipTextRequest* req, const ApplicationState&
         const md_bond_idx_t b = tooltip_stored_bond(sys, pair, flags);
         if (b >= 0) md_str_writer_fmt(&index, "bond[%lld]", (long long)b);
     }
-    tooltip_index_pair(&index, state.script.language, "atom", pair.idx[0], pair.idx[1]);
+    label_append_index_pair(&index.w, state.script.language, "atom", pair.idx[0], pair.idx[1]);
     tooltip_row_list(req, MD_STR_LIT("index"), index);
 }
 
@@ -711,7 +468,7 @@ static void tooltip_bond(PickingTooltipTextRequest* req, const ApplicationState&
 // draws where that differs, as the cartoon smooths the states over frames; and its dihedrals, as VIAL's
 // backbone_angles() gives them of the coordinates shown (md_backbone_segment_dihedrals): phi needs a neighbour before
 // it in the chain, psi and omega one after it, and a trace has none.
-static void tooltip_backbone_segment_geometry(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t seg_idx) {
+static void tooltip_backbone_segment_geometry(TooltipLines* req, const ApplicationState& state, uint32_t seg_idx) {
     const md_system_t& sys = state.mold.sys;
     const md_protein_backbone_data_t& bb = sys.protein_backbone;
 
@@ -746,35 +503,7 @@ static void tooltip_backbone_segment_geometry(PickingTooltipTextRequest* req, co
     }
 }
 
-// What a residue is, a row per keyword of residue() which selects it, keyed as the keyword and with the value as a script
-// writes it, unquoted: its kind (kind='amino_acid'), its ends (role='n_terminus'; terminus, either end, is left out, as
-// the end it is says it), a break of its chain beside it (gap='before') and, of an amino acid or a nucleotide whose
-// backbone was not found, resolved=False
-static void tooltip_residue_rows(PickingTooltipTextRequest* req, const md_system_t& sys, int res_idx) {
-    const md_residue_kind_t  kind  = md_system_residue_kind(&sys, res_idx);
-    const md_residue_flags_t flags = md_system_residue_flags(&sys, res_idx);
-    const bool nucleotide = kind == MD_RESIDUE_KIND_NUCLEOTIDE;
-
-    // Indexed by md_residue_kind_t, as residue(kind=) spells them
-    static const char* kinds[] = { "other", "amino_acid", "nucleotide", "water", "ion", "lipid" };
-    if ((size_t)kind < MD_COUNTOF(kinds)) tooltip_row(req, MD_STR_LIT("kind"), "%s", kinds[kind]);
-
-    md_str_writer_t role = md_str_writer_create(req->alloc);
-    if (flags & MD_RESIDUE_FLAG_TERMINAL_BEG) tooltip_list_add(&role, nucleotide ? "5_terminus" : "n_terminus");
-    if (flags & MD_RESIDUE_FLAG_TERMINAL_END) tooltip_list_add(&role, nucleotide ? "3_terminus" : "c_terminus");
-    tooltip_row_list(req, MD_STR_LIT("role"), role);
-
-    md_str_writer_t gap = md_str_writer_create(req->alloc);
-    if (flags & MD_RESIDUE_FLAG_BREAK_BEFORE) tooltip_list_add(&gap, "before");
-    if (flags & MD_RESIDUE_FLAG_BREAK_AFTER)  tooltip_list_add(&gap, "after");
-    tooltip_row_list(req, MD_STR_LIT("gap"), gap);
-
-    if ((kind == MD_RESIDUE_KIND_AMINO_ACID || nucleotide) && !(flags & MD_RESIDUE_FLAG_RESOLVED)) {
-        tooltip_row(req, MD_STR_LIT("resolved"), "False");
-    }
-}
-
-static void tooltip_backbone_segment(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t seg_idx) {
+static void tooltip_backbone_segment(TooltipLines* req, const ApplicationState& state, uint32_t seg_idx) {
     const md_system_t& sys = state.mold.sys;
     const md_protein_backbone_data_t& bb = sys.protein_backbone;
     MD_ASSERT(seg_idx < bb.segment.count && bb.segment.res_idx);
@@ -790,26 +519,10 @@ static void tooltip_backbone_segment(PickingTooltipTextRequest* req, const Appli
         tooltip_row_list(req, MD_STR_LIT("index"), index);
         return;
     }
-    const md_urange_t range = md_system_residue_atom_range(&sys, res_idx);
-    const TooltipPlace place = tooltip_place_of_residue(sys, res_idx);
-
-    // "residue · ALA5 · A": the segment stands for its residue
-    md_str_writer_t title = md_str_writer_create(req->alloc);
-    title += MD_STR_LIT("residue");
-    tooltip_append_place(&title, sys, place);
-    tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
-
-    tooltip_residue_rows(req, sys, res_idx);
-
+    // The segment stands for its residue: the residue's lines, with what the segment adds between
+    context_residue_what(req, sys, res_idx);
     tooltip_backbone_segment_geometry(req, state, seg_idx);
-
-    tooltip_row(req, MD_STR_LIT("atoms"), "%u", range.end - range.beg);
-
-    tooltip_part_and_molecule_rows(req, sys, place);
-
-    md_str_writer_t index = md_str_writer_create(req->alloc);
-    tooltip_append_index(&index, sys, place, state.script.language);
-    tooltip_row_list(req, MD_STR_LIT("index"), index);
+    context_residue_where(req, sys, res_idx, state.script.language);
 }
 
 // The gap of a chain over a break after the residue res_idx (md_gl_mol_set_chain_gaps): the residues on either side,
@@ -817,20 +530,20 @@ static void tooltip_backbone_segment(PickingTooltipTextRequest* req, const Appli
 // the current frame. The numbering is that of the residues of the sequence in an mmCIF file, which counts the missing
 // ones exactly, but the author's in a PDB file, which may skip where nothing is missing; a model built in pieces may
 // number on over a break where something is.
-static void tooltip_chain_gap(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t res_idx) {
+static void tooltip_chain_gap(TooltipLines* req, const ApplicationState& state, uint32_t res_idx) {
     const md_system_t& sys = state.mold.sys;
     MD_ASSERT((size_t)res_idx + 1 < sys.residue.count);
     if (!(md_system_residue_flags(&sys, res_idx) & MD_RESIDUE_FLAG_BREAK_AFTER)) return;
 
     const md_urange_t range = md_system_residue_atom_range(&sys, res_idx);
-    const TooltipPlace place[2] = {
-        tooltip_place_of_residue(sys, (int)res_idx),
-        tooltip_place_of_residue(sys, (int)res_idx + 1),
+    const LabelPlace place[2] = {
+        label_place_of_residue(sys, (int)res_idx),
+        label_place_of_residue(sys, (int)res_idx + 1),
     };
 
     md_str_writer_t title = md_str_writer_create(req->alloc);
     title += "chain break";
-    tooltip_append_place(&title, sys, place[0], &place[1]);
+    label_append_place(&title.w, sys, place[0], &place[1]);
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
     const int missing = md_system_residue_seq_id(&sys, res_idx + 1) - md_system_residue_seq_id(&sys, res_idx) - 1;
@@ -847,16 +560,16 @@ static void tooltip_chain_gap(PickingTooltipTextRequest* req, const ApplicationS
         md_geom_min_image(d.elem, 0, 1, &sys_state.unitcell);
         md_str_writer_t span = md_str_writer_create(req->alloc);
         md_str_writer_fmt(&span, "%.1f " TOOLTIP_ANGSTROM " (", md_float3_length(d));
-        tooltip_append_atom_name(&span, sys, atoms[0]);
+        label_append_atom_name(&span.w, sys, atoms[0]);
         span += " - ";
-        tooltip_append_atom_name(&span, sys, atoms[1]);
+        label_append_atom_name(&span.w, sys, atoms[1]);
         span += ")";
         tooltip_row(req, MD_STR_LIT("span"), "%s", md_str_writer_to_cstr(&span));
     }
 
     md_str_writer_t index = md_str_writer_create(req->alloc);
-    tooltip_index_pair(&index, state.script.language, "residue", res_idx, (int64_t)res_idx + 1);
-    const int strand = tooltip_polymer_position(sys, place[0].part_idx);
+    label_append_index_pair(&index.w, state.script.language, "residue", res_idx, (int64_t)res_idx + 1);
+    const int strand = label_polymer_position(sys, place[0].part_idx);
     const md_molecule_idx_t mol = range.beg < range.end ? md_system_molecule_find_by_atom_idx(&sys, range.beg) : -1;
     if (strand != -1)      script_write_position(&index, state.script.language, "polymer", strand);
     else if (mol != -1)    script_write_position(&index, state.script.language, "molecule", mol);
@@ -866,7 +579,7 @@ static void tooltip_chain_gap(PickingTooltipTextRequest* req, const ApplicationS
 // A ring (the circle of an aromatic ring): what it is, its atoms around it and their elements, how flat it is in the
 // current frame, the RMS distance of its atoms from their plane (the plane the circle is drawn in, ring.vert), and its
 // pucker
-static void tooltip_ring(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t ring_idx) {
+static void tooltip_ring(TooltipLines* req, const ApplicationState& state, uint32_t ring_idx) {
     const md_system_t& sys = state.mold.sys;
     const md_system_state_t& sys_state = state.mold.state;
     // A ring of the system, or one of the frame where its bonds changed (picked_ring)
@@ -880,10 +593,10 @@ static void tooltip_ring(PickingTooltipTextRequest* req, const ApplicationState&
     const bool frame_ring = ring_idx >= md_ring_data_count(&sys.ring);
 
     // Where it is: the place of its first atom, and of another where the ring reaches over (a ring is mostly in one)
-    const TooltipPlace place = tooltip_place_of_atom(sys, (size_t)atoms[0]);
-    TooltipPlace other = place;
+    const LabelPlace place = label_place_of_atom(sys, (size_t)atoms[0]);
+    LabelPlace other = place;
     for (size_t i = 1; i < count; ++i) {
-        const TooltipPlace p = tooltip_place_of_atom(sys, (size_t)atoms[i]);
+        const LabelPlace p = label_place_of_atom(sys, (size_t)atoms[i]);
         if (p.res_idx != place.res_idx || p.part_idx != place.part_idx) {
             other = p;
             break;
@@ -893,7 +606,7 @@ static void tooltip_ring(PickingTooltipTextRequest* req, const ApplicationState&
     // "ring", whatever it is: the kind row below says aromatic, as ring(kind=) selects it
     md_str_writer_t title = md_str_writer_create(req->alloc);
     title += MD_STR_LIT("ring");
-    tooltip_append_place(&title, sys, place, &other);
+    label_append_place(&title.w, sys, place, &other);
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
     // Its kinds, each as ring(kind=...) selects it: every tag it has. fused_aromatic is a ring of a fused aromatic system
@@ -909,7 +622,7 @@ static void tooltip_ring(PickingTooltipTextRequest* req, const ApplicationState&
 
     // The ring system it is of, as a fragment: "indolyl"
     if (!frame_ring) {
-        tooltip_fragment_row(req, sys, (size_t)atoms[0]);
+        context_fragment_row(req, sys, (size_t)atoms[0]);
     }
 
     // The atoms in order around the ring, then its composition: C first, the other elements by atomic number
@@ -917,7 +630,7 @@ static void tooltip_ring(PickingTooltipTextRequest* req, const ApplicationState&
     int element_count[128] = {0};
     for (size_t i = 0; i < count; ++i) {
         if (i > 0) names += ' ';
-        tooltip_append_atom_name(&names, sys, (size_t)atoms[i]);
+        label_append_atom_name(&names.w, sys, (size_t)atoms[i]);
         const md_atomic_number_t z = md_atom_atomic_number(&sys.atom, (size_t)atoms[i]);
         if (0 < z && z < (int)MD_COUNTOF(element_count)) element_count[z] += 1;
     }
@@ -990,13 +703,13 @@ static void tooltip_ring(PickingTooltipTextRequest* req, const ApplicationState&
     } else {
         script_write_position(&index, state.script.language, "ring", ring_idx);
     }
-    tooltip_append_index(&index, sys, place, state.script.language);
+    label_append_index(&index.w, sys, place, state.script.language);
     tooltip_row_list(req, MD_STR_LIT("index"), index);
 }
 
 // A point of the cartoon of the lipids and nucleic acids stands for its residue: the residue, and what part of it
 // the point is
-static void tooltip_cartoon_glyph(PickingTooltipTextRequest* req, const ApplicationState& state, uint32_t point_idx) {
+static void tooltip_cartoon_glyph(TooltipLines* req, const ApplicationState& state, uint32_t point_idx) {
     const md_system_t& sys = state.mold.sys;
     const CartoonGlyphs& glyphs = state.mold.cartoon_glyphs;
     // Indexed by CartoonGlyphKind
@@ -1009,33 +722,25 @@ static void tooltip_cartoon_glyph(PickingTooltipTextRequest* req, const Applicat
         if (glyphs.point_kind[point_idx] < MD_COUNTOF(parts)) tooltip_title(req, "nucleotide" TOOLTIP_SEP "%s", parts[glyphs.point_kind[point_idx]]);
         return;
     }
-    const md_urange_t range = md_system_residue_atom_range(&sys, res_idx);
-    const TooltipPlace place = tooltip_place_of_residue(sys, res_idx);
+    const LabelPlace place = label_place_of_residue(sys, res_idx);
 
     // The title says what part of the residue the point is, which no keyword selects: "residue · DPPC 12 · head"
     md_str_writer_t title = md_str_writer_create(req->alloc);
     title += MD_STR_LIT("residue");
-    tooltip_append_place(&title, sys, place);
+    label_append_place(&title.w, sys, place);
     if (glyphs.point_kind[point_idx] < MD_COUNTOF(parts)) {
         title += TOOLTIP_SEP;
         title += md_str_from_cstr(parts[glyphs.point_kind[point_idx]]);
     }
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
-    tooltip_residue_rows(req, sys, res_idx);
-
-    tooltip_row(req, MD_STR_LIT("atoms"), "%u", range.end - range.beg);
-
-    tooltip_part_and_molecule_rows(req, sys, place);
-
-    md_str_writer_t index = md_str_writer_create(req->alloc);
-    tooltip_append_index(&index, sys, place, state.script.language);
-    tooltip_row_list(req, MD_STR_LIT("index"), index);
+    context_residue_rows(req, sys, res_idx);
+    context_residue_where(req, sys, res_idx, state.script.language);
 }
 
 // The hit names the group and the element outright - its range was reserved against that group's attribute - so there
 // is no list to rebuild and nothing to look the index up in.
-static void tooltip_dipole(PickingTooltipTextRequest* req, const ApplicationState& state, const PickingHit& hit) {
+static void tooltip_dipole(TooltipLines* req, const ApplicationState& state, const PickingHit& hit) {
     const md_system_t& sys = state.mold.sys;
     DipoleGroup group = {};
     if (!dipole_group_from_key(&group, sys, hit.key) || hit.local_idx >= group.count) return;
@@ -1058,7 +763,7 @@ static void tooltip_dipole(PickingTooltipTextRequest* req, const ApplicationStat
 }
 
 // A point of a point set drawn as glyphs: what it is, every quantity of its set at it
-static void tooltip_glyph(PickingTooltipTextRequest* req, const ApplicationState& state, const PickingHit& hit) {
+static void tooltip_glyph(TooltipLines* req, const ApplicationState& state, const PickingHit& hit) {
     const Representation* rep = nullptr;
     for (size_t i = 0; i < md_array_size(state.representation.reps); ++i) {
         if (state.representation.reps[i].node.id == (uint32_t)hit.key) rep = &state.representation.reps[i];
@@ -1077,7 +782,7 @@ static void tooltip_glyph(PickingTooltipTextRequest* req, const ApplicationState
     const uint32_t atom = glyphs_point_atom(sys, g.points, hit.local_idx);
     if (atom != UINT32_MAX) {
         title += TOOLTIP_SEP;
-        tooltip_append_atom_name(&title, sys, atom);
+        label_append_atom_name(&title.w, sys, atom);
     }
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
@@ -1102,7 +807,7 @@ static void tooltip_glyph(PickingTooltipTextRequest* req, const ApplicationState
     }
 }
 
-static void fill_picking_tooltip(PickingTooltipTextRequest* req, const ApplicationState& state, const PickingHit& hit) {
+static void fill_picking_tooltip(TooltipLines* req, const ApplicationState& state, const PickingHit& hit) {
     MD_ASSERT(req);
     const md_system_t& sys = state.mold.sys;
 
@@ -1129,14 +834,6 @@ static void fill_picking_tooltip(PickingTooltipTextRequest* req, const Applicati
     }
 }
 
-static void tooltip_text(md_str_t str) {
-    if (md_str_empty(str)) {
-        ImGui::TextUnformatted("");
-    } else {
-        ImGui::TextUnformatted(str.ptr, str.ptr + str.len);
-    }
-}
-
 void draw_picking_tooltip_window(const PickingHit& hit, const ApplicationState& state) {
     if (hit.raw_idx == INVALID_PICKING_IDX) return;
     
@@ -1146,12 +843,12 @@ void draw_picking_tooltip_window(const PickingHit& hit, const ApplicationState& 
     PickingTooltipTextRequest tooltip_request = {
         .app = state,
         .hit = hit,
-        .alloc = state.allocator.frame,
+        .text = {.alloc = state.allocator.frame},
     };
 
     viamd::event_system_broadcast_event(viamd::EventType_ViamdPickingTooltipTextRequest, viamd::EventPayloadType_PickingTooltipTextRequest, &tooltip_request);
 
-    const size_t num_lines = md_array_size(tooltip_request.lines);
+    const size_t num_lines = md_array_size(tooltip_request.text.lines);
     if (num_lines == 0) return;
 
     const ImVec2 offset = { 10.f, 18.f };
@@ -1161,35 +858,7 @@ void draw_picking_tooltip_window(const PickingHit& hit, const ApplicationState& 
     ImGui::Begin("##Picking Tooltip Window", 0,
         ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoDocking);
 
-    // A title begins a section, and the rows under it are one table so that their keys and values line up
-    bool table_open = false;
-    int  num_tables = 0;
-    for (size_t i = 0; i < num_lines; ++i) {
-        const TooltipLine& line = tooltip_request.lines[i];
-        if (line.kind == TooltipLineKind::Title) {
-            if (table_open) {
-                ImGui::EndTable();
-                table_open = false;
-            }
-            if (i > 0) ImGui::Separator();
-            tooltip_text(line.text);
-        } else {
-            if (!table_open) {
-                char id[16];
-                snprintf(id, sizeof(id), "##rows%d", num_tables++);
-                table_open = ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingFixedFit);
-                if (!table_open) continue;
-            }
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-            tooltip_text(line.key);
-            ImGui::PopStyleColor();
-            ImGui::TableSetColumnIndex(1);
-            tooltip_text(line.text);
-        }
-    }
-    if (table_open) ImGui::EndTable();
+    ImGui::DrawTooltipLines(tooltip_request.text.lines, num_lines);
 
     ImGui::End();
     ImGui::PopStyleColor();
@@ -7650,7 +7319,7 @@ void ViamdEventHandler::process_events(const viamd::Event* events, size_t num_ev
         case viamd::EventType_ViamdPickingTooltipTextRequest: {
             MD_ASSERT(event.payload_type == viamd::EventPayloadType_PickingTooltipTextRequest);
             PickingTooltipTextRequest* req = (PickingTooltipTextRequest*)event.payload;
-            fill_picking_tooltip(req, *state, req->hit);
+            fill_picking_tooltip(&req->text, *state, req->hit);
             break;
         }
         case viamd::EventType_ViamdViewFit: {

@@ -55,6 +55,7 @@ bool script_chain_ids_tell_apart(const md_system_t& sys);
 // unless sb is empty: mdscript counts from 1 with a call, atom(5) residue(12); VIAL from 0 with a subscript,
 // particle[4] residue[11] (mdscript's atom counts every particle, as VIAL's particle does). unit: "atom", "residue",
 // "part", "chain", "polymer", "molecule".
+void script_write_position(struct md_writer_i* w, script::Language lang, const char* unit, int64_t idx);
 void script_write_position(struct md_str_writer_t* sb, script::Language lang, const char* unit, int64_t idx);
 // The same into buf (no separator); returns its length
 int  script_print_position(char* buf, size_t cap, script::Language lang, const char* unit, int64_t idx);
