@@ -28,6 +28,7 @@
 #include <imgui.h>
 #include <implot.h>
 #include <plot_input.h>
+#include <imgui_widgets.h>
 
 #include <vector>
 #include <string>
@@ -303,17 +304,11 @@ struct Pucker : viamd::EventHandler {
         return false;
     }
 
+    // The ring's residue as every table and tooltip names it (system_labels.h): "BGLC 3 · chain A"
     void residue_label(char* buf, size_t cap, const Row& row) const {
-        const md_system_t& sys = app_state->mold.sys;
-        buf[0] = '\0';
-        if (row.res_idx < 0) return;
-        const md_str_t name = md_system_residue_name(&sys, row.res_idx);
-        const int seq = md_system_residue_seq_id(&sys, row.res_idx);
-        // The chain id the data gives, none for a residue in no chain
-        const md_chain_idx_t c = md_system_chain_find_by_atom_idx(&sys, row.r.atoms[0]);
-        const md_str_t chain = c >= 0 ? md_system_chain_id(&sys, (size_t)c) : md_str_t{};
-        if (chain.len) snprintf(buf, cap, "%.*s %.*s %d", (int)chain.len, chain.ptr, (int)name.len, name.ptr, seq);
-        else           snprintf(buf, cap, "%.*s %d", (int)name.len, name.ptr, seq);
+        md_buf_writer_t bw = md_buf_writer_create(buf, cap);
+        label_residue(&bw.w, app_state->mold.sys, row.res_idx);
+        md_buf_writer_to_str(&bw);
     }
 
     void atoms_label(char* buf, size_t cap, const Row& row) const {
@@ -326,19 +321,28 @@ struct Pucker : viamd::EventHandler {
         }
     }
 
+    // The residue's lines, as the viewport's tooltip has them (system_labels.h), with the ring's between
     void row_tooltip(const Row& row) const {
-        char res[64], atoms[96];
-        residue_label(res, sizeof(res), row);
+        const md_system_t& sys = app_state->mold.sys;
+        char atoms[96];
         atoms_label(atoms, sizeof(atoms), row);
         const md_pucker_ring_t& r = row.r;
+
+        md_temp_scope_t temp = md_temp_begin_in(app_state->allocator.frame);
+        MD_DEFER { md_temp_end(temp); };
+        TooltipLines t = {.alloc = app_state->allocator.frame};
+        if (row.res_idx >= 0) context_residue_what(&t, sys, row.res_idx);
+        else                  tooltip_title(&t, "ring %u", row.ring_idx + 1);
+        tooltip_row(&t, MD_STR_LIT("ring"), "%u: %s", row.ring_idx + 1, atoms);
+        if (r.name[0]) tooltip_row(&t, MD_STR_LIT("conformation"), "%s", r.name);
+        tooltip_row(&t, MD_STR_LIT("Q"), "%.3f Å", r.cp.amplitude);
+        if (r.size == 6)  tooltip_row(&t, MD_STR_LIT("θ, φ"), "%.1f°, %.1f°", r.cp.theta, r.cp.phi2);
+        else              tooltip_row(&t, MD_STR_LIT("φ2"), "%.1f°", r.cp.phi2);
+        if (r.has_pseudo) tooltip_row(&t, MD_STR_LIT("P, τm"), "%.1f°, %.1f°", r.pseudo_phase, r.pseudo_amplitude);
+        if (row.res_idx >= 0) context_residue_where(&t, sys, row.res_idx, app_state->script.language);
+
         ImGui::BeginTooltip();
-        ImGui::Text("Ring %u, %s", row.ring_idx + 1, res);
-        ImGui::TextDisabled("%s", atoms);
-        if (r.name[0]) ImGui::Text("%s", r.name);
-        ImGui::Text("Q %.3f Å", r.cp.amplitude);
-        if (r.size == 6)  ImGui::Text("θ %.1f°  φ %.1f°", r.cp.theta, r.cp.phi2);
-        else              ImGui::Text("φ2 %.1f°", r.cp.phi2);
-        if (r.has_pseudo) ImGui::Text("P %.1f°  τm %.1f°", r.pseudo_phase, r.pseudo_amplitude);
+        ImGui::DrawTooltipLines(t.lines, md_array_size(t.lines));
         if (!r.anchored && !r.sugar) ImGui::TextDisabled("The order of this ring is not fixed by its atoms:\nonly Q and the kind of shape mean something");
         ImGui::EndTooltip();
     }

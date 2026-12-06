@@ -1612,24 +1612,29 @@ struct Ramachandran : viamd::EventHandler {
         const md_system_t& sys = app->mold.sys;
         const Layer& l = layers[h.layer];
         const md_residue_idx_t res_idx = sys.protein_backbone.segment.res_idx[h.seg];
-        ImGui::BeginTooltip();
+
+        // The residue's lines, as the viewport's tooltip has them (system_labels.h), with the point's angles between
+        md_temp_scope_t temp = md_temp_begin_in(app->allocator.frame);
+        MD_DEFER { md_temp_end(temp); };
+        TooltipLines t = {.alloc = app->allocator.frame};
         if (res_idx >= 0) {
-            const md_str_t name = md_system_residue_name(&sys, res_idx);
-            const md_sequence_id_t seq_id = md_system_residue_seq_id(&sys, res_idx);
-            const md_chain_idx_t chain = md_system_chain_find_by_residue_idx(&sys, (size_t)res_idx);
-            if (chain >= 0) {
-                const md_str_t chain_id = md_system_chain_id(&sys, (size_t)chain);
-                ImGui::Text("%.*s %d  \xc2\xb7  chain %.*s", (int)name.len, name.ptr, seq_id, (int)chain_id.len, chain_id.ptr);
-            } else {
-                ImGui::Text("%.*s %d", (int)name.len, name.ptr, seq_id);
-            }
+            context_residue_what(&t, sys, res_idx);
         } else {
-            // its CA by its position, as the script's language writes it (script_write_position)
+            // No residue (a backbone found from the bonds alone): an amino acid, by the position of its CA
+            tooltip_title(&t, "amino acid");
+        }
+        tooltip_row(&t, MD_STR_LIT("backbone_angles"), "\xcf\x86 %.1f\xc2\xb0, \xcf\x88 %.1f\xc2\xb0", MD_RAD_TO_DEG(h.ang.phi), MD_RAD_TO_DEG(h.ang.psi));
+        if (res_idx >= 0) {
+            context_residue_where(&t, sys, res_idx, app->script.language);
+        } else {
             char pos[64];
             script_print_position(pos, sizeof(pos), app->script.language, "atom", sys.protein_backbone.segment.atoms[h.seg].ca);
-            ImGui::Text("CA %s", pos);
+            tooltip_row(&t, MD_STR_LIT("index"), "%s", pos);
         }
-        ImGui::Text("\xcf\x86 %.1f\xc2\xb0   \xcf\x88 %.1f\xc2\xb0", MD_RAD_TO_DEG(h.ang.phi), MD_RAD_TO_DEG(h.ang.psi));
+
+        ImGui::BeginTooltip();
+        ImGui::DrawTooltipLines(t.lines, md_array_size(t.lines));
+        ImGui::Separator();
         const Region r = ref_region(h.type, h.ang.phi, h.ang.psi);
         ImGui::TextDisabled("%s \xc2\xb7", panel_names[h.type]);
         ImGui::SameLine();
