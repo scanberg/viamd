@@ -83,6 +83,8 @@ void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool comput
 // (an atom of 1.7 A at the representation's scale), each residue a sphere of their volume instead, handing over residue
 // by residue as they shrink from 1.5 atom_px to atom_px. 0: atoms throughout.
 void md_render_bridge_lod(ApplicationState* state, float atom_px);
+// Rasters md_render's visible set keeps what it no longer sees (md_render_debug_visible_keep; 1..14, 4)
+void md_render_bridge_vis_keep(ApplicationState* state, int rasters);
 // A line each into w: with raster, the switches and what md_render's latest completed raster of the main view did with
 // the elements; with kernels, what the driver reports of each kernel and raster pipeline of md_render, md_compose and
 // md_post (registers, ...: where it reports anything, as it names them)

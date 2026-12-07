@@ -419,6 +419,7 @@ static bool profiler_occlusion  = true;     // md_render's switches, for measuri
 static bool profiler_compute_raster = true;
 static bool profiler_prefilter = true;
 static float profiler_lod_px = 0.0f;        // spacefill's residue spheres where atoms would be under this many pixels (0: off)
+static int   profiler_vis_keep = 4;         // rasters md_render's visible set keeps what it no longer sees
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
 // viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
@@ -437,6 +438,7 @@ struct Bench {
     bool        compute_raster = true;
     bool        prefilter = true;
     float       lod_px = 0.0f;             // md_render_bridge_lod
+    int         vis_keep = 4;              // md_render_bridge_vis_keep
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
@@ -855,6 +857,7 @@ int main(int argc, char** argv) {
         if (bench.on) {
             md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.prefilter);
             md_render_bridge_lod(&state, bench.lod_px);
+            md_render_bridge_vis_keep(&state, bench.vis_keep);
         }
         profiler::frame_begin();
         PUSH_GPU_SECTION("Start");
@@ -5549,6 +5552,7 @@ static void bench_usage() {
         "  --occlusion on|off, --compute-raster on|off, --prefilter on|off   md_render's switches (on, on, on)\n"
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --lod-px <px>            spacefill's residue spheres where atoms would be under this many pixels (0: off)\n"
+        "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 4)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
 }
@@ -5579,6 +5583,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
         else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
+        else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
         else if (strcmp(a, "--prefilter") == 0)      { ok = ok && bench_on_off(v, &x); b->prefilter = x != 0; }
         else if (strcmp(a, "--ao") == 0) {
@@ -5703,8 +5708,8 @@ static void draw_profiler_window(ApplicationState* data) {
         // md_render's switches, for measuring; what its latest raster did, and what the driver says of the kernels
         if (ImGui::CollapsingHeader("Renderer")) {
             ImGui::Checkbox("Occlusion culling", &profiler_occlusion);
-            ImGui::SetItemTooltip("Elements and their clusters hidden behind what was drawn not drawn: tested against the previous "
-                                  "raster's depth, then what that culled against this raster's");
+            ImGui::SetItemTooltip("Elements and their clusters hidden behind what was drawn not drawn: what the last rasters saw "
+                                  "(the visible set) drawn first, then everything else tested against that");
             ImGui::Checkbox("Compute raster", &profiler_compute_raster);
             ImGui::SetItemTooltip("Elements up to 3 pixels across rasterised in a compute kernel and copied into the raster's "
                                   "targets at the start of each raster pass; off: all in hardware");
@@ -5712,6 +5717,12 @@ static void draw_profiler_window(ApplicationState* data) {
             ImGui::SetItemTooltip("The compute raster's pixels supersampled (8 points) against the elements their 3 x 3 pixels "
                                   "hold, for colour and normal; off: each pixel its nearest element's at its centre");
             md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster, profiler_prefilter);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::SliderInt("Visible set keep", &profiler_vis_keep, 1, 14, "%d rasters");
+            ImGui::SetItemTooltip("How many rasters in a row an element or cluster must be found hidden before the visible set "
+                                  "drops it: higher keeps what a jitter or motion shows only now and then in the first pass, "
+                                  "at the cost of drawing it there while hidden");
+            md_render_bridge_vis_keep(data, profiler_vis_keep);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderFloat("Residue spheres", &profiler_lod_px, 0.0f, 12.0f, profiler_lod_px > 0.0f ? "atoms under %.1f px" : "off");
             ImGui::SetItemTooltip("Spacefill's far level of detail (md_render_mol's residues): where its atoms would be fewer pixels "

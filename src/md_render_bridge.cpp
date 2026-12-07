@@ -146,6 +146,7 @@ struct MdRenderBridge {
     bool      dbg_occlusion = true;
     bool      dbg_prefilter = true;
     float     lod_atom_px   = 0.0f;         // md_render_bridge_lod
+    int       vis_keep      = 4;            // md_render_bridge_vis_keep
     bool      dbg_compute = true;
     md_render_stats_t stats = {};
     bool      has_stats = false;
@@ -1903,11 +1904,18 @@ void md_render_bridge_lod(ApplicationState* state, float atom_px) {
     if (b) b->lod_atom_px = MD_MAX(atom_px, 0.0f);
 }
 
+void md_render_bridge_vis_keep(ApplicationState* state, int rasters) {
+    MdRenderBridge* b = state->md_render_bridge;
+    if (!b || rasters == b->vis_keep) return;
+    b->vis_keep = rasters;
+    md_render_debug_visible_keep((uint32_t)rasters);
+}
+
 void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t* w, bool raster, bool kernels) {
     const MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok) return;
-    if (raster) md_str_writer_fmt(w, "md_render: occlusion %s, compute raster %s, prefilter %s\n", b->dbg_occlusion ? "on" : "off",
-                                  b->dbg_compute ? "on" : "off", b->dbg_prefilter ? "on" : "off");
+    if (raster) md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster %s, prefilter %s\n",
+                                  b->dbg_occlusion ? "on" : "off", b->vis_keep, b->dbg_compute ? "on" : "off", b->dbg_prefilter ? "on" : "off");
     if (raster) {
         if (b->lod_atom_px > 0.0f) md_str_writer_fmt(w, "md_render: spacefill's residue spheres where its atoms would be under %.1f px\n", b->lod_atom_px);
         else                       md_str_writer_fmt(w, "md_render: spacefill's residue spheres off\n");
@@ -1915,7 +1923,7 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
     if (raster && b->has_stats) {
         const md_render_stats_t& s = b->stats;
         md_str_writer_fmt(w, "md_render raster %u: elements %llu; drawn in hardware %u + %u, in compute %u + %u (phase 1 + 2); "
-                             "occluded %u, outside %u, faded %u, hidden %u; visible set %u clusters\n",
+                             "occluded %u, outside %u, faded %u, hidden %u; visible set %u blocks\n",
                           s.raster, (unsigned long long)s.elements, s.hardware[0], s.hardware[1], s.compute[0], s.compute[1],
                           s.occluded, s.outside, s.faded, s.hidden, s.visible_set);
         md_str_writer_fmt(w, "md_render raster %u: clusters %u, expanded %u + %u, occluded %u, small blocks %u + %u%s\n", s.raster, s.clusters,
