@@ -1915,9 +1915,9 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
     if (raster && b->has_stats) {
         const md_render_stats_t& s = b->stats;
         md_str_writer_fmt(w, "md_render raster %u: elements %llu; drawn in hardware %u + %u, in compute %u + %u (phase 1 + 2); "
-                             "occluded %u (retested %u), outside %u, faded %u, hidden %u\n",
+                             "occluded %u, outside %u, faded %u, hidden %u; visible set %u clusters\n",
                           s.raster, (unsigned long long)s.elements, s.hardware[0], s.hardware[1], s.compute[0], s.compute[1],
-                          s.occluded, s.occlusion_retested, s.outside, s.faded, s.hidden);
+                          s.occluded, s.outside, s.faded, s.hidden, s.visible_set);
         md_str_writer_fmt(w, "md_render raster %u: clusters %u, expanded %u + %u, occluded %u, small blocks %u + %u%s\n", s.raster, s.clusters,
                           s.clusters_expanded[0], s.clusters_expanded[1], s.clusters_occluded, s.blocks[0], s.blocks[1],
                           s.refitted ? ", refitted" : "");
