@@ -705,12 +705,14 @@ md_gl_draw_op_t representation_draw_op(const Representation& rep) {
         op.args.ribbons.width_scale = rep.scale.x;
         op.args.ribbons.thickness_scale = rep.scale.y;
         op.args.ribbons.chain_gaps = rep.chain_gaps;
+        op.args.ribbons.cross_links = rep.cross_links;
         break;
     case RepresentationType::Cartoon:
         op.args.cartoon.coil_scale = rep.scale.x;
         op.args.cartoon.sheet_scale = rep.scale.y;
         op.args.cartoon.helix_scale = rep.scale.z;
         op.args.cartoon.chain_gaps = rep.chain_gaps;
+        op.args.cartoon.cross_links = rep.cross_links;
         break;
     default:
         MD_ASSERT(false);
@@ -2535,6 +2537,7 @@ static void write_representation(viamd::serialization_state_t& s, const Represen
     viamd::write_flt(s, p("TintScale"), rep.tint_scale);
     viamd::write_vec4(s, p("Param"), rep.scale);
     viamd::write_bool(s, p("ChainGaps"), rep.chain_gaps);
+    viamd::write_bool(s, p("CrossLinks"), rep.cross_links);
     viamd::write_bool(s, p("PeriodicImages"), rep.periodic_images);
     viamd::write_bool(s, p("AutoUpdate"), rep.dynamic_evaluation);
 
@@ -2724,6 +2727,7 @@ static void read_representation(viamd::Entries& e, Representation& rep) {
     viamd::get(e, p("TintScale"), rep.tint_scale);
     viamd::get(e, p("Param"), rep.scale);
     viamd::get(e, p("ChainGaps"), rep.chain_gaps);
+    viamd::get(e, p("CrossLinks"), rep.cross_links);
     viamd::get(e, p("PeriodicImages"), rep.periodic_images);
     viamd::get(e, p("AutoUpdate"), rep.dynamic_evaluation);
     // Before the scales were one Param
@@ -3988,6 +3992,35 @@ static bool system_has_chain_breaks(const md_system_t& sys) {
     return false;
 }
 
+// Whether the system has a cross-link the cartoon draws (md_gl_mol_set_cross_links): a covalent bond between two residues
+// of the protein backbone which are not both of it, as a disulfide. Kept per topology, as system_has_bond_kind.
+static bool system_has_cross_links(const md_system_t& sys) {
+    static uint64_t version = 0;
+    static bool     has     = false;
+    if (version != sys.topology_version || version == 0) {
+        version = sys.topology_version;
+        has = false;
+        const md_protein_backbone_data_t& bb = sys.protein_backbone;
+        md_array(uint8_t) in_cartoon = 0;
+        md_array_resize(in_cartoon, sys.residue.count, md_get_heap_allocator());
+        if (sys.residue.count) md_memset(in_cartoon, 0, sys.residue.count);
+        for (size_t s = 0; s < bb.segment.count && bb.segment.res_idx; ++s) {
+            const md_residue_idx_t r = bb.segment.res_idx[s];
+            if (r >= 0 && (size_t)r < sys.residue.count) in_cartoon[r] = 1;
+        }
+        for (size_t b = 0; b < sys.bond.count && !has && sys.bond.flags; ++b) {
+            if (!md_bond_is_graph(sys.bond.flags[b]) || md_bond_kind(sys.bond.flags[b]) != MD_BOND_KIND_COVALENT) continue;
+            const md_atom_pair_t pair = sys.bond.pairs[b];
+            if ((md_atom_flags(&sys.atom, (size_t)pair.idx[0]) & MD_ATOM_FLAG_BACKBONE) && (md_atom_flags(&sys.atom, (size_t)pair.idx[1]) & MD_ATOM_FLAG_BACKBONE)) continue;
+            const md_residue_idx_t ra = md_system_residue_find_by_atom_idx(&sys, (size_t)pair.idx[0]);
+            const md_residue_idx_t rb = md_system_residue_find_by_atom_idx(&sys, (size_t)pair.idx[1]);
+            has = ra >= 0 && rb >= 0 && ra != rb && in_cartoon[ra] && in_cartoon[rb];
+        }
+        md_array_free(in_cartoon, md_get_heap_allocator());
+    }
+    return has;
+}
+
 // Whether the bond graph of the system (with its elastic and metallic bonds) has bonds of a kind: elastic bonds (an
 // elastic network, restraints), coordinate bonds. Kept per topology: a system may have millions of bonds, and the
 // properties of a representation are drawn every frame.
@@ -4076,6 +4109,11 @@ bool draw_representation_geometry(ApplicationState* state, Representation& rep) 
     if (gaps && system_has_chain_breaks(state->mold.sys)) {
         prop::row("chain gaps", "A dashed line over each break of a chain, where residues are missing (or its pieces are not bonded)");
         update_rep |= ImGui::Checkbox("##chain_gaps", &rep.chain_gaps);
+    }
+    // Shown where the system has one to draw
+    if ((rep.type == RepresentationType::Cartoon || rep.type == RepresentationType::Ribbons) && system_has_cross_links(state->mold.sys)) {
+        prop::row("cross-links", "A line between the residues of each cross-link of the strands, a disulfide most often, which the cartoon would hide: a covalent bond between two residues which is not the backbone's. It picks as its bond");
+        update_rep |= ImGui::Checkbox("##cross_links", &rep.cross_links);
     }
     if (rep.type == RepresentationType::Licorice || rep.type == RepresentationType::BallAndStick) {
         prop::row("bond orders", "Double and triple bonds as two and three sticks, aromatic rings with a circle (dashed in fused aromatic systems, whose sextets are not assigned to particular rings), delocalized bonds with a dashed line");
