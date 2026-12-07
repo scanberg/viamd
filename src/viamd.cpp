@@ -805,37 +805,6 @@ static void tooltip_ring(TooltipLines* req, const ApplicationState& state, uint3
     tooltip_row_list(req, MD_STR_LIT("index"), index);
 }
 
-// A point of the cartoon of the lipids and nucleic acids stands for its residue: the residue, and what part of it
-// the point is
-static void tooltip_cartoon_glyph(TooltipLines* req, const ApplicationState& state, uint32_t point_idx) {
-    const md_system_t& sys = state.mold.sys;
-    const CartoonGlyphs& glyphs = state.mold.cartoon_glyphs;
-    // Indexed by CartoonGlyphKind
-    static const char* parts[] = { "head", "backbone", "tail", "sterol skeleton", "backbone", "sugar", "base" };
-    static_assert(MD_COUNTOF(parts) == CartoonGlyph_Count, "A name for every kind of glyph");
-
-    const int32_t res_idx = cartoon_glyphs_point_residue(glyphs, point_idx);
-    if (res_idx < 0 || (size_t)res_idx >= sys.residue.count) {
-        // No residue (a nucleic backbone found from the bonds alone, as for an XYZ file): only what part it is
-        if (glyphs.point_kind[point_idx] < MD_COUNTOF(parts)) tooltip_title(req, "nucleotide" TOOLTIP_SEP "%s", parts[glyphs.point_kind[point_idx]]);
-        return;
-    }
-    const LabelPlace place = label_place_of_residue(sys, res_idx);
-
-    // The title says what part of the residue the point is, which no keyword selects: "residue · DPPC 12 · head"
-    md_str_writer_t title = md_str_writer_create(req->alloc);
-    title += MD_STR_LIT("residue");
-    label_append_place(&title.w, sys, place);
-    if (glyphs.point_kind[point_idx] < MD_COUNTOF(parts)) {
-        title += TOOLTIP_SEP;
-        title += md_str_from_cstr(parts[glyphs.point_kind[point_idx]]);
-    }
-    tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
-
-    context_residue_rows(req, sys, res_idx);
-    context_residue_where(req, sys, res_idx, state.script.language);
-}
-
 // The hit names the group and the element outright - its range was reserved against that group's attribute - so there
 // is no list to rebuild and nothing to look the index up in.
 static void tooltip_dipole(TooltipLines* req, const ApplicationState& state, const PickingHit& hit) {

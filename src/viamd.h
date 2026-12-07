@@ -1470,7 +1470,7 @@ struct ApplicationState {
         // secondary structure of the displayed frame (md_system_state_backbone_angles, md_system_state_secondary_structure).
         md_system_state_t   state = {};
 
-		md_float4x4_t 			    unitcell_transform = MD_MAT4_IDENT_INIT;
+		md_float4x4_t 		unitcell_transform = MD_MAT4_IDENT_INIT;
 
         // "run/<name>": where the loaded trajectory, and everything sampled along it, lives in
         // sys.attributes (see RUNS in md_system.h). Empty while no trajectory is loaded. The run's
