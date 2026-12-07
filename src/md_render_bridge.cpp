@@ -1918,8 +1918,11 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
                              "occluded %u (retested %u), outside %u, faded %u, hidden %u\n",
                           s.raster, (unsigned long long)s.elements, s.hardware[0], s.hardware[1], s.compute[0], s.compute[1],
                           s.occluded, s.occlusion_retested, s.outside, s.faded, s.hidden);
-        md_str_writer_fmt(w, "md_render raster %u: clusters %u, expanded %u + %u, occluded %u%s\n", s.raster, s.clusters,
-                          s.clusters_expanded[0], s.clusters_expanded[1], s.clusters_occluded, s.refitted ? ", refitted" : "");
+        md_str_writer_fmt(w, "md_render raster %u: clusters %u, expanded %u + %u, occluded %u, small blocks %u + %u%s\n", s.raster, s.clusters,
+                          s.clusters_expanded[0], s.clusters_expanded[1], s.clusters_occluded, s.blocks[0], s.blocks[1],
+                          s.refitted ? ", refitted" : "");
+        md_str_writer_fmt(w, "md_render raster %u: cull lists %.1f MB, entries dropped %llu\n", s.raster,
+                          (double)s.list_bytes / (1024.0 * 1024.0), (unsigned long long)s.dropped);
     }
     if (!kernels) return;
     const char* name = nullptr;
