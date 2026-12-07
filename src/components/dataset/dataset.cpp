@@ -1456,32 +1456,12 @@ struct Dataset : viamd::EventHandler {
         for (size_t i = 0; i < mol.count; ++i) md_bitmask_set_bit(hb, (uint32_t)mol.atom_idx[i]);
     }
 
-    // Where a molecule is: the chain the data files its first residue under, else the strand of a polymer it begins with
-    // by its position among the strands (polymer(2) of the script), else its position in its row
-    void molecule_label(char* buf, size_t cap, const md_system_t& sys, const Composition& c, uint32_t mol_idx, int pos_in_row) {
-        const uint32_t beg = c.mol_part_offset[mol_idx], end = c.mol_part_offset[mol_idx + 1];
-        if (beg < end) {
-            const md_urange_t first = md_system_part_residue_range(&sys, c.mol_part[beg]);
-            const md_urange_t last  = md_system_part_residue_range(&sys, c.mol_part[end - 1]);
-            const md_chain_idx_t chain_a = first.beg < first.end ? md_system_chain_find_by_residue_idx(&sys, first.beg) : -1;
-            const md_chain_idx_t chain_b = last.beg < last.end ? md_system_chain_find_by_residue_idx(&sys, last.end - 1) : -1;
-            if (chain_a >= 0 && chain_b >= 0 && chain_b != chain_a) {
-                snprintf(buf, cap, "chains " MD_STR_FMT ", " MD_STR_FMT, MD_STR_ARG(md_system_chain_id(&sys, (size_t)chain_a)), MD_STR_ARG(md_system_chain_id(&sys, (size_t)chain_b)));
-                return;
-            }
-            if (chain_a >= 0) {
-                snprintf(buf, cap, "chain " MD_STR_FMT, MD_STR_ARG(md_system_chain_id(&sys, (size_t)chain_a)));
-                return;
-            }
-            const uint32_t p = c.mol_part[beg];
-            if (md_part_kind_is_polymer(md_system_part_kind(&sys, p))) {
-                int strand = 0;
-                for (uint32_t q = 0; q < p; ++q) strand += md_part_kind_is_polymer(md_system_part_kind(&sys, q)) ? 1 : 0;
-                snprintf(buf, cap, "polymer %d", strand + 1);
-                return;
-            }
-        }
-        snprintf(buf, cap, "#%d", pos_in_row + 1);
+    // Where a molecule is, as every table and tooltip says it (system_labels.h): its chain ids where they tell anything
+    // apart, else the strand it is or the molecule by its index in the script's terms
+    void molecule_label(char* buf, size_t cap, const md_system_t& sys, uint32_t mol_idx, script::Language lang) {
+        md_buf_writer_t bw = md_buf_writer_create(buf, cap);
+        label_append_molecule_place(&bw.w, sys, mol_idx, lang);
+        md_buf_writer_to_str(&bw);
     }
 
     // The sequences of the strands of a molecule
@@ -1546,8 +1526,15 @@ struct Dataset : viamd::EventHandler {
                 ImGui::PopStyleColor(3);
             }
             if (ImGui::IsItemHovered()) {
-                const md_str_t full = md_system_residue_name(&sys, res_idx);
-                ImGui::SetTooltip(MD_STR_FMT " %d", MD_STR_ARG(full), md_system_residue_seq_id(&sys, res_idx));
+                // The residue's lines, as the viewport's tooltip has them (system_labels.h)
+                md_temp_scope_t temp = md_temp_begin_in(data.allocator.frame);
+                TooltipLines t = {.alloc = data.allocator.frame};
+                context_residue_what(&t, sys, (int)res_idx);
+                context_residue_where(&t, sys, (int)res_idx, data.script.language);
+                ImGui::BeginTooltip();
+                ImGui::DrawTooltipLines(t.lines, md_array_size(t.lines));
+                ImGui::EndTooltip();
+                md_temp_end(temp);
                 const md_urange_t atoms = md_system_residue_atom_range(&sys, res_idx);
                 md_bitmask_assign(&data.selection.highlight_mask, md_bitset_range(atoms.beg, atoms.end));
                 handle_item_click(data);
@@ -1660,7 +1647,7 @@ struct Dataset : viamd::EventHandler {
                             }
                             const size_t num_atoms = md_system_molecule_atom_count(&sys, mol);
                             char where[64];
-                            molecule_label(where, sizeof(where), sys, c, mol, k);
+                            molecule_label(where, sizeof(where), sys, mol, data.script.language);
                             char label[160];
                             snprintf(label, sizeof(label), "%s   %u residue%s, %zu atoms", where, num_res, num_res == 1 ? "" : "s", num_atoms);
                             ImGui::PushID(k);
@@ -3733,19 +3720,13 @@ struct Dataset : viamd::EventHandler {
         size_t   interactions = 0;
     } bond_counts;
 
-    // "ALA 23 CA atom(12)": the residue the file gives the atom, its name, and its position as the script's language
-    // writes it (script_write_position: atom(12) in mdscript, particle[11] in VIAL), as the tooltips have it
+    // "CA · ALA 23 particle[11]": the atom as every table and tooltip names it (system_labels.h), and its position as
+    // the script's language writes it (script_write_position)
     static void bond_atom_label(char* buf, size_t cap, const md_system_t& sys, md_atom_idx_t atom, script::Language lang) {
-        const md_str_t name = md_atom_name(&sys.atom, (size_t)atom);
-        const md_residue_idx_t res = md_system_residue_find_by_atom_idx(&sys, (size_t)atom);
-        char pos[64];
-        script_print_position(pos, sizeof(pos), lang, "atom", atom);
-        if (res >= 0) {
-            const md_str_t res_name = md_system_residue_name(&sys, (size_t)res);
-            snprintf(buf, cap, MD_STR_FMT " %d " MD_STR_FMT " %s", MD_STR_ARG(res_name), (int)md_system_residue_seq_id(&sys, (size_t)res), MD_STR_ARG(name), pos);
-        } else {
-            snprintf(buf, cap, MD_STR_FMT " %s", MD_STR_ARG(name), pos);
-        }
+        md_buf_writer_t bw = md_buf_writer_create(buf, cap);
+        label_atom(&bw.w, sys, (size_t)atom);
+        script_write_position(&bw.w, lang, "atom", atom);
+        md_buf_writer_to_str(&bw);
     }
 
     // A table of the user's edits of the bonds (md_system_t::bond_edit): the bonds added (to remove), or those removed

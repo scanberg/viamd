@@ -49,7 +49,7 @@ bool representation_shows_bond(const Representation& rep, md_atom_pair_t pair);
 // Something a new representation can be made of: the selection, or what was under the cursor
 struct RepresentationTarget {
     md_bitset_t atoms = {};             // representation_target_free releases them
-    char label[64] = "";                // What the menu and the new representation call it: "ALA 23", "chain A", "all POPC"
+    char label[64] = "";                // What the menu and the new representation call it: "ALA 23 · chain A", "all POPC"
     bool selection = false;             // the selection, which a new representation is named by its filter where that is short
     // The types it can be shown as (representation_target_can_show), and the one suggested: by what it is, and not one
     // which draws most of it already

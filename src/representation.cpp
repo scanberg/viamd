@@ -22,6 +22,8 @@
 #include <gpu_volume.h>
 #include <iso_meshes.h>
 #include <script_suggestions.h>
+#include <system_labels.h>
+#include <core/md_writer.h>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -1106,12 +1108,6 @@ namespace {
 // What a target is a whole of, at the atom it is found from
 enum class TargetUnit { Residue, Part, Molecule, Lipid, Fragment };
 
-// "ALA 23": the name and number the file gives the residue
-void residue_label(char* buf, size_t cap, const md_system_t& sys, size_t res_idx) {
-    const md_str_t name = md_system_residue_name(&sys, res_idx);
-    snprintf(buf, cap, MD_STR_FMT " %d", MD_STR_ARG(name), (int)md_system_residue_seq_id(&sys, res_idx));
-}
-
 int64_t lipid_of_residue(const md_system_t& sys, size_t res_idx) {
     const md_lipid_data_t& lipids = sys.lipid;
     for (size_t i = 0; i < lipids.count; ++i) {
@@ -1187,69 +1183,44 @@ void target_unit_set(md_bitmask_t* mask, TargetUnit unit, size_t atom, const md_
     md_bitmask_set_bit(mask, (uint32_t)atom);
 }
 
-// What the menu calls the unit which holds the atom: "ALA 23", "chain A", "POPC 112", "SOL" (a molecule by its type)
-void target_unit_label(char* buf, size_t cap, TargetUnit unit, size_t atom, const md_system_t& sys) {
+// What the menu calls the unit which holds the atom, as every table and tooltip names it (system_labels.h): "ALA 23 ·
+// chain A", "peptide · polymer[1]", "POPC 112", "phenyl, TYR 66"
+void target_unit_label(char* buf, size_t cap, TargetUnit unit, size_t atom, const md_system_t& sys, script::Language lang) {
+    md_buf_writer_t bw = md_buf_writer_create(buf, cap);
+    md_writer_i* w = &bw.w;
     const md_residue_idx_t res = md_system_residue_find_by_atom_idx(&sys, atom);
+    bool done = false;
     switch (unit) {
     case TargetUnit::Part: {
-        const md_part_idx_t  part  = md_system_part_find_by_atom_idx(&sys, atom);
-        const md_part_kind_t kind  = part >= 0 ? md_system_part_kind(&sys, (size_t)part) : MD_PART_KIND_UNKNOWN;
-        if (part >= 0 && md_part_kind_is_polymer(kind)) {
-            // As polymer(i) counts them
-            int num = 0;
-            for (size_t i = 0; i <= (size_t)part; ++i) num += md_part_kind_is_polymer(md_system_part_kind(&sys, i));
-            snprintf(buf, cap, "polymer %d", num);
-            return;
-        }
-        if (part >= 0) {
-            // A ligand or a glycan of several residues: by the first of them
-            const md_urange_t r = md_system_part_residue_range(&sys, (size_t)part);
-            if (r.end - r.beg > 1) {
-                char first[48];
-                residue_label(first, sizeof(first), sys, r.beg);
-                snprintf(buf, cap, "%s and %d more", first, (int)(r.end - r.beg - 1));
-                return;
-            }
-        }
+        const md_part_idx_t part = md_system_part_find_by_atom_idx(&sys, atom);
+        if (part >= 0) { label_part(w, sys, (size_t)part, lang); done = true; }
         break;
     }
     case TargetUnit::Molecule: {
         const md_molecule_idx_t mol = md_system_molecule_find_by_atom_idx(&sys, atom);
-        const md_molecule_type_idx_t type = mol >= 0 ? md_system_molecule_type_idx(&sys, (size_t)mol) : -1;
-        const md_str_t name = type >= 0 ? md_system_molecule_type_name(&sys, (size_t)type) : md_str_t{};
-        if (!md_str_empty(name)) {
-            snprintf(buf, cap, MD_STR_FMT, MD_STR_ARG(name));
-            return;
-        }
-        if (res < 0 && mol >= 0) {
-            snprintf(buf, cap, "molecule %d", (int)mol + 1);
-            return;
-        }
+        if (mol >= 0) { label_molecule(w, sys, (size_t)mol, lang); done = true; }
         break;
     }
     case TargetUnit::Fragment: {
-        // "phenyl, TYR 66": by its name and the residue of the atom
         const md_fragment_idx_t frag = md_system_fragment_find_by_atom_idx(&sys, atom);
         if (frag == MD_FRAGMENT_NONE) break;
-        const md_str_t name = md_system_fragment_name(&sys, frag);
+        label_append_fragment(w, sys, (int32_t)frag);
         if (res >= 0) {
-            char rl[48];
-            residue_label(rl, sizeof(rl), sys, (size_t)res);
-            snprintf(buf, cap, MD_STR_FMT ", %s", MD_STR_ARG(name), rl);
-        } else {
-            snprintf(buf, cap, MD_STR_FMT, MD_STR_ARG(name));
+            md_write_cstr(w, ", ");
+            label_residue(w, sys, res);
         }
-        return;
+        done = true;
+        break;
     }
     case TargetUnit::Lipid:
     case TargetUnit::Residue:
         break;
     }
-    if (res >= 0) {
-        residue_label(buf, cap, sys, (size_t)res);
-    } else {
-        snprintf(buf, cap, "atom %d", (int)atom + 1);
+    if (!done) {
+        if (res >= 0) label_residue(w, sys, res);
+        else          label_atom(w, sys, atom);
     }
+    md_buf_writer_to_str(&bw);
 }
 
 const char* target_unit_plural(TargetUnit unit) {
@@ -1506,7 +1477,7 @@ bool representation_targets_from_hit(RepresentationTarget* target, Representatio
     if (num_ids > 1) {
         snprintf(target->label, sizeof(target->label), "%d %s", (int)num_ids, target_unit_plural(unit));
     } else {
-        target_unit_label(target->label, sizeof(target->label), unit, (size_t)seeds[0], sys);
+        target_unit_label(target->label, sizeof(target->label), unit, (size_t)seeds[0], sys, app.script.language);
     }
 
     // All of its name, where it is one of several (and the one alone, where it is a single atom: an ion)
@@ -1810,17 +1781,38 @@ void create_default_representations(ApplicationState* state) {
         const md_system_t& sys = state->mold.sys;
         size_t num_chains = 0;
         size_t chain_res_count = 0;
+        // Whether the chain ids tell the strands apart: each strand has one, and they are not all the same. One id over
+        // every strand (MDAnalysis writes chain X for every atom of a system it has no chain ids for) would color them
+        // all alike, where a GRO file of the same system gives each its own color.
+        // The strands are counted, not their segments (md_system_part_strand): a chain with a gap is one strand.
+        md_chain_idx_t first_chain = -1;
+        bool every_strand_in_chain = true;
+        bool chain_ids_differ = false;
+        int32_t first_strand = -1;
+        int32_t last_strand = -1;
         for (size_t i = 0; i < md_system_part_count(&sys); ++i) {
             if (md_system_part_kind(&sys, i) == MD_PART_KIND_PEPTIDE) {
+                const md_urange_t r = md_system_part_residue_range(&sys, i);
+                const int32_t strand = md_system_part_strand(&sys, i);
+                if (strand >= 0 && strand == last_strand) {
+                    if (strand == first_strand) chain_res_count += r.end - r.beg;
+                    continue;
+                }
+                last_strand = strand;
+                const md_chain_idx_t chain = r.beg < r.end ? md_system_chain_find_by_residue_idx(&sys, r.beg) : -1;
+                if (chain < 0) every_strand_in_chain = false;
                 if (num_chains++ == 0) {
-                    const md_urange_t r = md_system_part_residue_range(&sys, i);
                     chain_res_count = r.end - r.beg;
+                    first_chain = chain;
+                    first_strand = strand;
+                } else if (chain != first_chain) {
+                    chain_ids_differ = true;
                 }
             }
         }
         if (num_chains > 1) {
-            // By the chain ids the data gives, else by the strands themselves
-            color = md_system_chain_count(&sys) > 0 ? ColorMapping::ChainId : ColorMapping::PartIndex;
+            // By the chain ids the data gives where they tell the strands apart, else by the strands themselves
+            color = every_strand_in_chain && chain_ids_differ ? ColorMapping::ChainId : ColorMapping::PartIndex;
         } else if (chain_res_count < 20) {
             type = RepresentationType::BallAndStick;
             color = ColorMapping::Type;

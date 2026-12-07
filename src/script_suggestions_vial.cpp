@@ -122,10 +122,12 @@ struct Ctx {
     md_allocator_i* temp = nullptr;
     size_t limit = MAX_EXPR_LEN;
     size_t max_terms = MAX_TERMS;
+    bool chains = false;        // whether chains are written (script_chain_ids_tell_apart)
 };
 
 int32_t atom_res(const Ctx& c, size_t atom) { return md_system_residue_find_by_atom_idx(c.sys, atom); }
-int32_t res_chain(const Ctx& c, int32_t res) { return res >= 0 ? md_system_chain_find_by_residue_idx(c.sys, (size_t)res) : -1; }
+// The chain of a residue, -1 for none, and for every residue where the chains tell nothing apart
+int32_t res_chain(const Ctx& c, int32_t res) { return c.chains && res >= 0 ? md_system_chain_find_by_residue_idx(c.sys, (size_t)res) : -1; }
 
 // The value of a keyword for a particle, as a string or an int; false where it has none (a particle of no residue has
 // no resid, one of no chain no chain)
@@ -476,6 +478,7 @@ md_array(ScriptSuggestion) script_suggest_selection_vial(md_str_t ident, md_bits
 
     md_allocator_i* temp = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
     Ctx c = {&sys, temp};
+    c.chains = script_chain_ids_tell_apart(sys);
 
     md_array(md_str_t) cand = 0;
     const uint64_t count = md_bitset_count(sel);
@@ -688,6 +691,7 @@ md_array(ScriptSuggestion) script_suggest_measurement_vial(md_str_t ident, const
 
     md_allocator_i* temp = md_arena_allocator_create(md_get_heap_allocator(), MD_KILOBYTES(256));
     Ctx c = {&sys, temp};
+    c.chains = script_chain_ids_tell_apart(sys);
     md_array(Line) lines = 0;
     md_str_writer_t sb = md_str_writer_create(temp);
 

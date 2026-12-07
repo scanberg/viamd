@@ -210,6 +210,8 @@ set(SRC_FILES
     src/script_suggestions.cpp
     src/script_suggestions_vial.cpp
     src/serialization_utils.cpp
+    src/system_labels.h
+    src/system_labels.cpp
     src/task_system.cpp
     src/timeline_periods.cpp
     src/timeline_periods_ui.cpp

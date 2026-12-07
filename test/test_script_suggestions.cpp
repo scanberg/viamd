@@ -394,6 +394,37 @@ UTEST(script_suggestions, chains) {
     unload(&l);
 }
 
+// One chain id over the whole system tells nothing apart: 1LAF files its ligand and its waters under its one chain E, as
+// MDAnalysis writes chain X for every atom of a system it has no chain ids for. The lines write no chain, as for a GRO
+// file, in either language.
+UTEST(script_suggestions, one_chain_id_over_the_whole_system) {
+    Loaded l;
+    ASSERT_TRUE(load(&l, "1LAF.pdb"));
+    ASSERT_EQ(1u, (unsigned)md_system_chain_count(&l.sys));
+    EXPECT_FALSE(script_chain_ids_tell_apart(l.sys));
+    const md_bitset_t sel = select(l, "resid(10:20) in chain(1)");
+    ASSERT_GT(md_bitset_count(sel), 0u);
+    md_array(ScriptSuggestion) s = suggest(l, sel);
+    print(s);
+    EXPECT_TRUE(all_pick(l, sel, s));
+    ASSERT_GT(md_array_size(s), 0u);
+    EXPECT_FALSE(any_contains(s, "chain("));
+    md_array(ScriptSuggestion) v = suggest(l, sel, script::Language::V2);
+    print(v);
+    EXPECT_TRUE(all_pick(l, sel, v, script::Language::V2));
+    ASSERT_GT(md_array_size(v), 0u);
+    EXPECT_FALSE(any_contains(v, "chain"));
+    unload(&l);
+
+    // Several ids tell the chains apart; none tells nothing
+    ASSERT_TRUE(load(&l, "1k4r.pdb"));
+    EXPECT_TRUE(script_chain_ids_tell_apart(l.sys));
+    unload(&l);
+    ASSERT_TRUE(load(&l, "npt.gro"));
+    EXPECT_FALSE(script_chain_ids_tell_apart(l.sys));
+    unload(&l);
+}
+
 // Residues of a chain by the numbers of the file, which is what the tooltip shows of them; by their position in the
 // system as well
 UTEST(script_suggestions, residues) {
@@ -784,14 +815,15 @@ UTEST(script_suggestions, vial_measurement_by_position) {
     md_array(ScriptSuggestion) s = script_suggest_measurement(V2, MD_STR_LIT("m1"), atoms, 3, l.sys, l.alloc);
     print(s);
     for (size_t i = 0; i < md_array_size(s); ++i) EXPECT_TRUE(compiles(l, s[i].text, V2));
-    EXPECT_TRUE(contains(s, "m1 = angle(particle(chain='A', resid=1)[[1, 0, 2]])"));
+    // Every atom is of chain A, which tells nothing apart, so the residues are written without it
+    EXPECT_TRUE(contains(s, "m1 = angle(particle(resid=1)[[1, 0, 2]])"));
     EXPECT_TRUE(contains(s, "m1 = angle(residue('LIG').particle[[1, 0, 2]])"));
     EXPECT_FALSE(any_contains(s, "['C'"));
     // Across residues: a name it holds twice by its position, the other by name
     const int32_t two[2] = {1, 5};
     md_array(ScriptSuggestion) t = script_suggest_measurement(V2, MD_STR_LIT("m1"), two, 2, l.sys, l.alloc);
     print(t);
-    EXPECT_TRUE(contains(t, "m1 = distance(particle(chain='A', resid=1)[1], particle(chain='A', resid=2)['O'])"));
+    EXPECT_TRUE(contains(t, "m1 = distance(particle(resid=1)[1], particle(resid=2)['O'])"));
     unload(&l);
     remove(file);
 }

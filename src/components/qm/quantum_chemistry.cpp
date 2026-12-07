@@ -2263,11 +2263,11 @@ struct QuantumChemistry : viamd::EventHandler {
                         char type_str[32];
                         const int type_len = snprintf(type_str, sizeof(type_str), "%s", style.name);
                         md_chars_to_lower(type_str, (size_t)MD_CLAMP(type_len, 0, (int)sizeof(type_str) - 1));
-                        tooltip_title(req, "%s", type_str);
-                        tooltip_row(req, MD_STR_LIT("type"), "%s %s" TOOLTIP_SEP "%s", style.label, style.signature, style.topology);
-                        tooltip_row(req, MD_STR_LIT("density"), "%.6g au", v.value);
+                        tooltip_title(&req->text, "%s", type_str);
+                        tooltip_row(&req->text, MD_STR_LIT("type"), "%s %s" TOOLTIP_SEP "%s", style.label, style.signature, style.topology);
+                        tooltip_row(&req->text, MD_STR_LIT("density"), "%.6g au", v.value);
                         // The graph is in bohr
-                        tooltip_row(req, MD_STR_LIT("position"), "%.3f, %.3f, %.3f " TOOLTIP_ANGSTROM,
+                        tooltip_row(&req->text, MD_STR_LIT("position"), "%.3f, %.3f, %.3f " TOOLTIP_ANGSTROM,
                                     v.x * BOHR_TO_ANGSTROM, v.y * BOHR_TO_ANGSTROM, v.z * BOHR_TO_ANGSTROM);
                     }
                 }

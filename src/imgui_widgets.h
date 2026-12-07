@@ -4,6 +4,7 @@
 
 struct ImRect;
 struct ImGuiWindow;
+struct TooltipLine;
 
 namespace ImGui {
 
@@ -17,6 +18,9 @@ ImRect CreateDockspace();
 // An invisible window over rect, behind every other, which takes the mouse where no window is over it
 void BeginCanvas(const char* id, const ImRect& rect, bool allow_inputs = false);
 void EndCanvas();
+// Tooltip lines (system_labels.h), inside a tooltip or any window: a title begins a section, and the rows under it are
+// one table, keys dimmed, so that their keys and values line up
+void DrawTooltipLines(const TooltipLine* lines, size_t count);
 
 inline void PushInvalid() {
 	ImGui::PushStyleColor(ImGuiCol_FrameBg, 0xAA222299);
