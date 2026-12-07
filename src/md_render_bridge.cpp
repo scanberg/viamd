@@ -144,9 +144,9 @@ struct MdRenderBridge {
     bool      still = true;         // md_render did not rasterise this frame: nothing moved
     // The Profiler's switches (md_render_bridge_debug) as set, and md_render's counts of the latest completed raster
     bool      dbg_occlusion = true;
-    bool      dbg_prefilter = true;
+    float     dbg_small_px  = 3.0f;
     float     lod_atom_px   = 0.0f;         // md_render_bridge_lod
-    int       vis_keep      = 4;            // md_render_bridge_vis_keep
+    int       vis_keep      = 8;            // md_render_bridge_vis_keep
     bool      dbg_compute = true;
     md_render_stats_t stats = {};
     bool      has_stats = false;
@@ -1885,18 +1885,17 @@ bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32
 
 // ---- Diagnostics --------------------------------------------------------------------------------------------------
 
-void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, bool prefilter) {
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, float small_px) {
     MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok || !b->view) return;
-    if (occlusion == b->dbg_occlusion && compute_raster == b->dbg_compute && prefilter == b->dbg_prefilter) return;
+    if (occlusion == b->dbg_occlusion && compute_raster == b->dbg_compute && small_px == b->dbg_small_px) return;
     uint32_t options = 0;
     if (!occlusion)      options |= MD_RENDER_DEBUG_NO_OCCLUSION;
     if (!compute_raster) options |= MD_RENDER_DEBUG_NO_COMPUTE_RASTER;
-    if (!prefilter)      options |= MD_RENDER_DEBUG_NO_PREFILTER;
-    md_render_debug_view(b->view, options, 0.0f);
+    md_render_debug_view(b->view, options, small_px);
     b->dbg_occlusion = occlusion;
     b->dbg_compute   = compute_raster;
-    b->dbg_prefilter = prefilter;
+    b->dbg_small_px  = small_px;
 }
 
 void md_render_bridge_lod(ApplicationState* state, float atom_px) {
@@ -1914,8 +1913,12 @@ void md_render_bridge_vis_keep(ApplicationState* state, int rasters) {
 void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t* w, bool raster, bool kernels) {
     const MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok) return;
-    if (raster) md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster %s, prefilter %s\n",
-                                  b->dbg_occlusion ? "on" : "off", b->vis_keep, b->dbg_compute ? "on" : "off", b->dbg_prefilter ? "on" : "off");
+    if (raster) {
+        if (b->dbg_compute) md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster up to %.1f px\n",
+                                              b->dbg_occlusion ? "on" : "off", b->vis_keep, b->dbg_small_px);
+        else                md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster off\n",
+                                              b->dbg_occlusion ? "on" : "off", b->vis_keep);
+    }
     if (raster) {
         if (b->lod_atom_px > 0.0f) md_str_writer_fmt(w, "md_render: spacefill's residue spheres where its atoms would be under %.1f px\n", b->lod_atom_px);
         else                       md_str_writer_fmt(w, "md_render: spacefill's residue spheres off\n");

@@ -75,15 +75,15 @@ md_gpu_texture_t md_render_bridge_image(const ApplicationState* state);
 bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32_t width, uint32_t height);
 
 // ---- Diagnostics (the Profiler's) ---------------------------------------------------------------------------------
-// md_render's switches (md_render_debug.h) for measuring: occlusion culling on or off; the compute raster of the
-// elements a few pixels across on or off; their prefilter (supersampled against the elements about them) on or off.
-// The main view rasterises again when they change.
-void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, bool prefilter);
+// md_render's switches (md_render_debug.h) for measuring: occlusion culling on or off; the compute raster on or off, and
+// the size up to which it takes elements (pixels across; the rest the hardware raster's). The main view rasterises
+// again when they change.
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, float small_px);
 // Spacefill's far level of detail (md_render_mol's residues): where its atoms would be fewer than atom_px pixels across
 // (an atom of 1.7 A at the representation's scale), each residue a sphere of their volume instead, handing over residue
 // by residue as they shrink from 1.5 atom_px to atom_px. 0: atoms throughout.
 void md_render_bridge_lod(ApplicationState* state, float atom_px);
-// Rasters md_render's visible set keeps what it no longer sees (md_render_debug_visible_keep; 1..14, 4)
+// Rasters md_render's visible set keeps what it no longer sees (md_render_debug_visible_keep; 1..14, 8)
 void md_render_bridge_vis_keep(ApplicationState* state, int rasters);
 // A line each into w: with raster, the switches and what md_render's latest completed raster of the main view did with
 // the elements; with kernels, what the driver reports of each kernel and raster pipeline of md_render, md_compose and

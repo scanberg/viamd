@@ -417,9 +417,9 @@ static void view_spin(ViewTransform* t, float deg) {
 static bool profiler_gpu_timing = true;     // the GPU's times in the profiler, while its window is open
 static bool profiler_occlusion  = true;     // md_render's switches, for measuring (md_render_bridge_debug)
 static bool profiler_compute_raster = true;
-static bool profiler_prefilter = true;
+static float profiler_small_px = 3.0f;       // the compute raster takes elements up to this many pixels across
 static float profiler_lod_px = 0.0f;        // spacefill's residue spheres where atoms would be under this many pixels (0: off)
-static int   profiler_vis_keep = 4;         // rasters md_render's visible set keeps what it no longer sees
+static int   profiler_vis_keep = 8;         // rasters md_render's visible set keeps what it no longer sees
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
 // viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
@@ -436,9 +436,9 @@ struct Bench {
     double      timeout_s = 600.0;         // for the loading
     bool        occlusion = true;          // md_render's switches (md_render_bridge_debug)
     bool        compute_raster = true;
-    bool        prefilter = true;
+    float       small_px = 3.0f;           // the compute raster's elements: up to this many pixels across
     float       lod_px = 0.0f;             // md_render_bridge_lod
-    int         vis_keep = 4;              // md_render_bridge_vis_keep
+    int         vis_keep = 8;              // md_render_bridge_vis_keep
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
@@ -855,7 +855,7 @@ int main(int argc, char** argv) {
         // ticks), the windows, the main viewport's input, the update of the state, its upload, the rendering
         profiler::set_gpu(bench.on || (state.show_profiler_window && profiler_gpu_timing));
         if (bench.on) {
-            md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.prefilter);
+            md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.small_px);
             md_render_bridge_lod(&state, bench.lod_px);
             md_render_bridge_vis_keep(&state, bench.vis_keep);
         }
@@ -5549,10 +5549,11 @@ static void bench_usage() {
         "  --warmup <n>             frames before the measurement (200)\n"
         "  --frames <n>             frames measured (600)\n"
         "  --timeout <s>            for the loading (600)\n"
-        "  --occlusion on|off, --compute-raster on|off, --prefilter on|off   md_render's switches (on, on, on)\n"
+        "  --occlusion on|off, --compute-raster on|off   md_render's switches (on, on)\n"
+        "  --small-px <px>          elements up to this many pixels across rasterised in compute, the rest in hardware (3)\n"
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --lod-px <px>            spacefill's residue spheres where atoms would be under this many pixels (0: off)\n"
-        "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 4)\n"
+        "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 8)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
 }
@@ -5585,7 +5586,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
-        else if (strcmp(a, "--prefilter") == 0)      { ok = ok && bench_on_off(v, &x); b->prefilter = x != 0; }
+        else if (strcmp(a, "--small-px") == 0)       { ok = ok && sscanf(v, "%f", &b->small_px) == 1 && b->small_px > 0.0f; }
         else if (strcmp(a, "--ao") == 0) {
             ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);
             if (ok) b->ao = strcmp(v, "off") == 0 ? 0 : strcmp(v, "performance") == 0 ? 1 : 2;
@@ -5711,12 +5712,15 @@ static void draw_profiler_window(ApplicationState* data) {
             ImGui::SetItemTooltip("Elements and their clusters hidden behind what was drawn not drawn: what the last rasters saw "
                                   "(the visible set) drawn first, then everything else tested against that");
             ImGui::Checkbox("Compute raster", &profiler_compute_raster);
-            ImGui::SetItemTooltip("Elements up to 3 pixels across rasterised in a compute kernel and copied into the raster's "
+            ImGui::SetItemTooltip("Elements up to the size below rasterised in a compute kernel and copied into the raster's "
                                   "targets at the start of each raster pass; off: all in hardware");
-            ImGui::Checkbox("Prefilter", &profiler_prefilter);
-            ImGui::SetItemTooltip("The compute raster's pixels supersampled (8 points) against the elements their 3 x 3 pixels "
-                                  "hold, for colour and normal; off: each pixel its nearest element's at its centre");
-            md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster, profiler_prefilter);
+            ImGui::BeginDisabled(!profiler_compute_raster);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::SliderFloat("Compute up to", &profiler_small_px, 1.0f, 32.0f, "%.1f px", ImGuiSliderFlags_Logarithmic);
+            ImGui::SetItemTooltip("The boundary between the rasters: elements up to this many pixels across in compute (and "
+                                  "clusters whose every element is, whole, without the element cull), larger ones in hardware");
+            ImGui::EndDisabled();
+            md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster, profiler_small_px);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderInt("Visible set keep", &profiler_vis_keep, 1, 14, "%d rasters");
             ImGui::SetItemTooltip("How many rasters in a row an element or cluster must be found hidden before the visible set "
