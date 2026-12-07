@@ -331,25 +331,53 @@ void label_molecule(md_writer_i* w, const md_system_t& sys, size_t mol_idx, scri
     label_append_molecule_place(w, sys, mol_idx, lang);
 }
 
+// The position of a part among the parts of its molecule, as molecule[m].part counts them: in the order of the system
+static int part_in_molecule(const md_system_t& sys, int part, md_molecule_idx_t mol) {
+    int k = 0;
+    for (int p = 0; p < part; ++p) {
+        const md_urange_t r = md_system_part_atom_range(&sys, (size_t)p);
+        if (r.beg < r.end && md_system_molecule_find_by_atom_idx(&sys, r.beg) == mol) ++k;
+    }
+    return k;
+}
+
 void label_append_index(md_writer_i* w, const md_system_t& sys, const LabelPlace& place, script::Language lang) {
     const int atom = place_atom(sys, place);
     const md_molecule_idx_t mol = atom != -1 ? md_system_molecule_find_by_atom_idx(&sys, (size_t)atom) : -1;
+    const bool vial = lang == script::Language::V2;
 
     if (place.res_idx != -1) script_write_position(w, lang, "residue", place.res_idx);
     const int32_t part = place.part_idx;
-    if (part != -1 && mol != -1) {
-        const md_urange_t part_atoms = md_system_part_atom_range(&sys, (size_t)part);
-        const size_t mol_size = md_system_molecule_atom_count(&sys, (size_t)mol);
-        if (part_atoms.end - part_atoms.beg < mol_size) {
-            script_write_position(w, lang, "part", part);
+
+    // A segment of a strand: the strand, and the segment within it where it has several. In VIAL the part is written
+    // within what it is of, polymer[0].part[1]; mdscript has no such path, and gives the system's part(2)
+    const int strand = label_polymer_position(sys, part);
+    if (strand >= 0) {
+        const md_urange_t sp = strand_parts(sys, (size_t)part);
+        const bool segment = sp.end - sp.beg > 1;
+        if (vial) {
+            md_writef(w, "%spolymer[%d]", writer_empty(w) ? "" : " ", strand);
+            if (segment) md_writef(w, ".part[%u]", (uint32_t)part - sp.beg);
+        } else {
+            if (segment) script_write_position(w, lang, "part", part);
+            script_write_position(w, lang, "polymer", strand);
         }
-    }
-    const int pos = label_polymer_position(sys, part);
-    if (pos >= 0) {
-        script_write_position(w, lang, "polymer", pos);
         return;
     }
-    if (mol != -1) script_write_position(w, lang, "molecule", mol);
+    // Anything else of a molecule: the molecule, and the part within it where it is less (a glycan, a bonded ligand)
+    if (mol == -1) return;
+    bool narrower = false;
+    if (part != -1) {
+        const md_urange_t part_atoms = md_system_part_atom_range(&sys, (size_t)part);
+        narrower = part_atoms.end - part_atoms.beg < md_system_molecule_atom_count(&sys, (size_t)mol);
+    }
+    if (vial) {
+        md_writef(w, "%smolecule[%d]", writer_empty(w) ? "" : " ", (int)mol);
+        if (narrower) md_writef(w, ".part[%d]", part_in_molecule(sys, part, mol));
+    } else {
+        if (narrower) script_write_position(w, lang, "part", part);
+        script_write_position(w, lang, "molecule", mol);
+    }
 }
 
 void label_append_index_pair(md_writer_i* w, script::Language lang, const char* kind, int64_t a, int64_t b) {

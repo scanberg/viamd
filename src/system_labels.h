@@ -107,8 +107,9 @@ void label_append_molecule_place(md_writer_i* w, const md_system_t& sys, size_t 
 // ("Protein · chain A", "peptide · molecule[0]")
 void label_molecule(md_writer_i* w, const md_system_t& sys, size_t mol_idx, script::Language lang);
 
-// The index row's text, after whatever w holds: "residue[55] part[2] polymer[0]". The part is given where it is less
-// than its molecule (a glycan, a strand bonded to another); then the strand it is, else its molecule.
+// The index row's text, after whatever w holds: "residue[55] polymer[0]". The part is written within what it is of, and
+// only where it is less: a segment of a strand broken by a gap, "polymer[0].part[1]"; else a part less than its
+// molecule (a glycan, a bonded ligand), "molecule[3].part[2]". mdscript has no such path: part(2) of the system.
 void label_append_index(md_writer_i* w, const md_system_t& sys, const LabelPlace& place, script::Language lang);
 // Two of a kind: particle[[2, 8]] in VIAL, which measurements take as their one argument; atom(3) atom(9) in mdscript
 void label_append_index_pair(md_writer_i* w, script::Language lang, const char* kind, int64_t a, int64_t b);
