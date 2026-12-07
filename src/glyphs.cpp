@@ -51,6 +51,11 @@ struct GlyphData {
     GLuint colormap_tex = 0;
     int    colormap = -1;
     uint32_t version = 0;
+
+    // The points of a set marked (glyphs_draw_marks_set): their indices, uploaded when the set's key changes
+    GLuint   mark_buf = 0, mark_tex = 0;
+    uint64_t mark_key = 0;
+    uint32_t mark_count = 0;
 };
 
 enum { BUF_POINT, BUF_NORMAL, BUF_SIZE, BUF_COUNT };
@@ -442,6 +447,10 @@ static void free_gpu(GlyphData* d) {
     if (d->colormap_tex) glDeleteTextures(1, &d->colormap_tex);
     d->colormap_tex = 0;
     d->colormap = -1;
+    if (d->mark_tex) glDeleteTextures(1, &d->mark_tex);
+    if (d->mark_buf) glDeleteBuffers(1, &d->mark_buf);
+    d->mark_tex = d->mark_buf = 0;
+    d->mark_key = 0;
 }
 
 static GLuint colormap_texture(GlyphData* d, int colormap) {
@@ -607,8 +616,12 @@ static void bind_program(const GlyphRepresentation& g, const GlyphData& d, const
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D, colormap_texture((GlyphData*)&d, g.scale.colormap));
     glUniform1i(glGetUniformLocation(prog, "u_colormap"), 3);
-    // The depth of the marks on a unit of its own even when unused: two types of sampler on one unit fail the draw
+    // The depth of the marks and the indices of a set marked on units of their own even when unused: two types of
+    // sampler on one unit fail the draw
     glUniform1i(glGetUniformLocation(prog, "u_tex_depth"), 8);
+    glUniform1i(glGetUniformLocation(prog, "u_index"), 9);
+    glUniform1i(glGetUniformLocation(prog, "u_list"), 0);
+    glUniform1i(glGetUniformLocation(prog, "u_mark_selection"), 0);
 
     const md_float4x4_t curr_view_to_prev_clip = view.matrix.prev.proj * view.matrix.prev.view * view.matrix.inv.view;
     float jit[4];
@@ -662,26 +675,65 @@ void glyphs_draw(const GlyphRepresentation& g, const ViewParam& view, uint32_t b
     unbind_program();
 }
 
-void glyphs_draw_marks(const GlyphRepresentation& g, uint32_t point, const GBuffer& gbuf, const ViewParam& view) {
-    const GlyphData* d = g.data;
-    if (!d || point >= d->num || !d->tex[BUF_SIZE] || !d->tex[BUF_POINT] || !ensure_program()) return;
+// Into the marks target bound (gbuffer_marks_begin): count instances, of point, or of the indices on unit 9 (list)
+static void draw_marks(const GlyphRepresentation& g, const GlyphData& d, int point, bool list, bool selection, uint32_t count, const GBuffer& gbuf, const ViewParam& view) {
     // The marks are of the image shown: unjittered, at its size (gbuffer_marks_begin bound the target and blending)
     glViewport(0, 0, gbuf.out_width, gbuf.out_height);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
-    bind_program(g, *d, view, view.matrix.curr.proj_no_jitter, true);
+    bind_program(g, d, view, view.matrix.curr.proj_no_jitter, true);
     const GLuint prog = gl_state.program;
-    glUniform1i(glGetUniformLocation(prog, "u_only"), (int)point);
+    glUniform1i(glGetUniformLocation(prog, "u_only"), point);
+    glUniform1i(glGetUniformLocation(prog, "u_list"), list ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "u_mark_selection"), selection ? 1 : 0);
+    if (list) {
+        glActiveTexture(GL_TEXTURE9);
+        glBindTexture(GL_TEXTURE_BUFFER, d.mark_tex);
+    }
     glActiveTexture(GL_TEXTURE8);
     glBindTexture(GL_TEXTURE_2D, gbuf.tex.depth);
     const md_float4x4_t clip_to_view = md_float4x4_inverse(view.matrix.curr.proj);
     glUniformMatrix4fv(glGetUniformLocation(prog, "u_clip_to_view"), 1, GL_FALSE, &clip_to_view.elem[0][0]);
     glUniform2f(glGetUniformLocation(prog, "u_inv_size"), 1.0f / gbuf.out_width, 1.0f / gbuf.out_height);
     glBindVertexArray(gl_state.vao);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 1);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)count);
     glBindVertexArray(0);
     glActiveTexture(GL_TEXTURE8);
     glBindTexture(GL_TEXTURE_2D, 0);
+    if (list) {
+        glActiveTexture(GL_TEXTURE9);
+        glBindTexture(GL_TEXTURE_BUFFER, 0);
+    }
     unbind_program();
     glEnable(GL_CULL_FACE);
+}
+
+void glyphs_draw_marks(const GlyphRepresentation& g, uint32_t point, const GBuffer& gbuf, const ViewParam& view) {
+    const GlyphData* d = g.data;
+    if (!d || point >= d->num || !d->tex[BUF_SIZE] || !d->tex[BUF_POINT] || !ensure_program()) return;
+    draw_marks(g, *d, (int)point, false, false, 1, gbuf, view);
+}
+
+void glyphs_draw_marks_set(const GlyphRepresentation& g, const uint32_t* points, uint32_t count, uint64_t key, const GBuffer& gbuf, const ViewParam& view) {
+    GlyphData* d = g.data;
+    if (!d || !points || count == 0 || !d->tex[BUF_SIZE] || !d->tex[BUF_POINT] || !ensure_program()) return;
+    if (!d->mark_tex || d->mark_key != key) {
+        // Only indices of the points read: a set made of an earlier read is not drawn past them
+        std::vector<uint32_t> idx;
+        idx.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) if (points[i] < d->num) idx.push_back(points[i]);
+        if (!d->mark_buf) glGenBuffers(1, &d->mark_buf);
+        if (!d->mark_tex) glGenTextures(1, &d->mark_tex);
+        static const uint32_t zero[4] = {};
+        glBindBuffer(GL_TEXTURE_BUFFER, d->mark_buf);
+        glBufferData(GL_TEXTURE_BUFFER, idx.empty() ? sizeof(zero) : idx.size() * sizeof(uint32_t), idx.empty() ? zero : idx.data(), GL_DYNAMIC_DRAW);
+        glBindTexture(GL_TEXTURE_BUFFER, d->mark_tex);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, d->mark_buf);
+        glBindTexture(GL_TEXTURE_BUFFER, 0);
+        glBindBuffer(GL_TEXTURE_BUFFER, 0);
+        d->mark_key = key;
+        d->mark_count = (uint32_t)idx.size();
+    }
+    if (d->mark_count == 0) return;
+    draw_marks(g, *d, -1, true, true, d->mark_count, gbuf, view);
 }

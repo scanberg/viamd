@@ -116,6 +116,11 @@ void glyphs_draw(const GlyphRepresentation& g, const ViewParam& view, uint32_t b
 // is, in view where nothing is in front of it
 void glyphs_draw_marks(const GlyphRepresentation& g, uint32_t point, const GBuffer& gbuf, const ViewParam& view);
 
+// The glyphs of a set of its points into the marks of the SELECTION, as the hovered one is into those of the highlight:
+// what a window over the points marks of them (the tesserae its filter passes). points are indices of the points, count
+// of them; key names the set, the indices are uploaded again when it changes (0 never names one)
+void glyphs_draw_marks_set(const GlyphRepresentation& g, const uint32_t* points, uint32_t count, uint64_t key, const GBuffer& gbuf, const ViewParam& view);
+
 // The system's atom a point is on or of (G/system_index, or G/atom_index through qm/atom/system_index), or UINT32_MAX
 uint32_t glyphs_point_atom(const md_system_t& sys, md_attribute_id_t points, uint32_t point);
 

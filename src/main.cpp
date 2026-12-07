@@ -7728,12 +7728,14 @@ static void render(ApplicationState* state) {
     // it, nor in its history. Drawn again when they change, or the scene was made.
     const bool selection_empty = md_bitmask_empty(&state->selection.selection_mask);
     const bool highlight_empty = md_bitmask_empty(&state->selection.highlight_mask);
-    const bool glyph_hovered = state->glyph_hover.rep_id != 0 || state->glyph_hover_ui.rep_id != 0;
-    const bool draw_marks = !selection_empty || !highlight_empty || glyph_hovered;
+    const bool glyph_marks = state->glyph_hover.rep_id != 0 || state->glyph_hover_ui.rep_id != 0 || (state->glyph_marked.rep_id != 0 && state->glyph_marked.count > 0);
+    const bool draw_marks = !selection_empty || !highlight_empty || glyph_marks;
     if (draw_marks) {
         uint64_t marks_key = md_hash64(&lazy.selection_hash, sizeof(lazy.selection_hash), lazy.scene_key);
         marks_key = md_hash64(&state->glyph_hover, sizeof(state->glyph_hover), marks_key);
         marks_key = md_hash64(&state->glyph_hover_ui, sizeof(state->glyph_hover_ui), marks_key);
+        const uint64_t marked[3] = {state->glyph_marked.rep_id, state->glyph_marked.count, state->glyph_marked.key};
+        marks_key = md_hash64(marked, sizeof(marked), marks_key);
         marks_key = md_hash64(&lazy.highlight_hash, sizeof(lazy.highlight_hash), marks_key);
         marks_key = md_hash64(&state->selection.highlight_groups.key, sizeof(state->selection.highlight_groups.key), marks_key);
         marks_key = marks_key ? marks_key : 1;
@@ -8172,8 +8174,14 @@ static void draw_representations_opaque(ApplicationState* state) {
     }
 }
 
-// The glyph hovered, into the marks of the highlight
+// The set of glyphs marked, into the marks of the selection; the glyph hovered, into those of the highlight
 static void draw_glyph_marks(ApplicationState* state) {
+    if (state->glyph_marked.rep_id && state->glyph_marked.count) {
+        const Representation* rep = find_representation(state, state->glyph_marked.rep_id);
+        if (rep && rep->type == RepresentationType::Glyphs && representation_shown(*state, *rep) && rep->type_is_valid) {
+            glyphs_draw_marks_set(rep->glyphs, state->glyph_marked.points, state->glyph_marked.count, state->glyph_marked.key, state->gbuffer, state->view.param);
+        }
+    }
     const bool ui = state->glyph_hover_ui.rep_id != 0;
     const uint32_t rep_id = ui ? state->glyph_hover_ui.rep_id : state->glyph_hover.rep_id;
     const uint32_t point  = ui ? state->glyph_hover_ui.point : state->glyph_hover.point;

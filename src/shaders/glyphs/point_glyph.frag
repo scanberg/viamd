@@ -2,7 +2,7 @@
 
 // The glyph of a point (point_glyph.vert), ray cast: a cylinder capped at both ends, or a sphere. Into the G-buffer as
 // the opaque geometry writes it (the colour, the normal, the velocity of the camera's motion and the picking index of
-// the point), or, for the highlight, into the marks.
+// the point), or into the marks: of the highlight (the glyph hovered), or of the selection (a set marked, u_mark_selection).
 
 in vec3 v_view;
 flat in int   v_tess;
@@ -25,6 +25,7 @@ uniform vec2  u_range;
 uniform int   u_unlit;
 uniform uint  u_pick_base;
 uniform int   u_marks;
+uniform int   u_mark_selection;         // marks: 1 into those of the selection (r, g), 0 of the highlight (b, a; and its group)
 uniform float u_proj_11;
 uniform vec2  u_inv_size;
 
@@ -102,8 +103,13 @@ void main() {
         float facing = (u_ortho != 0) ? abs(n.z) : abs(dot(n, normalize(x)));
         float slope  = sqrt(max(1.0 - facing * facing, 0.0)) / max(facing, 0.125);
         bool  in_view = z <= scene_z + 2.0 * pixel * slope + 2e-3 * z;
-        out_color  = vec4(0.0, 0.0, in_view ? 1.0 : 0.0, 1.0);
-        out_normal = vec4((1.0 + (in_view ? 8.0 : 0.0)) / 255.0, 0.0, 0.0, 0.0);
+        if (u_mark_selection != 0) {
+            out_color  = vec4(in_view ? 1.0 : 0.0, 1.0, 0.0, 0.0);
+            out_normal = vec4(0.0);
+        } else {
+            out_color  = vec4(0.0, 0.0, in_view ? 1.0 : 0.0, 1.0);
+            out_normal = vec4((1.0 + (in_view ? 8.0 : 0.0)) / 255.0, 0.0, 0.0, 0.0);
+        }
         return;
     }
 

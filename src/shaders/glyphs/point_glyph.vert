@@ -12,6 +12,8 @@ uniform mat4  u_world_to_view;
 uniform mat4  u_view_to_clip;
 uniform int   u_ortho;
 uniform int   u_only;                   // the one tessera to draw, or -1 for every instance
+uniform int   u_list;                   // 1: the points listed in u_index, one per instance (the marks of a set)
+uniform usamplerBuffer u_index;
 uniform int   u_sphere;                 // 1: spheres, 0: cylinders
 uniform float u_min_px;
 uniform float u_pixel;                  // the size of a pixel in view space: at a depth of 1 in perspective, else as it is
@@ -28,7 +30,7 @@ void cull() {
 }
 
 void main() {
-    int  j = (u_only >= 0) ? u_only : gl_InstanceID;
+    int  j = (u_list != 0) ? int(texelFetch(u_index, gl_InstanceID).r) : (u_only >= 0) ? u_only : gl_InstanceID;
     vec4 A = texelFetch(u_point, j);
     vec4 B = texelFetch(u_normal, j);
     vec4 G = texelFetch(u_size, j);

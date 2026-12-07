@@ -1741,12 +1741,21 @@ struct ApplicationState {
         uint32_t rep_id = 0;
         uint32_t point  = 0;
     } glyph_hover;
-    // The same, hovered elsewhere than in the view (a row of the GOSTSHYP table): set by what draws it, every frame it
+    // The same, hovered elsewhere than in the view (a row of the Tesserae table): set by what draws it, every frame it
     // is hovered. Marked in place of the one in the view.
     struct {
         uint32_t rep_id = 0;
         uint32_t point  = 0;
     } glyph_hover_ui;
+    // A set of a glyph representation's points marked as the selection is (the tesserae the Tesserae window's filter
+    // passes): set by what owns the indices, every frame it wants them marked, and valid for that frame. key names the
+    // set (0: none); rep_id 0: nothing marked.
+    struct {
+        uint32_t        rep_id = 0;
+        const uint32_t* points = nullptr;
+        uint32_t        count  = 0;
+        uint64_t        key    = 0;
+    } glyph_marked;
 
     PickingHandler picking_handler {};      // Handler for managing picking interactions
 
