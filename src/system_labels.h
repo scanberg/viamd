@@ -75,7 +75,7 @@ LabelPlace label_place_of_residue(const md_system_t& sys, int res_idx);
 // The chain of a place, -1 for one in none, and for every place where the chain ids tell nothing apart
 int label_place_chain(const md_system_t& sys, const LabelPlace& place);
 
-// The position of a part among the strands of the polymers, as polymer[i] counts them, -1 for a part which is no strand
+// The strand a part is a segment of, as polymer[i] counts them (md_system_part_strand), -1 for a part which is none
 int label_polymer_position(const md_system_t& sys, int part_idx);
 
 // ### LABELS ###
@@ -97,7 +97,8 @@ void label_residue_pair(md_writer_i* w, const md_system_t& sys, int res_a, int r
 // "CA · ALA 42 · chain A"
 void label_atom(md_writer_i* w, const md_system_t& sys, size_t atom_idx);
 // A part: of one residue, the residue ("POPC 12", "HOH 301 · chain A"); else its name or kind, as part(name=, kind=)
-// take them, where it is ("peptide · chain A"), and where its chain says nothing, its index ("peptide · polymer[1]")
+// take them, a segment of a strand broken by a gap with the numbers of its ends ("peptide 46-440"), where it is
+// ("peptide · chain A"), and where its chain says nothing, its strand ("peptide · polymer[1]")
 void label_part(md_writer_i* w, const md_system_t& sys, size_t part_idx, script::Language lang);
 // Where a molecule is, after whatever w holds: its chain ids ("chain A", "chains A, B"), else its index in the script's
 // terms ("polymer[1]", "molecule[7]")

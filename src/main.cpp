@@ -2026,13 +2026,17 @@ static void draw_main_menu(ApplicationState* data) {
                         size_t n = 0;
                         for (size_t g = assemblies.group_offset[asm_idx]; g < assemblies.group_offset[asm_idx + 1]; ++g) {
                             const AssemblyGroup group = assembly_group(assemblies, g);
+                            // The strands, each once whatever its segments
                             size_t polymers = 0;
+                            int32_t last_strand = -1;
                             for (const md_instance_idx_t* k = group.inst; k < group.inst_end; ++k) {
                                 const md_urange_t res = md_system_instance_residue_range(&sys, (size_t)*k);
                                 for (uint32_t r = res.beg; r < res.end;) {
                                     const md_part_idx_t part = md_system_part_find_by_residue_idx(&sys, r);
                                     if (part < 0) break;
-                                    polymers += md_part_kind_is_polymer(md_system_part_kind(&sys, (size_t)part)) ? 1 : 0;
+                                    const int32_t strand = md_system_part_strand(&sys, (size_t)part);
+                                    if (strand >= 0 && strand != last_strand) polymers += 1;
+                                    if (strand >= 0) last_strand = strand;
                                     r = md_system_part_residue_range(&sys, (size_t)part).end;
                                 }
                             }

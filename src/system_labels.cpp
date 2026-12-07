@@ -86,10 +86,17 @@ int label_place_chain(const md_system_t& sys, const LabelPlace& place) {
 }
 
 int label_polymer_position(const md_system_t& sys, int part_idx) {
-    if (part_idx < 0 || !md_part_kind_is_polymer(md_system_part_kind(&sys, (size_t)part_idx))) return -1;
-    int pos = 0;
-    for (int p = 0; p < part_idx; ++p) pos += md_part_kind_is_polymer(md_system_part_kind(&sys, (size_t)p)) ? 1 : 0;
-    return pos;
+    return part_idx >= 0 ? md_system_part_strand(&sys, (size_t)part_idx) : -1;
+}
+
+// The parts of the strand the part is a segment of, [beg, end), consecutive: the part alone where it is no segment
+static md_urange_t strand_parts(const md_system_t& sys, size_t part_idx) {
+    const int32_t strand = md_system_part_strand(&sys, part_idx);
+    md_urange_t r = {(uint32_t)part_idx, (uint32_t)part_idx + 1};
+    if (strand < 0) return r;
+    while (r.beg > 0 && md_system_part_strand(&sys, r.beg - 1) == strand) --r.beg;
+    while (r.end < md_system_part_count(&sys) && md_system_part_strand(&sys, r.end) == strand) ++r.end;
+    return r;
 }
 
 // An atom of the place, which tells its molecule: its own, else its residue's first
@@ -235,6 +242,11 @@ void label_part(md_writer_i* w, const md_system_t& sys, size_t part_idx, script:
         return;
     }
     label_append_part_name(w, sys, part_idx);
+    // A segment of a strand of several, by the numbers the file gives its first and last residue: "peptide 46-440"
+    const md_urange_t segments = strand_parts(sys, part_idx);
+    if (segments.end - segments.beg > 1) {
+        md_writef(w, " %d-%d", (int)md_system_residue_seq_id(&sys, res.beg), (int)md_system_residue_seq_id(&sys, res.end - 1));
+    }
     const LabelPlace place = label_place_of_residue(sys, res.beg < res.end ? (int)res.beg : -1);
     const int chain = label_place_chain(sys, place);
     md_write_cstr(w, TOOLTIP_SEP);
@@ -279,13 +291,16 @@ void label_append_molecule_place(md_writer_i* w, const md_system_t& sys, size_t 
             MD_STR_ARG(md_system_chain_id(&sys, (size_t)chains[1])), more ? ", ..." : "");
         return;
     }
-    // A molecule of one strand is the strand, as polymer[i] has it; else the molecule by its position
+    // A molecule of one strand is the strand, as polymer[i] has it, its segments all of it; else the molecule by its
+    // position
     const int part = md_system_part_find_by_atom_idx(&sys, (size_t)mol.atom_idx[0]);
     const int strand = label_polymer_position(sys, part);
     bool one_strand = false;
     if (strand >= 0) {
-        const md_urange_t pa = md_system_part_atom_range(&sys, (size_t)part);
-        one_strand = pa.end - pa.beg == mol.count;
+        const md_urange_t sp = strand_parts(sys, (size_t)part);
+        const uint32_t beg = md_system_part_atom_range(&sys, sp.beg).beg;
+        const uint32_t end = md_system_part_atom_range(&sys, sp.end - 1).end;
+        one_strand = end - beg == mol.count;
     }
     char buf[64];
     if (one_strand) script_print_position(buf, sizeof(buf), lang, "polymer", strand);

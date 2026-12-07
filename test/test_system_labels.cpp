@@ -93,6 +93,22 @@ UTEST(system_labels, no_chain_ids) {
     unload(&l);
 }
 
+// Tubulin's chain A goes on over its gap (38 to 46) in two segments, the parts, of one strand: the index counts the
+// strand, the part says which segment, and a segment is told by the numbers of its ends
+UTEST(system_labels, strand_of_segments) {
+    Sys l;
+    ASSERT_TRUE(load(&l, "tubulin-A-B.pdb"));
+    ASSERT_EQ(md_system_part_strand(&l.sys, 0), md_system_part_strand(&l.sys, 1));
+    const int res = (int)md_system_part_residue_range(&l.sys, 1).beg;
+    { Text t; label_append_index(t.w(), l.sys, label_place_of_residue(l.sys, res), V2); EXPECT_STREQ("residue[38] part[1] polymer[0]", t.str()); }
+    { Text t; label_part(t.w(), l.sys, 1, V2); EXPECT_STREQ("peptide 46-440 \xC2\xB7 chain A", t.str()); }
+    { Text t; label_part(t.w(), l.sys, 2, V2); EXPECT_STREQ("peptide \xC2\xB7 chain B", t.str()); }
+    const md_molecule_idx_t m = md_system_molecule_find_by_atom_idx(&l.sys, md_system_part_atom_range(&l.sys, 0).beg);
+    ASSERT_GE(m, 0);
+    { Text t; label_molecule(t.w(), l.sys, (size_t)m, V2); EXPECT_STREQ("peptide \xC2\xB7 chain A", t.str()); }
+    unload(&l);
+}
+
 // A residue's standard lines: what it is, the caller's own rows, then where it is, the index row last
 UTEST(system_labels, residue_context) {
     Sys l;

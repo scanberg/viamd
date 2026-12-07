@@ -1914,17 +1914,27 @@ void create_default_representations(ApplicationState* state) {
         // Whether the chain ids tell the strands apart: each strand has one, and they are not all the same. One id over
         // every strand (MDAnalysis writes chain X for every atom of a system it has no chain ids for) would color them
         // all alike, where a GRO file of the same system gives each its own color.
+        // The strands are counted, not their segments (md_system_part_strand): a chain with a gap is one strand.
         md_chain_idx_t first_chain = -1;
         bool every_strand_in_chain = true;
         bool chain_ids_differ = false;
+        int32_t first_strand = -1;
+        int32_t last_strand = -1;
         for (size_t i = 0; i < md_system_part_count(&sys); ++i) {
             if (md_system_part_kind(&sys, i) == MD_PART_KIND_PEPTIDE) {
                 const md_urange_t r = md_system_part_residue_range(&sys, i);
+                const int32_t strand = md_system_part_strand(&sys, i);
+                if (strand >= 0 && strand == last_strand) {
+                    if (strand == first_strand) chain_res_count += r.end - r.beg;
+                    continue;
+                }
+                last_strand = strand;
                 const md_chain_idx_t chain = r.beg < r.end ? md_system_chain_find_by_residue_idx(&sys, r.beg) : -1;
                 if (chain < 0) every_strand_in_chain = false;
                 if (num_chains++ == 0) {
                     chain_res_count = r.end - r.beg;
                     first_chain = chain;
+                    first_strand = strand;
                 } else if (chain != first_chain) {
                     chain_ids_differ = true;
                 }
