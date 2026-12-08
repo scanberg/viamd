@@ -12,7 +12,7 @@ jobs:
             git submodule update --init --recursive
         - name: cmake
           run: |
-            cmake .
+            cmake . -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
         - name: build
           run: |
             make -j 4

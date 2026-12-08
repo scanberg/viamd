@@ -40,7 +40,7 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=arm64-osx-release \
             -DVCPKG_MANIFEST_MODE=OFF \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_STATIC_LIBS=ON \
             -DVIAMD_CREATE_MACOSX_BUNDLE=ON \
@@ -97,7 +97,7 @@ jobs:
             -DVCPKG_TARGET_TRIPLET=x64-osx-release \
             -DVCPKG_MANIFEST_MODE=OFF \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DBUILD_SHARED_LIBS=OFF \
             -DBUILD_STATIC_LIBS=ON \
             -DVIAMD_CREATE_MACOSX_BUNDLE=ON \
