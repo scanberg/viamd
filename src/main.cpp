@@ -447,8 +447,9 @@ struct Bench {
     int         taa = -1;
     int         motion_blur = -1;
     int         sharpen = -1;
+    const char* screenshot = nullptr;      // after the measurement: the view stopped, the image once settled, without the GUI
 
-    int         phase = 0;                 // 0 loading, 1 warming up, 2 measuring
+    int         phase = 0;                 // 0 loading, 1 warming up, 2 measuring, 3 the screenshot
     int         count = 0;                 // frames in the phase (loading: those idle in a row)
     md_tick_t   start = 0;
 };
@@ -1036,7 +1037,7 @@ int main(int argc, char** argv) {
         draw_context_popup(&state, state.context_menu_hit);
 
         // For measuring in motion (the Profiler's, the bench's): the same turn every frame, whatever the frame's time
-        if (const float spin = bench.on ? bench.spin : profiler_spin; spin != 0.0f) view_spin(&state.view.target, spin);
+        if (const float spin = bench.on ? (bench.phase == 1 || bench.phase == 2 ? bench.spin : 0.0f) : profiler_spin; spin != 0.0f) view_spin(&state.view.target, spin);
         camera_animate(&state.view.camera, state.view.target, state.app.timing.delta_s);
 
         ImGuiWindow* win = ImGui::GetCurrentContext()->HoveredWindow;
@@ -5548,6 +5549,7 @@ static void bench_usage() {
         "  Draws the workspace, once loaded, for --warmup frames, then --frames more (the GPU timed), writes the\n"
         "  profiler's times as CSV and exits (0; 1 if it could not load in time, 2 on bad arguments).\n"
         "  --csv <path>             where the CSV goes (bench.csv)\n"
+        "  --screenshot <path>      after the measurement, the view stopped: the image once settled, without the GUI\n"
         "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
         "  --warmup <n>             frames before the measurement (200)\n"
         "  --frames <n>             frames measured (600)\n"
@@ -5584,6 +5586,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         bool ok = v != nullptr;
         if      (strcmp(a, "--bench") == 0)          { if (ok) b->workspace = v; }
         else if (strcmp(a, "--csv") == 0)            { if (ok) b->csv = v; }
+        else if (strcmp(a, "--screenshot") == 0)     { if (ok) b->screenshot = v; }
         else if (strcmp(a, "--size") == 0)           { ok = ok && sscanf(v, "%dx%d", &b->width, &b->height) == 2 && b->width > 0 && b->height > 0; }
         else if (strcmp(a, "--warmup") == 0)         { ok = ok && sscanf(v, "%d", &b->warmup) == 1 && b->warmup >= 0; }
         else if (strcmp(a, "--frames") == 0)         { ok = ok && sscanf(v, "%d", &b->frames) == 1 && b->frames > 0; }
@@ -5666,12 +5669,24 @@ static bool bench_step(ApplicationState* state, Bench* b) {
         b->phase = 2;
         b->count = 0;
         return true;
-    default:
+    case 2:
         if (++b->count < b->frames) return true;
         profiler::publish();
         profiler_export_csv(state, md_str_from_cstr(b->csv));
         fprintf(stderr, "viamd --bench: %d frames, GPU %.3f ms, CPU %.3f ms per frame -> %s\n", b->frames,
                 profiler::frame_gpu_ms(), profiler::frame_cpu_ms(), b->csv);
+        if (!b->screenshot) return false;
+        // The view stopped where the spin left it (camera_animate catches up with it), the screenshot once settled
+        state->screenshot.hide_gui = true;
+        state->screenshot.path_to_file = md_alloc_str(state->allocator.persistent, md_str_from_cstr(b->screenshot));
+        b->phase = 3;
+        b->count = 0;
+        return true;
+    case 3:
+        if (screenshot_pending(state)) return ++b->count < 2000;
+        fprintf(stderr, "viamd --bench: screenshot -> %s\n", b->screenshot);
+        return false;
+    default:
         return false;
     }
 }
