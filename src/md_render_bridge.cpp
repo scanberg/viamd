@@ -149,7 +149,6 @@ struct MdRenderBridge {
     int       vis_keep      = 8;            // md_render_bridge_vis_keep
     uint32_t  probe         = 0;            // md_render_bridge_probe
     bool      dbg_compute = true;
-    bool      dbg_winners_first = true;
     md_render_stats_t stats = {};
     bool      has_stats = false;
     md_render_frame_t last = {};    // the frame drawn last (its batches are `batches`), for the masks alone
@@ -1888,18 +1887,16 @@ bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32
 
 // ---- Diagnostics --------------------------------------------------------------------------------------------------
 
-void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, float small_px, bool winners_first) {
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, float small_px) {
     MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok || !b->view) return;
-    if (occlusion == b->dbg_occlusion && compute_raster == b->dbg_compute && small_px == b->dbg_small_px && winners_first == b->dbg_winners_first) return;
+    if (occlusion == b->dbg_occlusion && compute_raster == b->dbg_compute && small_px == b->dbg_small_px) return;
     uint32_t options = 0;
     if (!occlusion)      options |= MD_RENDER_DEBUG_NO_OCCLUSION;
     if (!compute_raster) options |= MD_RENDER_DEBUG_NO_COMPUTE_RASTER;
-    if (!winners_first)  options |= MD_RENDER_DEBUG_PHASE1_UNORDERED;
     md_render_debug_view(b->view, options, small_px);
     b->dbg_occlusion = occlusion;
     b->dbg_compute   = compute_raster;
-    b->dbg_winners_first = winners_first;
     b->dbg_small_px  = small_px;
 }
 
@@ -1927,9 +1924,8 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
     if (!b || !b->ok) return;
     if (raster && b->probe) md_str_writer_fmt(w, "md_render: PROBE %u (md_render_debug_raster_probe): wrong pictures, for timing\n", b->probe);
     if (raster) {
-        if (b->dbg_compute) md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster up to %.1f px, phase 1 %s\n",
-                                              b->dbg_occlusion ? "on" : "off", b->vis_keep, md_render_debug_small_px(b->view),
-                                              b->dbg_winners_first ? "winners first" : "in one");
+        if (b->dbg_compute) md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster up to %.1f px\n",
+                                              b->dbg_occlusion ? "on" : "off", b->vis_keep, md_render_debug_small_px(b->view));
         else                md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster off\n",
                                               b->dbg_occlusion ? "on" : "off", b->vis_keep);
     }
