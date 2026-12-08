@@ -41,6 +41,7 @@ struct Node {
     double acc_calls = 0.0;
     double acc_gpu_s = 0.0;        // the GPU timings that landed in it, itself (not those within it)
     double acc_gpu_calls = 0.0;
+    double acc_gpu_timed = 0.0;    // those of them timed (GPU_SAMPLE: the rest named and counted alone)
 
     // Published, per frame
     float cpu_ms = 0.0f;
@@ -80,6 +81,11 @@ static struct {
 } g;
 
 static const char* ROOT_NAME = "Frame";
+
+// About one GPU operation in so many timed (md_gpu_stream_profile_sample): on Metal each timed one is an encoder of
+// its own, which ~150 a frame made 9 ms of an M4's 14.4 ms frame (viamd af98ddf, H1N1). Its time per frame the
+// timed calls' mean times every call: an average over many frames, noisy in one.
+static const uint32_t GPU_SAMPLE = 16;
 
 static uint64_t hash_name(uint64_t seed, const char* name) {
     uint64_t h = seed ^ 0xcbf29ce484222325ULL;
@@ -144,9 +150,10 @@ static void publish_window() {
         n.gpu    = n.gpu_frame >= g.window_start;
         n.shown  = n.seen_frame >= g.window_start || n.gpu;
         n.cpu_ms = (float)(n.acc_cpu_ns / cpu_frames * 1.0e-6);
-        n.gpu_ms = (float)(n.acc_gpu_s / cpu_frames * 1.0e3);
+        // the timed calls' mean times every call
+        n.gpu_ms = n.acc_gpu_timed > 0.0 ? (float)(n.acc_gpu_s / n.acc_gpu_timed * n.acc_gpu_calls / cpu_frames * 1.0e3) : 0.0f;
         n.calls  = (float)((n.cpu ? n.acc_calls : n.acc_gpu_calls) / cpu_frames);
-        n.acc_cpu_ns = n.acc_calls = n.acc_gpu_s = n.acc_gpu_calls = 0.0;
+        n.acc_cpu_ns = n.acc_calls = n.acc_gpu_s = n.acc_gpu_calls = n.acc_gpu_timed = 0.0;
     }
     // A section's GPU time: all within it. A node is made after its parent, so later nodes are added up first.
     for (int i = g.node_count - 1; i > 0; --i) {
@@ -181,8 +188,11 @@ static void gpu_land(const md_gpu_timing_t& t) {
     }
     if (node < 0) return;
     Node& n = g.nodes[node];
-    n.acc_gpu_s += t.seconds;
     n.acc_gpu_calls += 1.0;
+    if (t.seconds >= 0.0) {
+        n.acc_gpu_s += t.seconds;
+        n.acc_gpu_timed += 1.0;
+    }
     for (int p = node; p >= 0; p = g.nodes[p].parent) g.nodes[p].gpu_frame = g.frame;
 }
 
@@ -207,7 +217,10 @@ void set_gpu_streams(md_gpu_stream* const* streams, int count) {
 
 void set_gpu(bool on) {
     if (on == g.gpu_on) return;
-    for (int i = 0; i < g.stream_count; ++i) md_gpu_stream_profile(g.streams[i], on);
+    for (int i = 0; i < g.stream_count; ++i) {
+        md_gpu_stream_profile_sample(g.streams[i], GPU_SAMPLE);
+        md_gpu_stream_profile(g.streams[i], on);
+    }
     if (!on) gpu_take();                                         // what is done; the rest waits for the next time
     g.gpu_on = on;
     gpu_tag(stack_top_node());
@@ -460,7 +473,7 @@ void write_csv(md_writer_i* w, const char* info) {
         md_write_char(w, '\n');
         line = end ? end + 1 : line + n;
     }
-    md_writef(w, "# GPU times %s\n", g.gpu_on ? "on (each operation's, by its kernel or pass)" : "off");
+    md_writef(w, "# GPU times %s\n", g.gpu_on ? "on (by kernel or pass: about one operation in 16 timed, its time the timed calls' mean times the calls)" : "off");
     md_write_cstr(w, "section,cpu_ms,gpu_ms,calls\n");
     if (g.node_count && g.nodes[0].shown) write_csv_rows(w, 0);
 }

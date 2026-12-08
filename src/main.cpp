@@ -417,8 +417,9 @@ static void view_spin(ViewTransform* t, float deg) {
 static bool profiler_gpu_timing = true;     // the GPU's times in the profiler, while its window is open
 static bool profiler_occlusion  = true;     // md_render's switches, for measuring (md_render_bridge_debug)
 static bool profiler_compute_raster = true;
-static float profiler_small_px = 3.0f;       // the compute raster takes elements up to this many pixels across
-static float profiler_lod_px = 0.0f;        // spacefill's level of detail where atoms would be under this many pixels (0: off)
+static bool profiler_pixel_ages = true;     // the visible set by the pixels won (md_render_bridge_debug)
+static float profiler_small_px = 0.0f;       // the compute raster takes elements up to this many pixels across (0: the device's default)
+static float profiler_lod_px = 2.0f;        // spacefill's level of detail where atoms would be under this many pixels (0: off)
 static int   profiler_vis_keep = 8;         // rasters md_render's visible set keeps what it no longer sees
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
@@ -436,11 +437,12 @@ struct Bench {
     double      timeout_s = 600.0;         // for the loading
     bool        occlusion = true;          // md_render's switches (md_render_bridge_debug)
     bool        compute_raster = true;
-    float       small_px = 3.0f;           // the compute raster's elements: up to this many pixels across
-    float       lod_px = 0.0f;             // md_render_bridge_lod
+    bool        pixel_ages = true;
+    float       small_px = 0.0f;           // the compute raster's elements: up to this many pixels across (0: the device's default)
+    float       lod_px = 2.0f;             // md_render_bridge_lod
     int         vis_keep = 8;              // md_render_bridge_vis_keep
     uint32_t    probe = 0;                 // md_render_bridge_probe: wrong pictures
-    bool        gpu_times = true;          // a GPU time per operation: on Metal each a submission of its own, which costs
+    bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
@@ -857,7 +859,7 @@ int main(int argc, char** argv) {
         // ticks), the windows, the main viewport's input, the update of the state, its upload, the rendering
         profiler::set_gpu(bench.on ? bench.gpu_times : state.show_profiler_window && profiler_gpu_timing);
         if (bench.on) {
-            md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.small_px);
+            md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.small_px, bench.pixel_ages);
             md_render_bridge_lod(&state, bench.lod_px);
             md_render_bridge_vis_keep(&state, bench.vis_keep);
             md_render_bridge_probe(&state, bench.probe);
@@ -5553,14 +5555,16 @@ static void bench_usage() {
         "  --frames <n>             frames measured (600)\n"
         "  --timeout <s>            for the loading (600)\n"
         "  --occlusion on|off, --compute-raster on|off   md_render's switches (on, on)\n"
-        "  --small-px <px>          elements up to this many pixels across rasterised in compute, the rest in hardware (3)\n"
+        "  --small-px <px>          elements up to this many pixels across rasterised in compute, the rest in hardware (the device's: 8 on Apple, 3 others)\n"
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
-        "  --lod-px <px>            spacefill's level of detail where atoms would be under this many pixels (0: off)\n"
+        "  --lod-px <px>            spacefill's level of detail where atoms would be under this many pixels (2; 0: off)\n"
         "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 8)\n"
+        "  --pixel-ages on|off      the visible set keeps spheres and capsules by the pixels they won (on); off: while the\n"
+        "                           depth pyramid finds them visible\n"
         "  --probe <bits>           parts of md_render's raster left out, for timing them: wrong pictures (or'ed: 2 the compute\n"
         "                           raster draws no pixels, 4 writes none, 8 raster_clusters skips phase 2; md_render_debug.h)\n"
-        "  --gpu-times on|off       each operation's GPU time (on); off: the frame's times alone, as a user sees it (on\n"
-        "                           Metal each timed operation is a command buffer of its own, which slows the frame)\n"
+        "  --gpu-times on|off       each kernel's and pass's GPU time (on), about one operation in 16 timed; off: the\n"
+        "                           frame's times alone, as a user sees it (on Metal a timed operation is an encoder of its own)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
 }
@@ -5593,6 +5597,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
+        else if (strcmp(a, "--pixel-ages") == 0)     { ok = ok && bench_on_off(v, &x); b->pixel_ages = x != 0; }
         else if (strcmp(a, "--small-px") == 0)       { ok = ok && sscanf(v, "%f", &b->small_px) == 1 && b->small_px > 0.0f; }
         else if (strcmp(a, "--probe") == 0)          { ok = ok && sscanf(v, "%u", &b->probe) == 1; }
         else if (strcmp(a, "--gpu-times") == 0)      { ok = ok && bench_on_off(v, &x); b->gpu_times = x != 0; }
@@ -5721,16 +5726,19 @@ static void draw_profiler_window(ApplicationState* data) {
             ImGui::Checkbox("Occlusion culling", &profiler_occlusion);
             ImGui::SetItemTooltip("Elements and their clusters hidden behind what was drawn not drawn: what the last rasters saw "
                                   "(the visible set) drawn first, then everything else tested against that");
+            ImGui::Checkbox("Visible set by pixels won", &profiler_pixel_ages);
+            ImGui::SetItemTooltip("Spheres and capsules stay in the visible set while they win pixels; off: while the depth "
+                                  "pyramid finds them visible, which keeps much hidden just behind the surface");
             ImGui::Checkbox("Compute raster", &profiler_compute_raster);
             ImGui::SetItemTooltip("Elements up to the size below rasterised in a compute kernel and copied into the raster's "
                                   "targets at the start of each raster pass; off: all in hardware");
             ImGui::BeginDisabled(!profiler_compute_raster);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
-            ImGui::SliderFloat("Compute up to", &profiler_small_px, 1.0f, 32.0f, "%.1f px", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat("Compute up to", &profiler_small_px, 1.0f, 32.0f, profiler_small_px > 0.0f ? "%.1f px" : "default", ImGuiSliderFlags_Logarithmic);
             ImGui::SetItemTooltip("The boundary between the rasters: elements up to this many pixels across in compute (and "
                                   "clusters whose every element is, whole, without the element cull), larger ones in hardware");
             ImGui::EndDisabled();
-            md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster, profiler_small_px);
+            md_render_bridge_debug(data, profiler_occlusion, profiler_compute_raster, profiler_small_px, profiler_pixel_ages);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderInt("Visible set keep", &profiler_vis_keep, 1, 14, "%d rasters");
             ImGui::SetItemTooltip("How many rasters in a row an element or cluster must be found hidden before the visible set "
