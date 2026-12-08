@@ -418,7 +418,7 @@ static bool profiler_gpu_timing = true;     // the GPU's times in the profiler, 
 static bool profiler_occlusion  = true;     // md_render's switches, for measuring (md_render_bridge_debug)
 static bool profiler_compute_raster = true;
 static float profiler_small_px = 3.0f;       // the compute raster takes elements up to this many pixels across
-static float profiler_lod_px = 0.0f;        // spacefill's residue spheres where atoms would be under this many pixels (0: off)
+static float profiler_lod_px = 0.0f;        // spacefill's level of detail where atoms would be under this many pixels (0: off)
 static int   profiler_vis_keep = 8;         // rasters md_render's visible set keeps what it no longer sees
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
@@ -5552,7 +5552,7 @@ static void bench_usage() {
         "  --occlusion on|off, --compute-raster on|off   md_render's switches (on, on)\n"
         "  --small-px <px>          elements up to this many pixels across rasterised in compute, the rest in hardware (3)\n"
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
-        "  --lod-px <px>            spacefill's residue spheres where atoms would be under this many pixels (0: off)\n"
+        "  --lod-px <px>            spacefill's level of detail where atoms would be under this many pixels (0: off)\n"
         "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 8)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
@@ -5728,10 +5728,10 @@ static void draw_profiler_window(ApplicationState* data) {
                                   "at the cost of drawing it there while hidden");
             md_render_bridge_vis_keep(data, profiler_vis_keep);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
-            ImGui::SliderFloat("Residue spheres", &profiler_lod_px, 0.0f, 12.0f, profiler_lod_px > 0.0f ? "atoms under %.1f px" : "off");
-            ImGui::SetItemTooltip("Spacefill's far level of detail (md_render_mol's residues): where its atoms would be fewer pixels "
-                                  "across than this, a sphere of each residue's volume instead, handing over residue by residue "
-                                  "from 1.5 times it");
+            ImGui::SliderFloat("Level of detail", &profiler_lod_px, 0.0f, 12.0f, profiler_lod_px > 0.0f ? "atoms under %.1f px" : "off");
+            ImGui::SetItemTooltip("Spacefill's level of detail (md_render_mol's): where its atoms would be fewer pixels across than "
+                                  "this, spheres of a residue or a piece of a molecule each, handing over one by one from 1.5 times "
+                                  "it; farther, spheres of up to 8 of those, and so on, each level at half the size before");
             md_render_bridge_lod(data, profiler_lod_px);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderFloat("Spin", &profiler_spin, 0.0f, 2.0f, profiler_spin > 0.0f ? "%.2f deg a frame" : "off");

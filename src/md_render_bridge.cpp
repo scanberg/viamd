@@ -632,11 +632,9 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
         if (b->lod_atom_px > 0.0f) {
             // px/A where an atom of 1.7 A (at the scale) is lod_atom_px across, and 1.5 times that, where they begin to go
             const float end = b->lod_atom_px / (2.0f * 1.7f * MD_MAX(mr->params.spacefill.radius_scale, 1e-3f));
-            mr->params.spacefill.residues[0] = 1.5f * end;
-            mr->params.spacefill.residues[1] = end;
-            // A residue's sphere (about 2 atoms across) as small as the atoms were at the end: the groups' (8 residues)
-            mr->params.spacefill.groups[0] = 0.75f * end;
-            mr->params.spacefill.groups[1] = 0.5f * end;
+            // (each next level's band the one before's halved by md_render_mol: its spheres about twice as large)
+            mr->params.spacefill.lod[0] = 1.5f * end;
+            mr->params.spacefill.lod[1] = end;
         }
         return true;
     case RepresentationType::Licorice:
@@ -1923,8 +1921,8 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
                                               b->dbg_occlusion ? "on" : "off", b->vis_keep);
     }
     if (raster) {
-        if (b->lod_atom_px > 0.0f) md_str_writer_fmt(w, "md_render: spacefill's residue spheres where its atoms would be under %.1f px\n", b->lod_atom_px);
-        else                       md_str_writer_fmt(w, "md_render: spacefill's residue spheres off\n");
+        if (b->lod_atom_px > 0.0f) md_str_writer_fmt(w, "md_render: spacefill's level of detail where its atoms would be under %.1f px\n", b->lod_atom_px);
+        else                       md_str_writer_fmt(w, "md_render: spacefill's level of detail off\n");
     }
     if (raster && b->has_stats) {
         const md_render_stats_t& s = b->stats;
