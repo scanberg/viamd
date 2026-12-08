@@ -13,6 +13,7 @@
 #include <md_gto.h>
 #include <core/md_grid.h>
 #include <script_engine.h>
+#include <system_labels.h>
 #include <string>
 #include <memory>
 #include <md_gl.h>
@@ -37,6 +38,7 @@
 #include <task_system.h>
 #include <surface_field.h>
 #include <glyphs.h>
+#include <vdw_surface.h>
 #include <cartoon_glyphs.h>
 #include <loader.h>
 #include <file_list.h>
@@ -186,6 +188,7 @@ enum class ElectronicStructureSource {
     GostshypWallPotential,      // of the GOSTSHYP wall of a run under pressure (gostshyp.h)
     GostshypEffectivePotential,
     GostshypEnergyDensity,
+    CpcmPotential,              // of the C-PCM surface charges of a run in a continuum solvent (surface_field.h)
     Count
 };
 
@@ -257,6 +260,7 @@ enum class RepresentationType {
     SimulationBox,
     Bonds,              // The bonds its filter picks (script::filter_bonds), as sticks or dashed, without the atoms
     Glyphs,             // A glyph per point of a point set of the attributes (glyphs.h): a cavity's tesserae, ...
+    VdwSurface,         // The surface of the atoms' spheres (vdw_surface.h): van der Waals radii, or a cavity's
     Count
 };
 
@@ -294,6 +298,7 @@ inline const char* representation_type_str[(int)RepresentationType::Count] = {
     "Simulation Box",
     "Bonds",
     "Glyphs",
+    "VdW Surface",
 };
 
 // In the words of the files: residue, and chain for the chains the data gives (md_chain_data_t); a part is a strand, a
@@ -342,9 +347,10 @@ inline const char* electronic_structure_source_str[(int)ElectronicStructureSourc
     "Local Ionization Energy (ALIE)",
     "Local Electron Attachment Energy",
     "Density Scale Length",
-    "GOSTSHYP Wall Potential",
-    "GOSTSHYP Effective Potential",
+    "GOSTSHYP Model Potential",
+    "GOSTSHYP Fock Contribution",
     "GOSTSHYP Energy Density",
+    "C-PCM Potential",
 };
 
 // The kind of surface field a source is evaluated as (surface_field.h): Count for those evaluated of orbitals and
@@ -362,6 +368,7 @@ static inline SurfaceFieldKind electronic_structure_source_field_kind(Electronic
     case ElectronicStructureSource::GostshypWallPotential:         return SurfaceFieldKind::GostshypWallPotential;
     case ElectronicStructureSource::GostshypEffectivePotential:    return SurfaceFieldKind::GostshypEffectivePotential;
     case ElectronicStructureSource::GostshypEnergyDensity:         return SurfaceFieldKind::GostshypEnergyDensity;
+    case ElectronicStructureSource::CpcmPotential:                 return SurfaceFieldKind::CpcmPotential;
     default:                                                       return SurfaceFieldKind::Count;
     }
 }
@@ -400,6 +407,7 @@ enum ElectronicStructureSourceFlag_ : uint32_t {
     ElectronicStructureSourceFlag_GostshypWallPotential     = 1u << (int)ElectronicStructureSource::GostshypWallPotential,
     ElectronicStructureSourceFlag_GostshypEffectivePotential= 1u << (int)ElectronicStructureSource::GostshypEffectivePotential,
     ElectronicStructureSourceFlag_GostshypEnergyDensity     = 1u << (int)ElectronicStructureSource::GostshypEnergyDensity,
+    ElectronicStructureSourceFlag_CpcmPotential             = 1u << (int)ElectronicStructureSource::CpcmPotential,
 };
 
 typedef uint32_t ElectronicStructureSourceFlags;
@@ -1212,6 +1220,7 @@ struct Representation {
 	DipoleRepresentation dipole = {};
     BoxRepresentation box = {};
     GlyphRepresentation glyphs = {};
+    VdwSurfaceRepresentation vdw = {};      // VdwSurface
     bool periodic_images = true;    // Repeated in the periodic images of the view (view.periodic_images), as they are shown
 };
 
@@ -2143,30 +2152,14 @@ struct LoadDataPayload {
 };
 
 // A picking tooltip, gathered from every handler that recognises the hit and drawn as one window: a title names what
-// is under the cursor, then rows give one property each, drawn as two aligned columns (key, value). Handlers add to it
-// with tooltip_title and tooltip_row; a title after rows begins a new section. What goes in one: PICKING TOOLTIP in
-// viamd.cpp.
-enum class TooltipLineKind : uint8_t { Title, Row };
-
-struct TooltipLine {
-    TooltipLineKind kind = TooltipLineKind::Title;
-    md_str_t key  = {};    // Row only, and must live for the frame (a literal, a label of the system, frame memory)
-    md_str_t text = {};
-};
-
+// is under the cursor, then rows give one property each, drawn as two aligned columns (key, value). Handlers add to
+// text with tooltip_title and tooltip_row (system_labels.h), the lines every tooltip is made of; a title after rows
+// begins a new section. What goes in one: PICKING TOOLTIP in viamd.cpp.
 struct PickingTooltipTextRequest {
     const ApplicationState& app;
     const PickingHit& hit;
-    md_allocator_i* alloc = nullptr;    // Frame memory, for the lines and their text
-    md_array(TooltipLine) lines = 0;
+    TooltipLines text;      // In frame memory
 };
-
-// In UTF-8 escapes: not every compiler reads the source as UTF-8
-#define TOOLTIP_SEP      " \xC2\xB7 "   // ' · ' between the parts of a title
-#define TOOLTIP_ANGSTROM "\xC3\x85"     // Å
-
-void tooltip_title(PickingTooltipTextRequest* req, const char* format, ...);
-void tooltip_row(PickingTooltipTextRequest* req, md_str_t key, const char* format, ...);
 
 enum ViewFitRound {
     ViewFitRound_Highlight = 0,
@@ -2275,30 +2268,7 @@ static inline void mask_set_fragment(md_bitmask_t* mask, md_fragment_idx_t frag,
     }
 }
 
-static inline void mask_set_chain(md_bitmask_t* mask, size_t chain_idx, const md_system_t& sys) {
-    const md_urange_t* end = md_system_chain_run_end(&sys, chain_idx);
-    for (const md_urange_t* it = md_system_chain_run_beg(&sys, chain_idx); it && it < end; ++it) {
-        const md_urange_t range = md_system_chain_run_atom_range(&sys, *it);
-        if (range.beg < range.end) md_bitmask_set_range(mask, range.beg, range.end);
-    }
-}
-
-// What Chain granularity takes of a residue: its chain (md_chain_data_t), else its part (the data gives it no chain
-// id: a strand of a polymer is a part, as polymer(i) of the script has it, and so is a ligand or a water), else the
-// residue itself
-static inline void mask_set_chain_of_res(md_bitmask_t* mask, size_t res_idx, const md_system_t& sys) {
-    const md_chain_idx_t chain = md_system_chain_find_by_residue_idx(&sys, res_idx);
-    if (chain >= 0) {
-        mask_set_chain(mask, (size_t)chain, sys);
-        return;
-    }
-    const md_part_idx_t part = md_system_part_find_by_residue_idx(&sys, res_idx);
-    const md_urange_t r = part >= 0 ? md_system_part_atom_range(&sys, (size_t)part) : md_system_residue_atom_range(&sys, res_idx);
-    if (r.beg < r.end) md_bitmask_set_range(mask, r.beg, r.end);
-}
-
-// Grows the mask to whole fragments, residues, parts, chains or molecules: those it has any atom of. A chain is not one range of atoms (the waters
-// filed under a chain come after every polymer), so what is touched is found first and set after.
+// Grows the mask to whole fragments, residues, parts or molecules: those it has any atom of.
 static inline void grow_mask_by_selection_granularity(md_bitmask_t* mask, SelectionGranularity granularity, const md_system_t& sys) {
     MD_ASSERT(mask);
     if (granularity == SelectionGranularity::Atom || md_bitmask_empty(mask)) return;
@@ -2347,7 +2317,7 @@ static inline void grow_mask_by_selection_granularity(md_bitmask_t* mask, Select
         }
         break;
     case SelectionGranularity::Molecule: {
-        // Without molecules a molecule is taken to be its part, as at Chain granularity outside a chain
+        // Without molecules a molecule is taken to be its part
         if (sys.molecule.count == 0) {
             grow_mask_by_selection_granularity(mask, SelectionGranularity::Part, sys);
             break;

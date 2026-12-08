@@ -54,18 +54,27 @@
 namespace {
 
 // What the particles are grouped by: residues, molecules (md_molecule_data_t: atoms joined by bonds, each residue and
-// polymer chain whole), chains (md_chain_data_t: all that the data gives a chain id) or parts (md_part_data_t: the
-// covalent pieces of a molecule, a strand with its caps, a glycan, a ligand). A particle in no group of the kind (an
-// ion in no chain) is left out. The values are those a workspace stores.
+// polymer chain whole) or parts (md_part_data_t: the covalent pieces of a molecule, a strand with its caps, a glycan, a
+// ligand). A particle in no group of the kind is left out. Not by chains: a chain is a label of the file, which may file
+// ligands and waters under it or give one id to the whole system.
 enum GroupBy {
     GroupBy_Residue,
     GroupBy_Molecule,
-    GroupBy_Chain,
     GroupBy_Part,
     GroupBy_Count
 };
 
-static const char* group_by_lbl[] = { "Residue", "Molecule", "Chain", "Part" };
+static const char* group_by_lbl[] = { "Residue", "Molecule", "Part" };
+
+// The values a workspace stores, which are those of the grouping by chains as well: 2 was chains, read as molecules
+static const int group_by_stored[GroupBy_Count] = { 0, 1, 3 };
+static GroupBy group_by_from_stored(int v) {
+    switch (v) {
+    case 0:  return GroupBy_Residue;
+    case 3:  return GroupBy_Part;
+    default: return GroupBy_Molecule;
+    }
+}
 
 struct GroupResult {
     uint32_t contacts = 0;      // Groups in contact with
@@ -186,7 +195,7 @@ struct Contacts : viamd::EventHandler {
             case viamd::EventType_ViamdSerialize: {
                 viamd::serialization_state_t& state = *(viamd::serialization_state_t*)e.payload;
                 viamd::write_section_header(state, MD_STR_LIT("Contacts"));
-                viamd::write_int(state, MD_STR_LIT("GroupBy"), (int)group_by);
+                viamd::write_int(state, MD_STR_LIT("GroupBy"), group_by_stored[group_by]);
                 viamd::write_flt(state, MD_STR_LIT("Cutoff"), cutoff);
                 viamd::write_int(state, MD_STR_LIT("BondSeparation"), bond_separation);
                 break;
@@ -197,7 +206,8 @@ struct Contacts : viamd::EventHandler {
                     md_str_t ident, arg;
                     while (viamd::next_entry(ident, arg, state)) {
                         if (md_str_eq(ident, MD_STR_LIT("GroupBy"))) {
-                            viamd::extract_enum(group_by, arg, GroupBy_Count);
+                            int v = 0;
+                            if (viamd::extract_int(v, arg)) group_by = group_by_from_stored(v);
                         } else if (md_str_eq(ident, MD_STR_LIT("Cutoff"))) {
                             viamd::extract_flt(cutoff, arg);
                         } else if (md_str_eq(ident, MD_STR_LIT("BondSeparation"))) {
@@ -241,14 +251,6 @@ struct Contacts : viamd::EventHandler {
         } else if (group_by == GroupBy_Part) {
             for (size_t p = 0; p < md_system_part_count(&sys); ++p) {
                 push_range(md_system_part_atom_range(&sys, p));
-                off.push_back((uint32_t)atoms.size());
-            }
-        } else if (group_by == GroupBy_Chain) {
-            for (size_t c = 0; c < md_system_chain_count(&sys); ++c) {
-                const md_urange_t* end = md_system_chain_run_end(&sys, c);
-                for (const md_urange_t* it = md_system_chain_run_beg(&sys, c); it && it < end; ++it) {
-                    push_range(md_system_chain_run_atom_range(&sys, *it));
-                }
                 off.push_back((uint32_t)atoms.size());
             }
         } else {
@@ -363,7 +365,6 @@ struct Contacts : viamd::EventHandler {
         switch (group_by) {
         case GroupBy_Residue:  return md_system_residue_count(&sys);
         case GroupBy_Molecule: return md_system_molecule_count(&sys);
-        case GroupBy_Chain:    return md_system_chain_count(&sys);
         case GroupBy_Part:     return md_system_part_count(&sys);
         default:               return 0;
         }
@@ -386,7 +387,7 @@ struct Contacts : viamd::EventHandler {
 
     // The map over the frames: contacts() in the script, by the same criterion, bond separation and groups, as a line
     void draw_over_frames() {
-        static const char* selector[GroupBy_Count] = { "residue", "molecule", "chain", "part" };
+        static const char* selector[GroupBy_Count] = { "residue", "molecule", "part" };
         const bool v2 = app_state->script.language == script::Language::V2;
         const size_t n = num_groups_now();
         const bool too_many = n > 5000;
@@ -415,24 +416,18 @@ struct Contacts : viamd::EventHandler {
         }
     }
 
+    // A group as every table and tooltip names it (system_labels.h): "ALA 42 · chain A", "POPC 12", "peptide · polymer[1]"
     void group_label(char* buf, size_t cap, int g) const {
         const md_system_t& sys = app_state->mold.sys;
+        const script::Language lang = app_state->script.language;
+        md_buf_writer_t bw = md_buf_writer_create(buf, cap);
         switch (result.group_by) {
-        case GroupBy_Residue: {
-            const md_str_t name = md_system_residue_name(&sys, (size_t)g);
-            snprintf(buf, cap, MD_STR_FMT "%d", MD_STR_ARG(name), (int)md_system_residue_seq_id(&sys, (size_t)g));
-            break;
+        case GroupBy_Residue:  label_residue(&bw.w, sys, g); break;
+        case GroupBy_Molecule: label_molecule(&bw.w, sys, (size_t)g, lang); break;
+        case GroupBy_Part:     label_part(&bw.w, sys, (size_t)g, lang); break;
+        default: break;
         }
-        case GroupBy_Chain: {
-            const md_str_t id = md_system_chain_id(&sys, (size_t)g);
-            if (id.len) snprintf(buf, cap, "Chain " MD_STR_FMT, MD_STR_ARG(id));
-            else snprintf(buf, cap, "Chain %d", g + 1);
-            break;
-        }
-        default:
-            snprintf(buf, cap, "%s %d", group_by_lbl[result.group_by], g + 1);
-            break;
-        }
+        md_buf_writer_to_str(&bw);
     }
 
     // The groups in contact at the frame computed, group 0 at the top left. At most 256 cells a side of what is in view
@@ -479,7 +474,7 @@ struct Contacts : viamd::EventHandler {
                     const ImVec2 p0 = ImPlot::PlotToPixels(ImPlotPoint((double)c, (double)n - r));
                     const ImVec2 p1 = ImPlot::PlotToPixels(ImPlotPoint((double)c + 1, (double)n - r - 1));
                     ImPlot::GetPlotDrawList()->AddRect(p0, p1, IM_COL32(255, 255, 255, 220), 0.0f, 0, 1.5f);
-                    char la[64], lb[64];
+                    char la[96], lb[96];
                     group_label(la, sizeof(la), (int)r);
                     group_label(lb, sizeof(lb), (int)c);
                     if (near) ImGui::SetTooltip("%s and %s\nWithin %d bonds of each other: not counted", la, lb, res.bond_separation);
@@ -499,7 +494,6 @@ struct Contacts : viamd::EventHandler {
             int gb = (int)group_by;
             if (ImGui::Combo("Groups", &gb, group_by_lbl, GroupBy_Count)) group_by = (GroupBy)gb;
             ImGui::SetItemTooltip("Residue: each residue.\nMolecule: atoms joined by bonds, each residue and polymer chain whole.\n"
-                                  "Chain: all that the file gives one chain id (none where it gives no ids: see Part).\n"
                                   "Part: a covalent piece of a molecule: a strand of a polymer with its caps, a glycan, a ligand.\n"
                                   "Particles in no group of the kind are left out.");
             ImGui::InputFloat("Surface distance (Å)", &cutoff, 0.1f, 1.0f, "%.2f");

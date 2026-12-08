@@ -1,6 +1,8 @@
 #include <surface_field.h>
 #include <density_cache.h>
 #include <gostshyp.h>
+#include <attribute_access.h>
+#include <qm_placement.h>
 
 #include <task_system.h>
 #include <gfx/gl.h>
@@ -70,10 +72,10 @@ static const SurfaceFieldKindInfo* kind_table() {
         { "Local Electron Attachment Energy", md_unit_hartree(),                                  SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_PLASMA,  -0.01 },
         // DensityScaleLength: short (stiff) dark, long (soft) bright
         { "Density Scale Length",    md_unit_bohr_radius(),                                       SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 1.0 },
-        // GostshypWallPotential: >= 0, nothing special but zero
-        { "GOSTSHYP Wall Potential", md_unit_hartree(),                                           SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 0.1 },
-        // GostshypEffectivePotential: repulsive outward, attractive inward of the tesserae: its sign is the physics
-        { "GOSTSHYP Effective Potential", md_unit_hartree(),                                      SurfaceFieldScale::Diverging,  COLOR_SCALE_COLORMAP_RDBU,    0.1 },
+        // GostshypWallPotential, the model potential: >= 0, nothing special but zero
+        { "GOSTSHYP Model Potential", md_unit_hartree(),                                          SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 0.1 },
+        // GostshypEffectivePotential, the Fock contribution: repulsive outward, attractive inward of the tesserae: its sign is the physics
+        { "GOSTSHYP Fock Contribution", md_unit_hartree(),                                       SurfaceFieldScale::Diverging,  COLOR_SCALE_COLORMAP_RDBU,    0.1 },
         // GostshypEnergyDensity: >= 0
         { "GOSTSHYP Energy Density", md_unit_div(md_unit_hartree(), md_unit_pow(md_unit_bohr_radius(), 3)), SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 1.0e-4 },
         // ElectronDensity: >= 0, largest at the nuclei
@@ -81,6 +83,8 @@ static const SurfaceFieldKindInfo* kind_table() {
         // ElectronLocalization, LocalizedOrbitalLocator: in [0, 1]
         { "Electron Localization (ELF)",     md_unit_none(),                                      SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 0.8, true },
         { "Localized Orbital Locator (LOL)", md_unit_none(),                                      SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 0.5, true },
+        // CpcmPotential: of the sign opposite to the molecule's own, a fraction of it
+        { "C-PCM Reaction Potential", md_unit_div(md_unit_hartree(), md_unit_elementary_charge()), SurfaceFieldScale::Diverging,  COLOR_SCALE_COLORMAP_RDBU,    0.02 },
     };
     return table;
 }
@@ -654,6 +658,8 @@ static void ratio_evaluate(double* out, const float* xyz, size_t n, const Orbita
 // Kinds
 // ---------------------------------------------------------------------------
 
+static bool cpcm_available(const md_system_t& sys);    // the C-PCM surface charges, below
+
 bool surface_field_available(SurfaceFieldKind kind, const md_system_t& sys) {
     switch (kind) {
     case SurfaceFieldKind::EmbeddingPotential:
@@ -671,6 +677,8 @@ bool surface_field_available(SurfaceFieldKind kind, const md_system_t& sys) {
         return gostshyp_available(sys);
     case SurfaceFieldKind::GostshypEnergyDensity:
         return gostshyp_available(sys) && basis_published(sys) && md_qm_density_available(&sys);
+    case SurfaceFieldKind::CpcmPotential:
+        return cpcm_available(sys);
     case SurfaceFieldKind::ElectronDensity:
         return basis_published(sys) && md_qm_density_available(&sys);
     case SurfaceFieldKind::ElectronLocalization:
@@ -688,16 +696,67 @@ SurfaceFieldKind surface_field_first_available(const md_system_t& sys) {
     return SurfaceFieldKind::Count;
 }
 
+// The C-PCM surface charges (md_vlx: vlx/scf/cpcm/tessera/*, in the frame of the file's QM atoms)
+static const md_str_t CPCM_COORDINATE_PATH = MD_STR_INIT("vlx/scf/cpcm/tessera/coordinate");
+static const md_str_t CPCM_CHARGE_PATH     = MD_STR_INIT("vlx/scf/cpcm/tessera/charge");
+static const md_str_t CPCM_ZETA_PATH       = MD_STR_INIT("vlx/scf/cpcm/tessera/zeta");
+static const md_str_t CPCM_QM_COORD_PATH   = MD_STR_INIT("qm/atom/coordinate");
+
+static bool cpcm_available(const md_system_t& sys) {
+    return attribute_shaped(sys, CPCM_COORDINATE_PATH, 1, 3) && attribute_exists(sys, CPCM_CHARGE_PATH) && attribute_exists(sys, CPCM_ZETA_PATH);
+}
+
+// Each tessera's charge as a Gaussian of exponent zeta^2 (bohr), placed where the QM atoms are (basis_atom_xyz)
+static bool build_cpcm_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc& desc, md_allocator_i* alloc) {
+    const md_system_t& sys = *desc.sys;
+    const size_t n = attribute_count(sys, CPCM_COORDINATE_PATH);
+    if (n == 0) return false;
+    const md_unit_t ang = md_unit_angstrom();
+    const std::vector<double> xyz  = attribute_values(sys, CPCM_COORDINATE_PATH, ang, 3, n);
+    const std::vector<double> q    = attribute_values(sys, CPCM_CHARGE_PATH, md_unit_elementary_charge(), 1, n);
+    const std::vector<double> zeta = attribute_values(sys, CPCM_ZETA_PATH, md_unit_inv(md_unit_bohr_radius()), 1, n);
+    const std::vector<double> qm   = attribute_values(sys, CPCM_QM_COORD_PATH, ang, 3);
+    if (xyz.empty() || q.empty() || zeta.empty() || qm.empty()) {
+        MD_LOG_ERROR("C-PCM: the surface charges are incomplete");
+        return false;
+    }
+    QmPlacement pl;
+    if (!qm_place(&pl, qm.data(), (uint32_t)(qm.size() / 3), desc.basis_atom_xyz, desc.num_basis_atoms, nullptr, ANGSTROM_TO_BOHR_D)) {
+        MD_LOG_ERROR("C-PCM: the QM atoms are not where the surface charges are (qm/atom/coordinate)");
+        return false;
+    }
+    std::vector<float>  pos(3 * n);
+    std::vector<double> p(n);
+    for (size_t j = 0; j < n; ++j) {
+        double x[3];
+        qm_place_point(pl, &xyz[3 * j], x);
+        pos[3 * j + 0] = (float)x[0];
+        pos[3 * j + 1] = (float)x[1];
+        pos[3 * j + 2] = (float)x[2];
+        p[j] = zeta[j] * zeta[j];
+    }
+    md_gto_int_charges_desc_t d = {};
+    d.gaussian_xyz         = pos.data();
+    d.gaussian_charge      = q.data();
+    d.gaussian_exponent    = p.data();
+    d.num_gaussian_charges = n;
+    d.far_field_theta      = MD_GTO_INT_FAR_FIELD_THETA;
+    return md_gto_int_charges_init(out, &d, alloc);
+}
+
 static bool build_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc& desc, md_allocator_i* alloc) {
     switch (desc.kind) {
     case SurfaceFieldKind::EmbeddingPotential:     return build_embedding_charges(out, desc, alloc);
     case SurfaceFieldKind::ElectrostaticPotential: return build_esp_charges(out, desc, alloc);
+    case SurfaceFieldKind::CpcmPotential:          return build_cpcm_charges(out, desc, alloc);
     default: return false;
     }
 }
 
 md_grid_t surface_field_grid(SurfaceFieldKind kind, const md_grid_t& density_grid) {
-    if (kind != SurfaceFieldKind::ElectrostaticPotential) {
+    // The potentials of many charges, smooth where the surfaces are: the ESP of the density's gaussians, the C-PCM's of
+    // the surface charges (beyond a few tenths of a bohr of the tesserae, where no density surface is)
+    if (kind != SurfaceFieldKind::ElectrostaticPotential && kind != SurfaceFieldKind::CpcmPotential) {
         return density_grid;
     }
     // The same box (origin, orientation, extent) at about ESP_GRID_SPACING, never finer than the
@@ -899,7 +958,7 @@ struct FieldData {
     OrbitalRatio*         ratio = nullptr;
     GostshypWall*         wall = nullptr;       // the GOSTSHYP potentials: analytic, on the CPU
     GostshypField         wall_field = GostshypField::WallPotential;
-    md_gto_iso_field_t*   rho = nullptr;        // the electron density; with the wall, the energy density rho V1
+    md_gto_iso_field_t*   rho = nullptr;        // the electron density; with the wall, the energy density rho sum_j G_j
     md_gto_basis_t*       rho_basis = nullptr;  // its basis, owned
     std::shared_ptr<const DensityTiles> rho_tiles;  // what rho reads where it is of tiles (total_density_field)
     LocalizationFields*   loc = nullptr;        // ELF or LOL

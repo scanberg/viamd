@@ -22,6 +22,8 @@
 #include <gfx/volumerender_utils.h>
 #include <iso_meshes.h>
 #include <script_suggestions.h>
+#include <system_labels.h>
+#include <core/md_writer.h>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -281,6 +283,7 @@ static void init_representation(ApplicationState* state, Representation* rep) {
     surface_field_invalidate(&rep->electronic_structure.source_vol);
     // the points of the old one
     glyphs_invalidate(&rep->glyphs);
+    vdw_surface_invalidate(&rep->vdw);
     if (rep->type == RepresentationType::Glyphs && !glyphs_is_point_set(state->mold.sys, rep->glyphs.points)) {
         glyphs_select(&rep->glyphs, state->mold.sys, MD_ATTRIBUTE_INVALID);
     }
@@ -307,6 +310,7 @@ static void clear_owned(Representation* rep) {
     rep->electronic_structure.source_span        = ColorScaleSpan{};
     rep->electronic_structure.iso_mesh           = nullptr;
     rep->glyphs.data                             = nullptr;
+    rep->vdw.data                                = nullptr;
 }
 
 // Appends a copy, at the place in the tree it is given, and does not normalize: that is the caller's to do
@@ -389,6 +393,7 @@ void remove_representation(ApplicationState* state, size_t idx) {
     surface_field_free(&rep.electronic_structure.source_vol);
     electronic_structure_mesh_free(state, &rep.electronic_structure);
     glyphs_free(&rep.glyphs);
+    vdw_surface_free(&rep.vdw);
 
     // In order: the array is the order of the window
     const size_t count = md_array_size(state->representation.reps);
@@ -966,6 +971,10 @@ static void update_representation(ApplicationState* state, Representation* rep) 
         // Read and placed every frame as the picking is reserved (glyphs_update), which follows the frame
         rep->type_is_valid = glyphs_is_point_set(sys, rep->glyphs.points);
         break;
+    case RepresentationType::VdwSurface:
+        // Its spheres placed every frame as it is drawn (vdw_surface_update), of the atoms coloured below
+        rep->type_is_valid = sys.atom.count > 0;
+        break;
     default:
         MD_ASSERT(false);
         break;
@@ -981,6 +990,9 @@ static void update_representation(ApplicationState* state, Representation* rep) 
         rep->glyphs_shown = false;
         if (rep->type == RepresentationType::Cartoon) {
             rep->glyphs_shown = cartoon_glyphs_rep_set_colors(state->mold.cartoon_glyphs, rep->glyph_rep, colors, num_atoms, rep->two_head_spheres);
+        }
+        if (rep->type == RepresentationType::VdwSurface) {
+            vdw_surface_set_colors(&rep->vdw, colors, num_atoms);
         }
         state->representation.gl_version += 1;
     }
@@ -1223,12 +1235,6 @@ namespace {
 // What a target is a whole of, at the atom it is found from
 enum class TargetUnit { Residue, Part, Molecule, Lipid, Fragment };
 
-// "ALA 23": the name and number the file gives the residue
-void residue_label(char* buf, size_t cap, const md_system_t& sys, size_t res_idx) {
-    const md_str_t name = md_system_residue_name(&sys, res_idx);
-    snprintf(buf, cap, MD_STR_FMT " %d", MD_STR_ARG(name), (int)md_system_residue_seq_id(&sys, res_idx));
-}
-
 int64_t lipid_of_residue(const md_system_t& sys, size_t res_idx) {
     const md_lipid_data_t& lipids = sys.lipid;
     for (size_t i = 0; i < lipids.count; ++i) {
@@ -1304,69 +1310,44 @@ void target_unit_set(md_bitmask_t* mask, TargetUnit unit, size_t atom, const md_
     md_bitmask_set_bit(mask, (uint32_t)atom);
 }
 
-// What the menu calls the unit which holds the atom: "ALA 23", "chain A", "POPC 112", "SOL" (a molecule by its type)
-void target_unit_label(char* buf, size_t cap, TargetUnit unit, size_t atom, const md_system_t& sys) {
+// What the menu calls the unit which holds the atom, as every table and tooltip names it (system_labels.h): "ALA 23 ·
+// chain A", "peptide · polymer[1]", "POPC 112", "phenyl, TYR 66"
+void target_unit_label(char* buf, size_t cap, TargetUnit unit, size_t atom, const md_system_t& sys, script::Language lang) {
+    md_buf_writer_t bw = md_buf_writer_create(buf, cap);
+    md_writer_i* w = &bw.w;
     const md_residue_idx_t res = md_system_residue_find_by_atom_idx(&sys, atom);
+    bool done = false;
     switch (unit) {
     case TargetUnit::Part: {
-        const md_part_idx_t  part  = md_system_part_find_by_atom_idx(&sys, atom);
-        const md_part_kind_t kind  = part >= 0 ? md_system_part_kind(&sys, (size_t)part) : MD_PART_KIND_UNKNOWN;
-        if (part >= 0 && md_part_kind_is_polymer(kind)) {
-            // As polymer(i) counts them
-            int num = 0;
-            for (size_t i = 0; i <= (size_t)part; ++i) num += md_part_kind_is_polymer(md_system_part_kind(&sys, i));
-            snprintf(buf, cap, "polymer %d", num);
-            return;
-        }
-        if (part >= 0) {
-            // A ligand or a glycan of several residues: by the first of them
-            const md_urange_t r = md_system_part_residue_range(&sys, (size_t)part);
-            if (r.end - r.beg > 1) {
-                char first[48];
-                residue_label(first, sizeof(first), sys, r.beg);
-                snprintf(buf, cap, "%s and %d more", first, (int)(r.end - r.beg - 1));
-                return;
-            }
-        }
+        const md_part_idx_t part = md_system_part_find_by_atom_idx(&sys, atom);
+        if (part >= 0) { label_part(w, sys, (size_t)part, lang); done = true; }
         break;
     }
     case TargetUnit::Molecule: {
         const md_molecule_idx_t mol = md_system_molecule_find_by_atom_idx(&sys, atom);
-        const md_molecule_type_idx_t type = mol >= 0 ? md_system_molecule_type_idx(&sys, (size_t)mol) : -1;
-        const md_str_t name = type >= 0 ? md_system_molecule_type_name(&sys, (size_t)type) : md_str_t{};
-        if (!md_str_empty(name)) {
-            snprintf(buf, cap, MD_STR_FMT, MD_STR_ARG(name));
-            return;
-        }
-        if (res < 0 && mol >= 0) {
-            snprintf(buf, cap, "molecule %d", (int)mol + 1);
-            return;
-        }
+        if (mol >= 0) { label_molecule(w, sys, (size_t)mol, lang); done = true; }
         break;
     }
     case TargetUnit::Fragment: {
-        // "phenyl, TYR 66": by its name and the residue of the atom
         const md_fragment_idx_t frag = md_system_fragment_find_by_atom_idx(&sys, atom);
         if (frag == MD_FRAGMENT_NONE) break;
-        const md_str_t name = md_system_fragment_name(&sys, frag);
+        label_append_fragment(w, sys, (int32_t)frag);
         if (res >= 0) {
-            char rl[48];
-            residue_label(rl, sizeof(rl), sys, (size_t)res);
-            snprintf(buf, cap, MD_STR_FMT ", %s", MD_STR_ARG(name), rl);
-        } else {
-            snprintf(buf, cap, MD_STR_FMT, MD_STR_ARG(name));
+            md_write_cstr(w, ", ");
+            label_residue(w, sys, res);
         }
-        return;
+        done = true;
+        break;
     }
     case TargetUnit::Lipid:
     case TargetUnit::Residue:
         break;
     }
-    if (res >= 0) {
-        residue_label(buf, cap, sys, (size_t)res);
-    } else {
-        snprintf(buf, cap, "atom %d", (int)atom + 1);
+    if (!done) {
+        if (res >= 0) label_residue(w, sys, res);
+        else          label_atom(w, sys, atom);
     }
+    md_buf_writer_to_str(&bw);
 }
 
 const char* target_unit_plural(TargetUnit unit) {
@@ -1626,7 +1607,7 @@ bool representation_targets_from_hit(RepresentationTarget* target, Representatio
     if (num_ids > 1) {
         snprintf(target->label, sizeof(target->label), "%d %s", (int)num_ids, target_unit_plural(unit));
     } else {
-        target_unit_label(target->label, sizeof(target->label), unit, (size_t)seeds[0], sys);
+        target_unit_label(target->label, sizeof(target->label), unit, (size_t)seeds[0], sys, app.script.language);
     }
 
     // All of its name, where it is one of several (and the one alone, where it is a single atom: an ion)
@@ -1930,17 +1911,38 @@ void create_default_representations(ApplicationState* state) {
         const md_system_t& sys = state->mold.sys;
         size_t num_chains = 0;
         size_t chain_res_count = 0;
+        // Whether the chain ids tell the strands apart: each strand has one, and they are not all the same. One id over
+        // every strand (MDAnalysis writes chain X for every atom of a system it has no chain ids for) would color them
+        // all alike, where a GRO file of the same system gives each its own color.
+        // The strands are counted, not their segments (md_system_part_strand): a chain with a gap is one strand.
+        md_chain_idx_t first_chain = -1;
+        bool every_strand_in_chain = true;
+        bool chain_ids_differ = false;
+        int32_t first_strand = -1;
+        int32_t last_strand = -1;
         for (size_t i = 0; i < md_system_part_count(&sys); ++i) {
             if (md_system_part_kind(&sys, i) == MD_PART_KIND_PEPTIDE) {
+                const md_urange_t r = md_system_part_residue_range(&sys, i);
+                const int32_t strand = md_system_part_strand(&sys, i);
+                if (strand >= 0 && strand == last_strand) {
+                    if (strand == first_strand) chain_res_count += r.end - r.beg;
+                    continue;
+                }
+                last_strand = strand;
+                const md_chain_idx_t chain = r.beg < r.end ? md_system_chain_find_by_residue_idx(&sys, r.beg) : -1;
+                if (chain < 0) every_strand_in_chain = false;
                 if (num_chains++ == 0) {
-                    const md_urange_t r = md_system_part_residue_range(&sys, i);
                     chain_res_count = r.end - r.beg;
+                    first_chain = chain;
+                    first_strand = strand;
+                } else if (chain != first_chain) {
+                    chain_ids_differ = true;
                 }
             }
         }
         if (num_chains > 1) {
-            // By the chain ids the data gives, else by the strands themselves
-            color = md_system_chain_count(&sys) > 0 ? ColorMapping::ChainId : ColorMapping::PartIndex;
+            // By the chain ids the data gives where they tell the strands apart, else by the strands themselves
+            color = every_strand_in_chain && chain_ids_differ ? ColorMapping::ChainId : ColorMapping::PartIndex;
         } else if (chain_res_count < 20) {
             type = RepresentationType::BallAndStick;
             color = ColorMapping::Type;
@@ -1988,12 +1990,45 @@ done:
         box->enabled = false;
     }
 
+    // Every cavity (the spheres of a run under pressure, in a continuum)
+    md_attribute_id_t cavities[16];
+    const size_t nc = MD_MIN(vdw_surface_radii_sets(cavities, MD_COUNTOF(cavities), state->mold.sys), MD_COUNTOF(cavities));
     {
-        // Every oriented point set (a cavity's tesserae: a run under pressure, in a continuum): its glyphs
         md_attribute_id_t sets[16];
         const size_t n = MD_MIN(glyphs_point_sets(sets, MD_COUNTOF(sets), state->mold.sys), MD_COUNTOF(sets));
+
+        // Its surface, coloured by its tesserae; and the tesserae themselves as dots on it, all of one size, coloured
+        // as the surface is
+        for (size_t i = 0; i < nc; ++i) {
+            Representation* v = create_representation(state, RepresentationType::VdwSurface);
+            vdw_surface_select_cavity(&v->vdw, state->mold.sys, cavities[i]);
+            const md_str_t grp = md_attribute_group(md_attributes_get(&state->mold.sys.attributes, cavities[i]));
+            const size_t sl = md_str_rfind_char(grp, '/');
+            const md_str_t nm = sl == MD_STR_NPOS ? grp : md_str_substr(grp, sl + 1, grp.len);
+            snprintf(v->name, sizeof(v->name), "%.*s cavity", (int)nm.len, nm.ptr);
+            v->enabled = true;
+
+            for (size_t k = 0; k < n; ++k) {
+                if (!md_str_begins_with(glyphs_group(state->mold.sys, sets[k]), grp)) continue;
+                Representation* g = create_representation(state, RepresentationType::Glyphs);
+                glyphs_select(&g->glyphs, state->mold.sys, sets[k]);
+                g->glyphs.shape  = GlyphShape::Sphere;
+                g->glyphs.radius = {MD_ATTRIBUTE_INVALID, 0.1f};
+                snprintf(g->name, sizeof(g->name), "%.*s tesserae", (int)nm.len, nm.ptr);
+                g->enabled = true;
+                break;
+            }
+        }
+
+        // Every other oriented point set: its glyphs
         for (size_t i = 0; i < n; ++i) {
             if (!glyphs_is_oriented(state->mold.sys, sets[i])) continue;
+            bool on_cavity = false;
+            for (size_t k = 0; k < nc; ++k) {
+                const md_str_t cg = md_attribute_group(md_attributes_get(&state->mold.sys.attributes, cavities[k]));
+                on_cavity |= md_str_begins_with(glyphs_group(state->mold.sys, sets[i]), cg);
+            }
+            if (on_cavity) continue;
             Representation* g = create_representation(state, RepresentationType::Glyphs);
             glyphs_select(&g->glyphs, state->mold.sys, sets[i]);
             const md_str_t grp = glyphs_group(state->mold.sys, sets[i]);
@@ -2007,10 +2042,23 @@ done:
     }
 
     if (electronic_structure_present) {
+        // Hidden where there is a cavity: what it would show of the molecule is within the cavity's surface
         Representation* rep = create_representation(state, RepresentationType::ElectronicStructure);
         snprintf(rep->name, sizeof(rep->name), "field");
-        rep->enabled = true;
+        rep->enabled = nc == 0;
         electronic_structure_select_available_source(&rep->electronic_structure, state->mold.sys);
+        // A run in a continuum solvent: its electron density, coloured by the potential of the solvent's surface charges
+        // (the reaction field the electrons are in)
+        ElectronicStructureRepresentation& es = rep->electronic_structure;
+        const ElectronicStructureSourceFlags mask = es_source_mask(state->mold.sys);
+        if (electronic_structure_source_supported(mask, ElectronicStructureSource::ElectronDensity) &&
+            surface_field_available(SurfaceFieldKind::CpcmPotential, state->mold.sys)) {
+            es.shown.source = ElectronicStructureSource::ElectronDensity;
+            electronic_structure_set_source_defaults(&es);
+            es.coloring   = SurfaceColoring::Field;
+            es.field_kind = SurfaceFieldKind::CpcmPotential;
+            es.field_map  = surface_field_default_scale(SurfaceFieldKind::CpcmPotential);
+        }
 
 
 		// ONE representation, for the ground state moment. A group each meant a VeloxChem file with
@@ -2075,7 +2123,7 @@ static const char* const es_source_names_legacy[]    = { "MolecularOrbital", "Na
                                                          "DensityProperty", "ElectronLocalization", "LocalizedOrbitalLocator",
                                                          "ElectrostaticPotential", "EmbeddingPotential", "AverageLocalIonizationEnergy",
                                                          "LocalElectronAttachmentEnergy", "DensityScaleLength", "GostshypWallPotential",
-                                                         "GostshypEffectivePotential", "GostshypEnergyDensity" };
+                                                         "GostshypEffectivePotential", "GostshypEnergyDensity", "CpcmPotential" };
 static const char* const es_spin_names[]             = { "None", "Alpha", "Beta", "Total", "Difference" };
 static const char* const es_nto_component_names[]    = { "Particle", "Hole" };
 static const char* const es_transition_component_names[] = { "Attachment", "Detachment", "Difference" };
@@ -2084,7 +2132,7 @@ static const char* const surface_coloring_names[]    = { "Uniform", "AtomColors"
 static const char* const surface_field_kind_names[]  = { "EmbeddingPotential", "ElectrostaticPotential", "AverageLocalIonizationEnergy",
                                                          "LocalElectronAttachmentEnergy", "DensityScaleLength", "GostshypWallPotential",
                                                          "GostshypEffectivePotential", "GostshypEnergyDensity", "ElectronDensity",
-                                                         "ElectronLocalization", "LocalizedOrbitalLocator" };
+                                                         "ElectronLocalization", "LocalizedOrbitalLocator", "CpcmPotential" };
 static const char* const es_legacy_surface_names[]   = { "Other", "Own" };   // of older workspaces
 static const char* const iso_rendering_names[]       = { "Raycast", "Mesh" };
 static const char* const glyph_shape_names[]         = { "Cylinder", "Sphere" };
@@ -2116,6 +2164,7 @@ static void write_color_scale(viamd::serialization_state_t& s, viamd::PathPrefix
     viamd::write_bool(s, p("AutoRange"), sc.auto_range);
     viamd::write_bool(s, p("Symmetric"), sc.symmetric);
     viamd::write_bool(s, p("Legend"), sc.show_legend);
+    viamd::write_bool(s, p("LegendHorizontal"), sc.legend_horizontal);
 }
 
 static void read_color_scale(viamd::Entries& e, viamd::PathPrefix p, ColorScale& sc, bool range_is_set) {
@@ -2129,6 +2178,7 @@ static void read_color_scale(viamd::Entries& e, viamd::PathPrefix p, ColorScale&
     viamd::get(e, p("AutoRange"), sc.auto_range);
     viamd::get(e, p("Symmetric"), sc.symmetric);
     viamd::get(e, p("Legend"), sc.show_legend);
+    viamd::get(e, p("LegendHorizontal"), sc.legend_horizontal);
 }
 
 // The lines on the surfaces a field colours, at values in the field's own unit
@@ -2556,6 +2606,18 @@ static void write_representation(viamd::serialization_state_t& s, const Represen
         write_color_scale(s, q, g.scale);
         viamd::write_bool(s, q("Unlit"), g.unlit);
     }
+
+    if (rep.type == RepresentationType::VdwSurface) {
+        // The radii and the colour's quantity by their paths (none written: the van der Waals radii, the atoms' colours)
+        const VdwSurfaceRepresentation& v = rep.vdw;
+        viamd::PathPrefix q = p.sub("VdwSurface");
+        viamd::write_flt(s, q("Scale"), v.scale);
+        write_attribute_path(s, q("Radii"), attributes, v.radii);
+        write_attribute_path(s, q("Quantity"), attributes, v.quantity);
+        write_color_scale(s, q, v.color_scale);
+        viamd::write_flt(s, q("Smoothing"), v.smoothing);
+        write_isolines(s, q, v.isolines);
+    }
 }
 
 // Where the keys of the workspaces from before the paths are now, of those that only moved
@@ -2747,6 +2809,16 @@ static void read_representation(viamd::Entries& e, Representation& rep) {
     read_attribute_path(e, q("Color"), g.color);
     read_color_scale(e, q, g.scale, true);
     viamd::get(e, q("Unlit"), g.unlit);
+
+    VdwSurfaceRepresentation& v = rep.vdw;
+    viamd::PathPrefix w = p.sub("VdwSurface");
+    viamd::get(e, w("Scale"), v.scale);
+    v.radii = v.quantity = MD_ATTRIBUTE_INVALID;    // what is not written is none
+    read_attribute_path(e, w("Radii"), v.radii);
+    read_attribute_path(e, w("Quantity"), v.quantity);
+    read_color_scale(e, w, v.color_scale, true);
+    viamd::get(e, w("Smoothing"), v.smoothing);
+    read_isolines(e, w, v.isolines);
 }
 
 void representation_read(Representation* rep, viamd::deserialization_state_t& state, md_str_t section) {
@@ -2959,11 +3031,9 @@ static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const m
         // What this dataset's potential is made of, since a polarizable run may or may not have kept its
         // induced dipoles. Counted only while the tooltip shows: it reads a column over every atom.
         if (ImGui::BeginItemTooltip()) {
-            ImGui::TextUnformatted("The electrostatic potential of the environment on the surface: its charges, the dipoles and\n"
-                                   "quadrupoles where the potential has them, and for a polarizable embedding the dipoles the\n"
-                                   "calculation induced, where it kept them - the potential the QM region was embedded in.\n"
-                                   "The QM region is left out, whatever charges a topology gives its atoms.");
-            // What this dataset's potential is made of: whatever it carries, as it carries it
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40.0f);
+            ImGui::TextUnformatted(field_description_of_kind(es.field_kind));
+            ImGui::PopTextWrapPos();
             const SurfaceFieldEmbeddingContent c = surface_field_embedding_content(sys);
             ImGui::Separator();
             ImGui::TextUnformatted("This dataset:");
@@ -2979,30 +3049,6 @@ static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const m
             }
             ImGui::EndTooltip();
         }
-    } else if (es.field_kind == SurfaceFieldKind::ElectrostaticPotential) {
-        ImGui::SetItemTooltip("The electrostatic potential of the QM region on the surface: its nuclei and its ground state\n"
-                              "electron density, exact over the basis. Negative (red) where the electrons dominate - lone pairs,\n"
-                              "pi systems, where an electrophile is drawn - and positive (blue) where the nuclei are less screened.\n"
-                              "Mapped onto an isodensity surface (0.001-0.002 au) it is the molecular electrostatic potential.\n"
-                              "An embedding's environment is not part of it.");
-    } else if (es.field_kind == SurfaceFieldKind::AverageLocalIonizationEnergy) {
-        ImGui::SetItemTooltip("The average local ionization energy of the QM region on the surface: the orbital energies of its\n"
-                              "occupied orbitals, weighted by how much each contributes to the electron density there,\n"
-                              "sum n |e| |phi|^2 / sum n |phi|^2. Lowest (red) where the least tightly held electrons are - the\n"
-                              "sites an electrophile or a radical attacks - and never below the HOMO's |e|. Meant for an\n"
-                              "isodensity surface (0.001-0.002 au). Kohn-Sham orbital energies give lower values than Hartree-Fock.");
-    } else if (es.field_kind == SurfaceFieldKind::LocalElectronAttachmentEnergy) {
-        ImGui::SetItemTooltip("The local electron attachment energy of the QM region on the surface: the energies of its virtual\n"
-                              "orbitals below zero, the ones that bind an added electron, weighted by their densities against the\n"
-                              "electron density. Never positive; lowest where a nucleophile attacks or a halogen bond forms (the\n"
-                              "sigma hole). Defined for hybrid DFT orbitals and read on the 0.004 au isodensity surface; it depends\n"
-                              "strongly on the method and basis, and is 0 everywhere with Hartree-Fock virtuals.");
-    } else if (es.field_kind == SurfaceFieldKind::DensityScaleLength) {
-        ImGui::SetItemTooltip((const char*)u8"The density scale length ρ/|∇ρ| of the QM region's ground state density on the surface: the\n"
-                              u8"distance over which the density changes by a factor e. On an isodensity surface it is how far the\n"
-                              u8"surface moves along its normal per relative change of the density (dρ/ρ moves it by ρ/|∇ρ| dρ/ρ):\n"
-                              u8"long where the boundary of the electron cloud is soft, short where it is stiff, as when the density\n"
-                              u8"is compressed under pressure (GOSTSHYP). About 0.3-1 bohr on the 0.001 au surface.");
     }
 
     // The colours are applied per pixel as the surface is shaded, so a change to the scale needs
@@ -4050,6 +4096,15 @@ bool draw_representation_geometry(ApplicationState* state, Representation& rep) 
     return update_rep;
 }
 
+// An attribute's description as a tooltip, wrapped (a publisher's descriptions are a paragraph each)
+static void attribute_description_tooltip(const md_attribute_t* a) {
+    if (!a || !a->description.len || !ImGui::BeginTooltip()) return;
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40.0f);
+    ImGui::TextUnformatted(a->description.ptr, a->description.ptr + a->description.len);
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
 // The name of an attribute as the controls show it: its label, else its leaf
 static md_str_t glyph_attribute_name(const md_attribute_t* a) {
     return a->label.len ? a->label : md_attribute_leaf(a);
@@ -4076,7 +4131,7 @@ static bool glyph_quantity_combo(const char* id, md_attribute_id_t* q, const md_
             char label[160];
             snprintf(label, sizeof(label), "%.*s##%u", (int)nm.len, nm.ptr, (unsigned)i);
             if (ImGui::Selectable(label, ids[i] == *q)) { *q = ids[i]; changed = true; }
-            if (a->description.len && ImGui::IsItemHovered()) ImGui::SetTooltip("%.*s", (int)a->description.len, a->description.ptr);
+            if (a->description.len && ImGui::IsItemHovered()) attribute_description_tooltip(a);
         }
         ImGui::EndCombo();
     }
@@ -4202,9 +4257,99 @@ static bool draw_representation_glyphs(Representation& rep, const md_system_t& s
             snprintf(tip, sizeof(tip), "%.*s", (int)a->path.len, a->path.ptr);
             prop::row(row, a->description.len ? nullptr : tip);
             ImGui::Text(unit[0] ? "%.4g %s" : "%.4g", v * f, unit);
-            if (a->description.len && ImGui::IsItemHovered()) ImGui::SetTooltip("%.*s", (int)a->description.len, a->description.ptr);
+            if (a->description.len && ImGui::IsItemHovered()) attribute_description_tooltip(a);
         }
         if (open) prop::section_end();
+    }
+    return update_rep;
+}
+
+// A VdW Surface's own properties: the spheres' radii, and what colours it (the atoms', or a quantity of the points on
+// it, smoothed over the surface). Returns whether it needs updating.
+static bool draw_representation_vdw_surface(ApplicationState* state, Representation& rep) {
+    bool update_rep = false;
+    const md_system_t& sys = state->mold.sys;
+    VdwSurfaceRepresentation& v = rep.vdw;
+    md_attribute_id_t sets[16];
+    const size_t num_sets = MD_MIN(vdw_surface_radii_sets(sets, MD_COUNTOF(sets), sys), MD_COUNTOF(sets));
+    if (prop::section("Surface")) {
+        // The radii to choose only where there is a cavity (or a workspace kept one the system does not have)
+        if (num_sets > 0 || v.radii != MD_ATTRIBUTE_INVALID) {
+            prop::row("radii", "Van der Waals: each atom's van der Waals radius times the scale (Scale 1: the van der Waals surface).\n"
+                               "A cavity's: the spheres a solvation model put about the QM atoms, as its tesserae lie (GOSTSHYP,\n"
+                               "C-PCM: their van der Waals radii scaled up, by 1.2 unless the run said otherwise). Only the QM atoms have one.");
+            {
+                const size_t n = num_sets;
+                const md_attribute_t* cur = v.radii != MD_ATTRIBUTE_INVALID ? md_attributes_get(&sys.attributes, v.radii) : nullptr;
+                char preview[160];
+                if (cur) snprintf(preview, sizeof(preview), "%.*s", (int)md_attribute_group(cur).len, md_attribute_group(cur).ptr);
+                else snprintf(preview, sizeof(preview), "Van der Waals");
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::BeginCombo("##vdw_radii", preview)) {
+                    if (ImGui::Selectable("Van der Waals", !cur)) { v.radii = MD_ATTRIBUTE_INVALID; update_rep = true; }
+                    for (size_t i = 0; i < n; ++i) {
+                        const md_attribute_t* a = md_attributes_get(&sys.attributes, sets[i]);
+                        const md_str_t grp = md_attribute_group(a);
+                        char label[176];
+                        snprintf(label, sizeof(label), "%.*s##%u", (int)grp.len, grp.ptr, (unsigned)i);
+                        if (ImGui::Selectable(label, sets[i] == v.radii)) { vdw_surface_select_cavity(&v, sys, sets[i]); update_rep = true; }
+                        if (a->description.len && ImGui::IsItemHovered()) attribute_description_tooltip(a);
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+        }
+        if (v.radii == MD_ATTRIBUTE_INVALID) {
+            prop::row("scale", "Of the van der Waals radii");
+            update_rep |= ImGui::SliderFloat("##vdw_scale", &v.scale, 0.5f, 2.5f, "%.2f x", ImGuiSliderFlags_AlwaysClamp);
+        }
+        prop::section_end();
+    }
+    if (prop::section("Color")) {
+        prop::row("by", "Atoms: the atoms' colours, as the colouring below gives them.\n"
+                        "A quantity of the points on the surface (a cavity's tesserae): its values there, under each point's own\n"
+                        "Gaussian as the solvation model smears it. Totals per point (a tessera's energy, its area) are not offered:\n"
+                        "on a surface their pattern would be that of the points' sizes.");
+        {
+            md_attribute_id_t q[256];
+            const size_t n = MD_MIN(vdw_surface_quantities(q, MD_COUNTOF(q), sys), MD_COUNTOF(q));
+            const md_attribute_t* cur = v.quantity != MD_ATTRIBUTE_INVALID ? md_attributes_get(&sys.attributes, v.quantity) : nullptr;
+            char preview[160];
+            if (cur) { const md_str_t nm = glyph_attribute_name(cur); snprintf(preview, sizeof(preview), "%.*s", (int)nm.len, nm.ptr); }
+            else snprintf(preview, sizeof(preview), "Atoms");
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::BeginCombo("##vdw_color", preview)) {
+                if (ImGui::Selectable("Atoms", !cur)) { vdw_surface_select_quantity(&v, sys, MD_ATTRIBUTE_INVALID); update_rep = true; }
+                for (size_t i = 0; i < n; ++i) {
+                    const md_attribute_t* a = md_attributes_get(&sys.attributes, q[i]);
+                    const md_str_t nm = glyph_attribute_name(a);
+                    char label[176];
+                    snprintf(label, sizeof(label), "%.*s##%u", (int)nm.len, nm.ptr, (unsigned)i);
+                    if (ImGui::Selectable(label, q[i] == v.quantity)) { vdw_surface_select_quantity(&v, sys, q[i]); update_rep = true; }
+                    if (a->description.len && ImGui::IsItemHovered()) attribute_description_tooltip(a);
+                }
+                ImGui::EndCombo();
+            }
+            if (cur && cur->description.len && ImGui::IsItemHovered()) attribute_description_tooltip(cur);
+        }
+        if (const md_attribute_t* a = v.quantity != MD_ATTRIBUTE_INVALID ? md_attributes_get(&sys.attributes, v.quantity) : nullptr) {
+            char unit[64];
+            const bool display = glyphs_unit_print(unit, sizeof(unit), nullptr, a->unit);
+            if (!display && unit[0]) {
+                prop::row("unit");
+                ImGui::TextUnformatted(unit);
+            }
+            prop::row("smoothing", "Experimental. The values diffused over the surface, along the points next to each other, for this\n"
+                                   "diffusion length (the width of the heat kernel). What adds up over the surface is kept: the integral\n"
+                                   "of a density (the GOSTSHYP energy of its energy per area) is the same however smooth. 0: as they are.");
+            update_rep |= ImGui::SliderFloat("##vdw_smoothing", &v.smoothing, 0.0f, 5.0f, v.smoothing > 0.0f ? "%.2f Å" : "none", ImGuiSliderFlags_AlwaysClamp);
+            update_rep |= color_scale_draw_controls(&v.color_scale, vdw_surface_span(v), display ? a->unit : md_unit_none(), "surface", "Over the points on the surface: the 1st to 99th percentile");
+            // Drawn per pixel, like the colours: nothing to re-evaluate
+            color_scale_draw_isoline_controls(&v.isolines, v.color_scale, display ? a->unit : md_unit_none());
+        } else {
+            update_rep |= draw_representation_coloring(state, rep);
+        }
+        prop::section_end();
     }
     return update_rep;
 }
@@ -4231,6 +4376,11 @@ bool draw_representation_type(ApplicationState* state, Representation& rep, bool
                 }
                 if (rep.type == RepresentationType::Glyphs && !glyphs_is_point_set(state->mold.sys, rep.glyphs.points)) {
                     glyphs_select(&rep.glyphs, state->mold.sys, MD_ATTRIBUTE_INVALID);
+                }
+                if (rep.type == RepresentationType::VdwSurface && rep.vdw.radii == MD_ATTRIBUTE_INVALID) {
+                    // a cavity's, where the system has one
+                    md_attribute_id_t c;
+                    if (vdw_surface_radii_sets(&c, 1, state->mold.sys) > 0) vdw_surface_select_cavity(&rep.vdw, state->mold.sys, c);
                 }
                 update_rep = true;
             }
@@ -4398,6 +4548,9 @@ static bool draw_representation_properties(ApplicationState* state, Representati
         break;
     case RepresentationType::Glyphs:
         update_rep |= draw_representation_glyphs(rep, state->mold.sys);
+        break;
+    case RepresentationType::VdwSurface:
+        update_rep |= draw_representation_vdw_surface(state, rep);
         break;
     default: {
         const bool one_row = representation_geometry_is_one_row(rep);
@@ -4713,6 +4866,7 @@ void draw_representation_legends(ApplicationState& state) {
         Representation& rep = state.representation.reps[i];
         // The value under the cursor of a legend is of this frame only: none unless its legend is drawn and hovered
         rep.electronic_structure.field_isolines.hover = false;
+        rep.vdw.isolines.hover = false;
         if (!representation_shown(state, rep)) continue;
 
         if (rep.type == RepresentationType::ElectronicStructure) {
@@ -4720,7 +4874,7 @@ void draw_representation_legends(ApplicationState& state) {
             const bool has_field = es_mesh_mode(&state, es) ? electronic_structure_mesh_field_span(es).valid : es.field_vol.tex_id != 0;
             const bool colored = es.display == ElectronicStructureDisplay::Isosurface && es.coloring == SurfaceColoring::Field;
             if (colored && es.field_map.show_legend && has_field) {
-                color_scale_draw_legend(es.field_map, surface_field_kind_info(es.field_kind).unit, surface_field_kind_info(es.field_kind).label, rep.name, (int)rep.node.id, slot++, &es.field_isolines);
+                color_scale_draw_legend(&es.field_map, surface_field_kind_info(es.field_kind).unit, surface_field_kind_info(es.field_kind).label, rep.name, (int)rep.node.id, slot++, &es.field_isolines);
                 continue;
             }
         }
@@ -4733,7 +4887,21 @@ void draw_representation_legends(ApplicationState& state) {
                 char label[160];
                 if (!display && unit[0]) snprintf(label, sizeof(label), "%.*s (%s)", (int)nm.len, nm.ptr, unit);
                 else snprintf(label, sizeof(label), "%.*s", (int)nm.len, nm.ptr);
-                color_scale_draw_legend(rep.glyphs.scale, display ? a->unit : md_unit_none(), label, rep.name, (int)rep.node.id, slot++);
+                color_scale_draw_legend(&rep.glyphs.scale, display ? a->unit : md_unit_none(), label, rep.name, (int)rep.node.id, slot++);
+            }
+            continue;
+        }
+
+        if (rep.type == RepresentationType::VdwSurface && rep.vdw.quantity != MD_ATTRIBUTE_INVALID) {
+            const md_attribute_t* a = md_attributes_get(&state.mold.sys.attributes, rep.vdw.quantity);
+            if (a && rep.type_is_valid && rep.vdw.color_scale.show_legend && vdw_surface_span(rep.vdw).valid) {
+                const md_str_t nm = glyph_attribute_name(a);
+                char unit[64];
+                const bool display = glyphs_unit_print(unit, sizeof(unit), nullptr, a->unit);
+                char label[160];
+                if (!display && unit[0]) snprintf(label, sizeof(label), "%.*s (%s)", (int)nm.len, nm.ptr, unit);
+                else snprintf(label, sizeof(label), "%.*s", (int)nm.len, nm.ptr);
+                color_scale_draw_legend(&rep.vdw.color_scale, display ? a->unit : md_unit_none(), label, rep.name, (int)rep.node.id, slot++, &rep.vdw.isolines);
             }
             continue;
         }
@@ -4743,7 +4911,7 @@ void draw_representation_legends(ApplicationState& state) {
             if (!attr) continue;
             char label[128];
             atom_attribute_legend_label(label, sizeof(label), attr, rep.atom_attribute.variant_idx);
-            color_scale_draw_legend(rep.atom_attribute.scale, attr->unit, label, rep.name, (int)rep.node.id, slot++);
+            color_scale_draw_legend(&rep.atom_attribute.scale, attr->unit, label, rep.name, (int)rep.node.id, slot++);
         }
     }
 }

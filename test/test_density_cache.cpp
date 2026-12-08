@@ -143,7 +143,8 @@ UTEST(density_cache, preload_builds_the_tiles_on_the_pool) {
 
 // An excited state's densities: tiles of the state's factors (md_qm_density_factors, sliced by the state), an entry of
 // their own beside the SCF densities'. (The test files hold one state each: that the DENSITY_CACHE_MAX_SLICED last
-// used are kept is not tried here.)
+// used are kept is not tried here.) The states come from a VeloxChem file, whose reader needs HDF5 (VIAMD_ENABLE_QM).
+#if MD_HDF5
 UTEST(density_cache, excited_state_tiles_are_of_the_states_factors) {
     density_test_task_system();
     const md_str_t file = MD_STR_LIT(VIAMD_TEST_DATA_DIR "/vlx/h2o.h5");
@@ -212,3 +213,4 @@ UTEST(density_cache, excited_state_tiles_are_of_the_states_factors) {
     md_system_state_free(&state);
     md_system_free(&sys);
 }
+#endif

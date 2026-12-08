@@ -554,6 +554,7 @@ static void draw_ops_timed(md_gl_draw_args_t args, const md_gl_draw_op_t* ops, s
 }
 
 static void draw_representations_opaque(ApplicationState* state);
+static float isoline_px_per_point(const ApplicationState* state);
 // The marks of the selected and highlighted atoms into the marks target (gbuffer_marks_begin), unjittered
 static void draw_representations_marks(ApplicationState* state);
 static void draw_glyph_marks(ApplicationState* state);
@@ -2025,13 +2026,17 @@ static void draw_main_menu(ApplicationState* data) {
                         size_t n = 0;
                         for (size_t g = assemblies.group_offset[asm_idx]; g < assemblies.group_offset[asm_idx + 1]; ++g) {
                             const AssemblyGroup group = assembly_group(assemblies, g);
+                            // The strands, each once whatever its segments
                             size_t polymers = 0;
+                            int32_t last_strand = -1;
                             for (const md_instance_idx_t* k = group.inst; k < group.inst_end; ++k) {
                                 const md_urange_t res = md_system_instance_residue_range(&sys, (size_t)*k);
                                 for (uint32_t r = res.beg; r < res.end;) {
                                     const md_part_idx_t part = md_system_part_find_by_residue_idx(&sys, r);
                                     if (part < 0) break;
-                                    polymers += md_part_kind_is_polymer(md_system_part_kind(&sys, (size_t)part)) ? 1 : 0;
+                                    const int32_t strand = md_system_part_strand(&sys, (size_t)part);
+                                    if (strand >= 0 && strand != last_strand) polymers += 1;
+                                    if (strand >= 0) last_strand = strand;
                                     r = md_system_part_residue_range(&sys, (size_t)part).end;
                                 }
                             }
@@ -2351,7 +2356,7 @@ static void draw_main_menu(ApplicationState* data) {
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SetItemTooltip("What a click or a dragged region in the viewport selects: single atoms,\nwhole fragments (a ring system, a functional group, a backbone, an alkyl chain), whole residues,\nwhole parts (a covalent piece of a molecule: a strand of a polymer with its caps, a glycan, a ligand),\nwhole chains (all that the file gives the chain id, or the molecule where it gives none),\nor whole molecules (atoms joined by bonds, with their residues and polymer chains)");
+            ImGui::SetItemTooltip("What a click or a dragged region in the viewport selects: single atoms,\nwhole fragments (a ring system, a functional group, a backbone, an alkyl chain), whole residues,\nwhole parts (a covalent piece of a molecule: a strand of a polymer with its caps, a glycan, a ligand),\nor whole molecules (atoms joined by bonds, with their residues and polymer chains)");
             size_t num_selected_atoms = md_bitmask_count(&data->selection.selection_mask);
             if (ImGui::MenuItem("Invert")) {
                 md_bitmask_invert_range(&data->selection.selection_mask, 0, data->mold.sys.atom.count);
@@ -8158,6 +8163,13 @@ static void draw_representations_opaque(ApplicationState* state) {
             glyphs_draw(rep.glyphs, state->view.param, range->beg);
         }
     }
+
+    // The VdW surfaces, ray cast sphere by sphere, picking as the atoms (updated where the picking is reserved)
+    for (size_t i = 0; i < num_representations; ++i) {
+        const Representation& rep = state->representation.reps[i];
+        if (rep.type != RepresentationType::VdwSurface || !representation_shown(*state, rep) || !rep.type_is_valid) continue;
+        vdw_surface_draw(rep.vdw, state->view.param, state->gbuffer, state->picking_range_atom.beg, color_scale_isoline_desc(rep.vdw.isolines, isoline_px_per_point(state)));
+    }
 }
 
 // The glyph hovered, into the marks of the highlight
@@ -8235,6 +8247,10 @@ static uint64_t opaque_scene_hash(const ApplicationState* state) {
         }
         if (rep.type == RepresentationType::Glyphs) {
             const uint64_t c = glyphs_hash(rep.glyphs);
+            h = md_hash64(&c, sizeof(c), h);
+        }
+        if (rep.type == RepresentationType::VdwSurface) {
+            const uint64_t c = vdw_surface_hash(rep.vdw);
             h = md_hash64(&c, sizeof(c), h);
         }
         if (rep.type == RepresentationType::DipoleMoment) {

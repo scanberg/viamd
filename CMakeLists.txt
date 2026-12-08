@@ -178,6 +178,7 @@ set(SRC_FILES
     src/field.cpp
     src/attribute_access.cpp
     src/glyphs.cpp
+    src/vdw_surface.cpp
     src/qm_placement.cpp
     src/event.cpp
     src/file_list.cpp
@@ -205,6 +206,8 @@ set(SRC_FILES
     src/script_suggestions.cpp
     src/script_suggestions_vial.cpp
     src/serialization_utils.cpp
+    src/system_labels.h
+    src/system_labels.cpp
     src/task_system.cpp
     src/timeline_periods.cpp
     src/timeline_periods_ui.cpp
@@ -336,6 +339,9 @@ set(SHADER_FILES
     src/shaders/shadows/screen_space.frag
     src/shaders/glyphs/point_glyph.vert
     src/shaders/glyphs/point_glyph.frag
+    src/shaders/vdw/vdw_surface.vert
+    src/shaders/vdw/vdw_surface.frag
+    src/shaders/vdw/vdw_shade.frag
 )
 
 # Bake shaders into a single header file

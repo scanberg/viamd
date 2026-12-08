@@ -102,12 +102,13 @@ enum class SurfaceFieldKind {
     // gradient: on the CPU by md_gto_iso in double, on the GPU by md_gto_iso_gpu_evaluate_launch's gradients.
     DensityScaleLength,
 
-    // The GOSTSHYP wall of a run under pressure (gostshyp.h): the potential of its Gaussians, V1 = sum_j p_j g_j,
-    // whose expectation value is the wall's energy; and the potential the electrons feel, the Fock operator's
-    // V1 - V2, sum_j p_j g_j (1 + 2 zeta_j lambda_j n_j.(r - c_j)). Hartree. Analytic sums of the tesserae's
-    // Gaussians, placed rigidly on the QM atoms as they are; zero beyond the cavity's reach.
-    GostshypWallPotential,
-    GostshypEffectivePotential,
+    // The GOSTSHYP cavity of a run under pressure (gostshyp.h, in the paper's terms): the model potential
+    // sum_j G_j = sum_j p_j G~_j, whose expectation value is the GOSTSHYP energy; and the Fock contribution V^GOST, the
+    // potential the electrons feel, sum_j p_j G~_j (1 + 2 omega_j lambda_j n_j.(r - r_j)). Hartree. Analytic sums of the
+    // tesserae's Gaussians, placed rigidly on the QM atoms as they are; zero beyond the cavity's reach. (The names of
+    // the values are older than the terms, and workspaces store them.)
+    GostshypWallPotential,          // the model potential
+    GostshypEffectivePotential,     // the Fock contribution
 
     // rho(r) V1(r): where the energy of the GOSTSHYP wall is, integrating to it. Hartree / bohr^3. The total density as
     // the scale length's, evaluated only where the wall reaches: zero elsewhere.
@@ -123,6 +124,14 @@ enum class SurfaceFieldKind {
     // GPU by its own kernel (viamd.cpp); this is what colours a surface, and the volume without that kernel.
     ElectronLocalization,
     LocalizedOrbitalLocator,
+
+    // The potential of the C-PCM surface charges of a run in a continuum solvent: the reaction field of the polarized
+    // solvent, phi(r) = sum_j q_j erf(zeta_j |r - r_j|) / |r - r_j|, each tessera's charge a Gaussian of exponent zeta_j^2
+    // (md_vlx publishes them, vlx/scf/cpcm/tessera/*), placed rigidly on the QM atoms as they are. What the molecule's
+    // electrons feel of the solvent (their energy in it -phi), mapped onto an isodensity surface as the electrostatic
+    // potential is, in its units; inside the cavity smooth and of the sign opposite to the molecule's own potential
+    // where that is strongest. Evaluated as the ESP is, by md_gto_int: exact, on the GPU where there is one.
+    CpcmPotential,
     Count
 };
 

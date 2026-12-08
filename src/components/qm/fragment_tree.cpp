@@ -6,6 +6,9 @@
 #include <core/md_allocator.h>
 #include <core/md_array.h>
 #include <core/md_common.h>
+#include <core/md_writer.h>
+
+#include <system_labels.h>
 
 #include <algorithm>
 #include <stdio.h>
@@ -85,21 +88,12 @@ void hill_formula(char* buf, size_t cap, const md_system_t* sys, const int32_t* 
     }
 }
 
-// "ALA 42", or "ALA 42 (chain B)" where the chain says which: in a molecule of several chains, where the numbers repeat
-void residue_label(char* buf, size_t cap, const md_system_t* sys, int32_t r, bool with_chain = false) {
-    const md_str_t rn = md_system_residue_name(sys, (size_t)r);
-    const int seq = (int)md_system_residue_seq_id(sys, (size_t)r);
-    const int64_t chain = with_chain ? (int64_t)md_system_chain_find_by_residue_idx(sys, (size_t)r) : -1;
-    if (chain >= 0) {
-        const md_str_t id = md_system_chain_id(sys, (size_t)chain);
-        snprintf(buf, cap, "%.*s %d (chain %.*s)", (int)rn.len, rn.ptr, seq, (int)id.len, id.ptr);
-    } else {
-        snprintf(buf, cap, "%.*s %d", (int)rn.len, rn.ptr, seq);
-    }
-}
-
-int64_t residue_chain(const md_system_t* sys, int32_t r) {
-    return (int64_t)md_system_chain_find_by_residue_idx(sys, (size_t)r);
+// "ALA 42 · chain B", as every tooltip and table names a residue (system_labels.h); one residue, or the first two of a
+// fragment: "ALA 3 / ALA 4 · chain A"
+void residue_label(char* buf, size_t cap, const md_system_t* sys, int32_t r, int32_t r1 = -1) {
+    md_buf_writer_t bw = md_buf_writer_create(buf, cap);
+    label_residue_pair(&bw.w, *sys, r, r1);
+    md_buf_writer_to_str(&bw);
 }
 
 // Numbers the names repeated among the children of one parent, in their order: sorted by name, so a molecule of
@@ -244,10 +238,8 @@ void emit_molecule(Builder& b, size_t m, uint32_t par, const char* name_override
     for (size_t i = 0; i < num_frags; ++i) order[i] = (uint32_t)i;
     std::sort(order, order + num_frags, [fr](uint32_t x, uint32_t y) { return fr[x].key < fr[y].key; });
 
-    // In a molecule of residues a fragment says where it is: "alpha carbon, ALA 3", "peptide, ALA 3 / ALA 4". Of
-    // several chains (joined by a disulfide), the residues say their chain, as their numbers repeat.
-    bool chains = false;
-    for (size_t j = 1; j < num_res && !chains; ++j) chains = residue_chain(sys, residues[j]) != residue_chain(sys, residues[0]);
+    // In a molecule of residues a fragment says where it is: "alpha carbon, ALA 3", "peptide, ALA 3 / ALA 4", with
+    // the chain where the chain ids tell anything apart
 
     md_array(uint32_t) kids = nullptr;
     for (size_t i = 0; i < num_frags; ++i) {
@@ -258,17 +250,11 @@ void emit_molecule(Builder& b, size_t m, uint32_t par, const char* name_override
         if (no == 0) {
             snprintf(nm, sizeof(nm), "%.*s", (int)fn.len, fn.ptr);
         } else {
-            char r0[FRAG_TREE_NAME_CAP];
-            residue_label(r0, sizeof(r0), sys, x.res[0], chains);
-            if (no == 1) {
-                snprintf(nm, sizeof(nm), "%.*s, %s", (int)fn.len, fn.ptr, r0);
-            } else {
-                char r1[FRAG_TREE_NAME_CAP];
-                residue_label(r1, sizeof(r1), sys, x.res[1], chains && residue_chain(sys, x.res[1]) != residue_chain(sys, x.res[0]));
-                char tmp[3 * FRAG_TREE_NAME_CAP];
-                snprintf(tmp, sizeof(tmp), "%.*s, %s / %s%s", (int)fn.len, fn.ptr, r0, r1, no > 2 ? " / ..." : "");
-                snprintf(nm, sizeof(nm), "%s", tmp);
-            }
+            char res[2 * FRAG_TREE_NAME_CAP];
+            residue_label(res, sizeof(res), sys, x.res[0], no > 1 ? x.res[1] : -1);
+            char tmp[3 * FRAG_TREE_NAME_CAP];
+            snprintf(tmp, sizeof(tmp), "%.*s, %s%s", (int)fn.len, fn.ptr, res, no > 2 ? " / ..." : "");
+            snprintf(nm, sizeof(nm), "%s", tmp);
         }
         const uint32_t leaf = b.push(mnode, FRAG_TREE_FRAGMENT, md_system_fragment_kind(sys, f), nm);
         md_array_push(kids, leaf, b.temp);
