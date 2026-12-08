@@ -439,6 +439,7 @@ struct Bench {
     float       small_px = 3.0f;           // the compute raster's elements: up to this many pixels across
     float       lod_px = 0.0f;             // md_render_bridge_lod
     int         vis_keep = 8;              // md_render_bridge_vis_keep
+    bool        gpu_times = true;          // a GPU time per operation: on Metal each a submission of its own, which costs
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
@@ -853,7 +854,7 @@ int main(int argc, char** argv) {
     while (!state.app.window.should_close) {
         // The frame for the profiler, in sections: the start (events, ImGui's new frame, files, components' frame
         // ticks), the windows, the main viewport's input, the update of the state, its upload, the rendering
-        profiler::set_gpu(bench.on || (state.show_profiler_window && profiler_gpu_timing));
+        profiler::set_gpu(bench.on ? bench.gpu_times : state.show_profiler_window && profiler_gpu_timing);
         if (bench.on) {
             md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.small_px);
             md_render_bridge_lod(&state, bench.lod_px);
@@ -5542,7 +5543,7 @@ static void profiler_export_csv(const ApplicationState* state, md_str_t path) {
 static void bench_usage() {
     fprintf(stderr,
         "viamd --bench <workspace.via> [options]\n"
-        "  Draws the workspace, once loaded, for --warmup frames, then --frames more with the GPU timed, writes the\n"
+        "  Draws the workspace, once loaded, for --warmup frames, then --frames more (the GPU timed), writes the\n"
         "  profiler's times as CSV and exits (0; 1 if it could not load in time, 2 on bad arguments).\n"
         "  --csv <path>             where the CSV goes (bench.csv)\n"
         "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
@@ -5554,6 +5555,8 @@ static void bench_usage() {
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --lod-px <px>            spacefill's level of detail where atoms would be under this many pixels (0: off)\n"
         "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 8)\n"
+        "  --gpu-times on|off       each operation's GPU time (on); off: the frame's times alone, as a user sees it (on\n"
+        "                           Metal each timed operation is a command buffer of its own, which slows the frame)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
         "                           the visuals (viamd's defaults)\n");
 }
@@ -5587,6 +5590,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
         else if (strcmp(a, "--small-px") == 0)       { ok = ok && sscanf(v, "%f", &b->small_px) == 1 && b->small_px > 0.0f; }
+        else if (strcmp(a, "--gpu-times") == 0)      { ok = ok && bench_on_off(v, &x); b->gpu_times = x != 0; }
         else if (strcmp(a, "--ao") == 0) {
             ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);
             if (ok) b->ao = strcmp(v, "off") == 0 ? 0 : strcmp(v, "performance") == 0 ? 1 : 2;
@@ -5704,7 +5708,8 @@ static void draw_profiler_window(ApplicationState* data) {
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::Checkbox("GPU times", &profiler_gpu_timing);
-        ImGui::SetItemTooltip("A GPU timestamp after each kernel and render pass, while this window is open");
+        ImGui::SetItemTooltip("A GPU timestamp after each kernel and render pass, while this window is open (on Metal each "
+                              "timed operation is a command buffer of its own, which slows the frame: off for its true rate)");
 
         // md_render's switches, for measuring; what its latest raster did, and what the driver says of the kernels
         if (ImGui::CollapsingHeader("Renderer")) {
