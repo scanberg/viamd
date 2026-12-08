@@ -147,6 +147,7 @@ struct MdRenderBridge {
     float     dbg_small_px  = 3.0f;
     float     lod_atom_px   = 0.0f;         // md_render_bridge_lod
     int       vis_keep      = 8;            // md_render_bridge_vis_keep
+    uint32_t  probe         = 0;            // md_render_bridge_probe
     bool      dbg_compute = true;
     md_render_stats_t stats = {};
     bool      has_stats = false;
@@ -1911,9 +1912,17 @@ void md_render_bridge_vis_keep(ApplicationState* state, int rasters) {
     md_render_debug_visible_keep((uint32_t)rasters);
 }
 
+void md_render_bridge_probe(ApplicationState* state, uint32_t probe) {
+    MdRenderBridge* b = state->md_render_bridge;
+    if (!b || probe == b->probe) return;
+    b->probe = probe;
+    md_render_debug_raster_probe(probe);
+}
+
 void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t* w, bool raster, bool kernels) {
     const MdRenderBridge* b = state->md_render_bridge;
     if (!b || !b->ok) return;
+    if (raster && b->probe) md_str_writer_fmt(w, "md_render: PROBE %u (md_render_debug_raster_probe): wrong pictures, for timing\n", b->probe);
     if (raster) {
         if (b->dbg_compute) md_str_writer_fmt(w, "md_render: occlusion %s (visible set keep %d), compute raster up to %.1f px\n",
                                               b->dbg_occlusion ? "on" : "off", b->vis_keep, b->dbg_small_px);

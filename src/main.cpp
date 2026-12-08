@@ -439,6 +439,7 @@ struct Bench {
     float       small_px = 3.0f;           // the compute raster's elements: up to this many pixels across
     float       lod_px = 0.0f;             // md_render_bridge_lod
     int         vis_keep = 8;              // md_render_bridge_vis_keep
+    uint32_t    probe = 0;                 // md_render_bridge_probe: wrong pictures
     bool        gpu_times = true;          // a GPU time per operation: on Metal each a submission of its own, which costs
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
@@ -859,6 +860,7 @@ int main(int argc, char** argv) {
             md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.small_px);
             md_render_bridge_lod(&state, bench.lod_px);
             md_render_bridge_vis_keep(&state, bench.vis_keep);
+            md_render_bridge_probe(&state, bench.probe);
         }
         profiler::frame_begin();
         PUSH_GPU_SECTION("Start");
@@ -5555,6 +5557,8 @@ static void bench_usage() {
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --lod-px <px>            spacefill's level of detail where atoms would be under this many pixels (0: off)\n"
         "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 8)\n"
+        "  --probe <bits>           parts of md_render's raster left out, for timing them: wrong pictures (or'ed: 2 the compute\n"
+        "                           raster draws no pixels, 4 writes none, 8 raster_clusters skips phase 2; md_render_debug.h)\n"
         "  --gpu-times on|off       each operation's GPU time (on); off: the frame's times alone, as a user sees it (on\n"
         "                           Metal each timed operation is a command buffer of its own, which slows the frame)\n"
         "  --ao off|performance|quality, --shadows on|off, --taa on|off, --motion-blur on|off, --sharpen on|off\n"
@@ -5590,6 +5594,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
         else if (strcmp(a, "--small-px") == 0)       { ok = ok && sscanf(v, "%f", &b->small_px) == 1 && b->small_px > 0.0f; }
+        else if (strcmp(a, "--probe") == 0)          { ok = ok && sscanf(v, "%u", &b->probe) == 1; }
         else if (strcmp(a, "--gpu-times") == 0)      { ok = ok && bench_on_off(v, &x); b->gpu_times = x != 0; }
         else if (strcmp(a, "--ao") == 0) {
             ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);

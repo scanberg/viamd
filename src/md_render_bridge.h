@@ -85,6 +85,8 @@ void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool comput
 void md_render_bridge_lod(ApplicationState* state, float atom_px);
 // Rasters md_render's visible set keeps what it no longer sees (md_render_debug_visible_keep; 1..14, 8)
 void md_render_bridge_vis_keep(ApplicationState* state, int rasters);
+// md_render_debug_raster_probe: parts of md_render's raster left out, wrong pictures, for timing what they cost (0: none)
+void md_render_bridge_probe(ApplicationState* state, uint32_t probe);
 // A line each into w: with raster, the switches and what md_render's latest completed raster of the main view did with
 // the elements; with kernels, what the driver reports of each kernel and raster pipeline of md_render, md_compose and
 // md_post (registers, ...: where it reports anything, as it names them)
