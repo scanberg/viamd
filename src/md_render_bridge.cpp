@@ -634,6 +634,9 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
             const float end = b->lod_atom_px / (2.0f * 1.7f * MD_MAX(mr->params.spacefill.radius_scale, 1e-3f));
             mr->params.spacefill.residues[0] = 1.5f * end;
             mr->params.spacefill.residues[1] = end;
+            // A residue's sphere (about 2 atoms across) as small as the atoms were at the end: the groups' (8 residues)
+            mr->params.spacefill.groups[0] = 0.75f * end;
+            mr->params.spacefill.groups[1] = 0.5f * end;
         }
         return true;
     case RepresentationType::Licorice:
