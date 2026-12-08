@@ -442,6 +442,7 @@ struct Bench {
     uint32_t    probe = 0;                 // md_render_bridge_probe: wrong pictures
     bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
+    float       zoom = 1.0f;               // the view this much nearer its pivot, once loaded
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
     int         taa = -1;
@@ -5549,6 +5550,7 @@ static void bench_usage() {
         "  Draws the workspace, once loaded, for --warmup frames, then --frames more (the GPU timed), writes the\n"
         "  profiler's times as CSV and exits (0; 1 if it could not load in time, 2 on bad arguments).\n"
         "  --csv <path>             where the CSV goes (bench.csv)\n"
+        "  --zoom <factor>          the view this much nearer its pivot once loaded (1)\n"
         "  --screenshot <path>      after the measurement, the view stopped: the image once settled, without the GUI\n"
         "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
         "  --warmup <n>             frames before the measurement (200)\n"
@@ -5593,6 +5595,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--timeout") == 0)        { ok = ok && sscanf(v, "%lf", &b->timeout_s) == 1; }
         else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
         else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
+        else if (strcmp(a, "--zoom") == 0)           { ok = ok && sscanf(v, "%f", &b->zoom) == 1 && b->zoom > 0.0f; }
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
@@ -5656,6 +5659,12 @@ static bool bench_step(ApplicationState* state, Bench* b) {
                     (size_t)state->mold.sys.atom.count);
             b->phase = 1;
             b->count = 0;
+            if (b->zoom != 1.0f) {      // nearer the pivot by the factor (camera_animate catches up while warming up)
+                ViewTransform* t = &state->view.target;
+                const md_float3_t pivot = t->position - t->orientation * md_float3_set(0, 0, t->distance);
+                t->distance /= b->zoom;
+                t->position  = pivot + t->orientation * md_float3_set(0, 0, t->distance);
+            }
         } else if (md_tick_to_seconds(md_tick_now() - b->start) > b->timeout_s) {
             fprintf(stderr, "viamd --bench: '%s' did not load within %.0f s\n", b->workspace, b->timeout_s);
             exit(1);
