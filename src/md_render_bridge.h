@@ -78,8 +78,8 @@ bool md_render_bridge_read_image(ApplicationState* state, uint32_t* rgba, uint32
 // md_render's switches (md_render_debug.h) for measuring: occlusion culling on or off; the compute raster on or off, and
 // the size up to which it takes elements (pixels across; the rest the hardware raster's). The main view rasterises
 // again when they change.
-// pixel_ages: the visible set keeps spheres and capsules by the pixels they won (off: while the pyramid finds them visible)
-void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, float small_px, bool pixel_ages);
+// winners_first: phase 1's compute raster draws the last raster's winners first, then the rest of the visible set
+void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool compute_raster, float small_px, bool winners_first);
 // Spacefill's far level of detail (md_render_mol's residues): where its atoms would be fewer than atom_px pixels across
 // (an atom of 1.7 A at the representation's scale), each residue a sphere of their volume instead, handing over residue
 // by residue as they shrink from 1.5 atom_px to atom_px. 0: atoms throughout.
