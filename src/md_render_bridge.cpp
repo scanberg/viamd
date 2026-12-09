@@ -1,4 +1,6 @@
 #include "md_render_bridge.h"
+#include <vector>
+#include <algorithm>
 
 #include <viamd.h>
 #include <representation.h>
@@ -110,6 +112,36 @@ struct MdRenderBridge {
 
     md_array(BridgeRep)         reps = nullptr;
     md_array(md_render_batch_t) batches = nullptr;
+
+    // PROTOTYPE (VIAMD_REPLICA): every molecule drawn as a rigid replica of the first of its type (its template),
+    // fitted onto it. Each template is a system of its own (md_system_extract), planned, written and updated alone;
+    // the representations emit it once, its batches drawn once per molecule of the type with the molecule's
+    // transform and its atoms' attributes (md_render_batch_t.attr_offset: a molecule is the template's atoms
+    // attr_offset past them, so its atoms must be one run in the same order)
+    struct Replica {
+        bool on = false;
+        struct Tmpl {
+            md_allocator_i*      arena = nullptr;
+            md_system_t          sys = {};
+            md_render_mol_topo_t topo = {};
+            md_gpu_addr_t        dynamic = 0, attr_off = 0;
+            uint32_t             atoms = 0;       // per molecule
+            uint32_t             first = 0;       // its molecules' first transform
+            std::vector<uint32_t> base;           // each molecule's first atom (the template's first)
+            // Its cartoons': the secondary structure of its own molecule (the system's of its segments; that of
+            // the other molecules of its type not shown), and the profiles of it, by cartoon_profile's key
+            std::vector<int32_t> seg;             // the system's segment of each of its, -1 for none
+            md_gpu_addr_t        secondary = 0;
+            uint64_t             secondary_hash = 0;
+            std::vector<std::pair<uint64_t, md_gpu_addr_t>> profiles;
+        };
+        std::vector<Tmpl> t;
+        std::vector<float> xf;                    // column-major 4x4 per molecule, by template
+        bool transpose = false, fitted = false;
+        float cartoon_scale[3] = {};              // the cartoon being emitted's (mol_rep_params), for its profiles
+        double rmsd_sum = 0; size_t rmsd_n = 0;
+        size_t skipped = 0;                       // molecules of no template (not drawn)
+    } rep;
 
     // The shapes (emit_shapes): the points of their capsules, a colour each and a radius scale a capsule, on the GPU
     // and as they were uploaded; the dipole of each arrow, by the arrows' order
@@ -303,6 +335,15 @@ static void free_system(MdRenderBridge* b) {
     for (size_t i = 0; i < md_array_size(b->reps); ++i) free_rep(b->stream, &b->reps[i]);
     md_array_shrink(b->reps, 0);
     free_parts(b);
+    for (auto& t : b->rep.t) {
+        if (t.topo.base) md_gpu_free(b->stream, t.topo.base);
+        if (t.dynamic)   md_gpu_free(b->stream, t.dynamic);
+        if (t.attr_off)  md_gpu_free(b->stream, t.attr_off);
+        if (t.secondary) md_gpu_free(b->stream, t.secondary);
+        for (auto& pf : t.profiles) if (pf.second) md_gpu_free(b->stream, pf.second);
+        if (t.arena)     md_vm_arena_destroy(t.arena);
+    }
+    b->rep = MdRenderBridge::Replica{};
     b->has_topo = false;
     b->topo = {};
     b->dynamic = b->marks = b->secondary = 0;
@@ -332,6 +373,135 @@ static void upload_set(MdRenderBridge* b, md_gpu_addr_t dst, uint32_t count, md_
 }
 
 // The topology of the system shown, made again when it changed
+// PROTOTYPE (VIAMD_REPLICA): the templates, each the first molecule of its type as a system of its own, inferred
+// from its coordinates, planned and written; the molecules of each type, by their first atom
+static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, md_temp_scope_t temp) {
+    MdRenderBridge::Replica& R = b->rep;
+    const size_t nm = md_system_molecule_count(sys), nt = md_system_molecule_type_count(sys);
+    std::vector<int> tmpl_of(nt, -1);
+    for (size_t m = 0; m < nm; ++m) {
+        const int ty = md_system_molecule_type_idx(sys, m);
+        const md_molecule_t mol = md_system_molecule(sys, m);
+        int32_t lo = INT32_MAX, hi = -1;
+        for (size_t i = 0; i < mol.count; ++i) { lo = MD_MIN(lo, mol.atom_idx[i]); hi = MD_MAX(hi, mol.atom_idx[i]); }
+        const bool run = mol.count && (size_t)(hi - lo + 1) == mol.count;
+        if (ty < 0 || !run) { R.skipped++; continue; }
+        if (tmpl_of[ty] < 0) {
+            tmpl_of[ty] = (int)R.t.size();
+            R.t.emplace_back();
+            R.t.back().atoms = (uint32_t)mol.count;
+        }
+        MdRenderBridge::Replica::Tmpl& T = R.t[tmpl_of[ty]];
+        if (mol.count != T.atoms) { R.skipped++; continue; }
+        T.base.push_back((uint32_t)lo);
+    }
+    uint32_t first = 0;
+    for (auto& T : R.t) { T.first = first; first += (uint32_t)T.base.size(); }
+    R.xf.assign((size_t)first * 16, 0.0f);
+    uint64_t topo_bytes = 0, dyn_bytes = 0;
+    for (auto& T : R.t) {
+        std::vector<int32_t> atoms(T.atoms);
+        for (uint32_t i = 0; i < T.atoms; ++i) atoms[i] = (int32_t)(T.base[0] + i);
+        T.arena = md_vm_arena_create(MD_GIGABYTES(1));
+        T.sys.alloc = T.arena;
+        if (!md_system_extract(&T.sys, sys, atoms.data(), atoms.size())) return false;
+        md_system_state_t ts = {};
+        ts.alloc = T.arena;
+        if (!md_system_state_init(&ts, T.atoms)) return false;
+        md_memcpy(ts.xyz, st->xyz + T.base[0], (size_t)T.atoms * sizeof(md_float3_t));
+        ts.unitcell = st->unitcell;
+        if (!md_system_infer(&T.sys, &ts, nullptr)) return false;
+        md_render_mol_plan_t plan = {};
+        if (!md_render_mol_plan(&plan, &T.sys, nullptr, temp)) return false;
+        const md_gpu_addr_t base = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu;
+        if (!base || !md_render_mol_write(b->stream, &T.topo, &plan, base, b->content)) { if (base) md_gpu_free(b->stream, base); return false; }
+        T.dynamic  = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
+        T.attr_off = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.base.size() * 4).gpu;
+        if (!T.dynamic || !T.attr_off) return false;
+        md_gpu_upload(b->stream, T.attr_off, T.base.data(), T.base.size() * 4);
+        topo_bytes += plan.size;
+        dyn_bytes  += T.topo.dynamic_size;
+    }
+    // Each template's segments, the system's of the same CA in its first molecule
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> first;     // (first atom, template), by atom
+        for (size_t t = 0; t < R.t.size(); ++t) first.push_back({R.t[t].base[0], (uint32_t)t});
+        std::sort(first.begin(), first.end());
+        std::vector<std::vector<int32_t>> seg_of_ca(R.t.size());
+        for (size_t t = 0; t < R.t.size(); ++t) seg_of_ca[t].assign(R.t[t].atoms, -1);
+        const md_protein_backbone_data_t& bb = sys->protein_backbone;
+        for (size_t g = 0; g < bb.segment.count; ++g) {
+            const int32_t a = bb.segment.atoms[g].ca;
+            if (a < 0) continue;
+            auto it = std::upper_bound(first.begin(), first.end(), std::make_pair((uint32_t)a, UINT32_MAX));
+            if (it == first.begin()) continue;
+            --it;
+            const uint32_t t = it->second, local = (uint32_t)a - it->first;
+            if (local < R.t[t].atoms) seg_of_ca[t][local] = (int32_t)g;
+        }
+        for (size_t t = 0; t < R.t.size(); ++t) {
+            MdRenderBridge::Replica::Tmpl& T = R.t[t];
+            const md_protein_backbone_data_t& tb = T.sys.protein_backbone;
+            T.seg.assign(tb.segment.count, -1);
+            for (size_t i = 0; i < tb.segment.count; ++i) {
+                const int32_t ca = tb.segment.atoms[i].ca;
+                if (ca >= 0 && (uint32_t)ca < T.atoms) T.seg[i] = seg_of_ca[t][ca];
+            }
+            if (!T.seg.empty() && !(T.secondary = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.seg.size() * 4).gpu)) return false;
+        }
+    }
+    b->topo_bytes = topo_bytes;
+    fprintf(stderr, "replica: %zu templates, %u molecules (%zu of none), topologies %.1f MB, per-frame blocks %.1f MB\n",
+            R.t.size(), first, R.skipped, topo_bytes / 1048576.0, dyn_bytes / 1048576.0);
+    R.on = true;
+    return true;
+}
+
+// PROTOTYPE: each molecule's rigid transform, its template fitted onto it
+static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz) {
+    MdRenderBridge::Replica& R = b->rep;
+    const md_float3_t* x2[2] = { xyz, xyz };
+    R.rmsd_sum = 0; R.rmsd_n = 0;
+    std::vector<int32_t> tm, im;
+    for (auto& T : R.t) {
+        const uint32_t na = T.atoms;
+        tm.resize(na); im.resize(na);
+        for (uint32_t i = 0; i < na; ++i) tm[i] = (int32_t)(T.base[0] + i);
+        md_float3_t c0 = {0, 0, 0};
+        for (uint32_t i = 0; i < na; ++i) { c0.x += xyz[tm[i]].x; c0.y += xyz[tm[i]].y; c0.z += xyz[tm[i]].z; }
+        c0.x /= na; c0.y /= na; c0.z /= na;
+        for (size_t k = 0; k < T.base.size(); ++k) {
+            for (uint32_t i = 0; i < na; ++i) im[i] = (int32_t)(T.base[k] + i);
+            md_float3_t c1 = {0, 0, 0};
+            for (uint32_t i = 0; i < na; ++i) { c1.x += xyz[im[i]].x; c1.y += xyz[im[i]].y; c1.z += xyz[im[i]].z; }
+            c1.x /= na; c1.y /= na; c1.z /= na;
+            const int32_t* idx[2] = { tm.data(), im.data() };
+            const md_float3_t com[2] = { c0, c1 };
+            md_float3x3_t M = md_float3x3_optimal_rotation(x2, nullptr, idx, na, com);
+            auto rmsd = [&](const md_float3x3_t& A) {
+                double s2 = 0;
+                for (uint32_t i = 0; i < na; ++i) {
+                    md_float3_t d = { xyz[tm[i]].x - c0.x, xyz[tm[i]].y - c0.y, xyz[tm[i]].z - c0.z };
+                    md_float3_t r = md_float3x3_mul_float3(A, d);
+                    const double dx = r.x + c1.x - xyz[im[i]].x, dy = r.y + c1.y - xyz[im[i]].y, dz = r.z + c1.z - xyz[im[i]].z;
+                    s2 += dx * dx + dy * dy + dz * dz;
+                }
+                return sqrt(s2 / na);
+            };
+            if (!R.fitted && k > 0) {
+                R.transpose = rmsd(md_float3x3_transpose(M)) < rmsd(M);
+                R.fitted = true;
+            }
+            if (R.transpose) M = md_float3x3_transpose(M);
+            if ((k & 63) == 1) { R.rmsd_sum += rmsd(M); R.rmsd_n++; }
+            float* o = &R.xf[(size_t)(T.first + k) * 16];       // x' = M (x - c0) + c1
+            for (int c = 0; c < 3; ++c) { o[c * 4 + 0] = M.elem[c][0]; o[c * 4 + 1] = M.elem[c][1]; o[c * 4 + 2] = M.elem[c][2]; o[c * 4 + 3] = 0.0f; }
+            const md_float3_t mc = md_float3x3_mul_float3(M, c0);
+            o[12] = c1.x - mc.x; o[13] = c1.y - mc.y; o[14] = c1.z - mc.z; o[15] = 1.0f;
+        }
+    }
+}
+
 static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     const md_system_t& sys = state->mold.sys;
     const uint32_t n = (uint32_t)sys.atom.count;
@@ -342,6 +512,26 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     md_allocator_i* alloc = state->allocator.frame;
     md_temp_scope_t temp = md_temp_begin_in(alloc);
     md_render_mol_plan_t plan = {};
+    if (getenv("VIAMD_REPLICA")) {
+        // the templates alone: no topology of the system
+        const bool ok = replica_build(b, &sys, &state->mold.state, temp);
+        md_temp_end(temp);
+        if (!ok) {
+            set_status(b, "replica: the templates could not be made%s");
+            free_system(b);
+            return false;
+        }
+        b->has_topo = true;
+        b->atom_count = n;
+        b->topo.topology_version = sys.topology_version;
+        b->topo.atom_count = n;
+        b->marks = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, n).gpu;
+        if (!b->marks) { free_system(b); return false; }
+        md_gpu_memset(b->stream, b->marks, 0, n);
+        b->pending |= MolBit_DirtyPosition | MolBit_DirtyFlags | MolBit_DirtyBonds | MolBit_ResetBackboneHistory;
+        flag_all_representations_as_dirty(state);
+        return true;
+    }
     bool ok = md_render_mol_plan(&plan, &sys, nullptr, temp);
     if (ok) {
         const md_gpu_addr_t base = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu;
@@ -381,7 +571,7 @@ static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const Application
     // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
     // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
     // (at rest) while the per-frame block has no room for them: nothing has moved
-    a.velocity_dt = b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;
+    a.velocity_dt = !b->rep.on && b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;   // replicas: at rest
     a.bonds = b->frame_bonds ? &b->bonds : nullptr;
     return a;
 }
@@ -439,6 +629,30 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
             set_status(b, "md_render: the positions are not of the system's atoms%s");
             return false;
         }
+        if (b->rep.on) {
+            // PROTOTYPE: the molecules' fits, and each template from its own molecule's positions; at rest (the
+            // motion is the transforms')
+            replica_fit(b, (const md_float3_t*)st.xyz);
+            if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: mean rmsd of the fits %.3f (%zu sampled)\n", b->rep.rmsd_n ? b->rep.rmsd_sum / b->rep.rmsd_n : 0.0, b->rep.rmsd_n);
+            md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY;
+            if (dirty & MolBit_ResetBackboneHistory) flags |= MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
+            for (auto& T : b->rep.t) {
+                const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
+                const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)T.atoms * 12);
+                if (!pos.gpu || !pos.cpu) { md_gpu_temp_end(temp); return false; }
+                md_memcpy(pos.cpu, st.xyz + T.base[0], (size_t)T.atoms * 12);
+                md_render_mol_atoms_t atoms = atoms_of(b, state);
+                atoms.velocity_dt = 0.0f;
+                atoms.position = pos.gpu;
+                const bool ok = md_render_mol_update(b->mol, b->stream, &T.topo, T.dynamic, &atoms, flags, b->content);
+                md_gpu_temp_end(temp);
+                if (!ok) { set_status(b, "replica: a template's update failed%s"); return false; }
+            }
+            b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
+            b->updated = true;
+            b->time += 1.0;
+            return true;
+        }
         const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
         const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)b->atom_count * 12);
         if (!pos.gpu || !pos.cpu) {
@@ -493,6 +707,20 @@ static uint64_t update_secondary(MdRenderBridge* b, ApplicationState* state) {
     const md_secondary_structure_t* ss = count ? displayed_secondary_structure(state) : nullptr;
     if (!ss) return 0;
     const uint64_t hash = md_hash64(ss, count * sizeof(md_secondary_structure_t), 1) | 1;
+    if (b->rep.on) {
+        // PROTOTYPE: each template's, of its own molecule
+        if (hash == b->secondary_hash) return hash;
+        std::vector<int32_t> h;
+        for (auto& T : b->rep.t) {
+            if (T.seg.empty()) continue;
+            h.resize(T.seg.size());
+            for (size_t i = 0; i < T.seg.size(); ++i) h[i] = T.seg[i] >= 0 ? (int32_t)ss[T.seg[i]] : 0;
+            const uint64_t th = md_hash64(h.data(), h.size() * 4, 1) | 1;
+            if (th != T.secondary_hash) { md_gpu_upload(b->stream, T.secondary, h.data(), h.size() * 4); T.secondary_hash = th; }
+        }
+        b->secondary_hash = hash;
+        return hash;
+    }
     if (count != b->secondary_count) {
         b->secondary = realloc_gpu(b, b->secondary, count * sizeof(int32_t));
         b->secondary_count = count;
@@ -690,7 +918,13 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
     case RepresentationType::Cartoon: {
         mr->type = MD_RENDER_MOL_REP_CARTOON;
         const float w = rep.scale.w > 0.0f ? rep.scale.w : 1.0f;
-        mr->params.cartoon.profile = cartoon_profile(b, profile, profile_key, rep, secondary);
+        if (b->rep.on) {
+            // PROTOTYPE: each template's (emit)
+            b->rep.cartoon_scale[0] = rep.scale.x; b->rep.cartoon_scale[1] = rep.scale.z; b->rep.cartoon_scale[2] = rep.scale.y;
+            mr->params.cartoon.profile = 0;
+        } else {
+            mr->params.cartoon.profile = cartoon_profile(b, profile, profile_key, rep, secondary);
+        }
         mr->params.cartoon.band_radius = MD_MAX(rep.nucleic_band_radius, 0.01f) * w;
         mr->params.cartoon.ring_radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * w;
         mr->params.cartoon.ring_plate  = 0.6f;
@@ -711,6 +945,50 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
 // A representation's batches, after those in *out
 static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol_atoms_t& atoms, const md_render_mol_rep_t& mr, md_allocator_i* alloc) {
     md_render_batch_t*& o = *out;
+    if (b->rep.on) {
+        // PROTOTYPE: each template's, drawn once per molecule of its type, with its atoms' attributes
+        bool any = false;
+        for (size_t t = 0; t < b->rep.t.size(); ++t) {
+            const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t];
+            md_render_mol_rep_t m = mr;
+            m.key = (mr.key & ~0xFFFFull) | (uint64_t)(t + 1);
+            m.transform = &b->rep.xf[(size_t)T.first * 16];
+            m.transform_count = (uint32_t)T.base.size();
+            if (m.type == MD_RENDER_MOL_REP_CARTOON && md_render_mol_cartoon_size(&T.topo)) {     // (none without a backbone)
+                const float* sc = b->rep.cartoon_scale;
+                const uint64_t key = md_hash64(sc, 3 * sizeof(float), T.secondary_hash) | 1;
+                md_gpu_addr_t pf = 0;
+                for (auto& e : T.profiles) if (e.first == key) pf = e.second;
+                if (!pf) {
+                    MdRenderBridge::Replica::Tmpl& W = b->rep.t[t];
+                    if (W.profiles.size() >= 8) {      // of scales and structures no longer shown
+                        for (auto& e : W.profiles) if (e.second) md_gpu_free(b->stream, e.second);
+                        W.profiles.clear();
+                    }
+                    pf = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, md_render_mol_cartoon_size(&T.topo)).gpu;
+                    if (pf && !md_render_mol_cartoon_profile(b->mol, b->stream, &T.topo, pf, T.secondary_hash ? T.secondary : 0, sc, b->content)) {
+                        md_gpu_free(b->stream, pf);
+                        pf = 0;
+                    }
+                    if (pf) W.profiles.push_back({key, pf});
+                }
+                if (!pf) continue;
+                m.params.cartoon.profile = pf;
+            }
+            const size_t at = md_array_size(o);
+            uint32_t cap = (uint32_t)(md_array_capacity(o) - at);
+            md_array_resize(o, at + cap, alloc);
+            uint32_t n = md_render_mol_emit(&T.topo, T.dynamic, &atoms, &m, o + at, cap);
+            if (n > cap) {
+                md_array_resize(o, at + n, alloc);
+                n = md_render_mol_emit(&T.topo, T.dynamic, &atoms, &m, o + at, n);
+            }
+            md_array_resize(o, at + n, alloc);
+            for (uint32_t k = 0; k < n; ++k) o[at + k].attr_offset = T.attr_off;
+            any |= n > 0;
+        }
+        return any;
+    }
     const size_t at = md_array_size(o);
     uint32_t cap = (uint32_t)(md_array_capacity(o) - at);
     md_array_resize(o, at + cap, alloc);
@@ -2071,6 +2349,57 @@ static bool pair_middle(const MdRenderBridge* b, const MdRenderPanels* panels, c
     return t >= 0.25f && t <= 0.75f;
 }
 
+// PROTOTYPE: a replica's hit in the system's indices. Its key's low bits are its template, its instance its molecule:
+// a bond the system's between the two, a segment of
+// the cartoon the system's of the same CA, a gap's residue that of its atom. A ring, a nucleotide's part and a pair
+// (frame bonds; none drawn of replicas) as their atom. False: of no replica
+static bool replica_hit(const MdRenderBridge* b, const md_system_t& sys, md_render_mol_hit_t* mh) {
+    const uint32_t t = (uint32_t)(mh->rep_key & 0xFFFF);
+    if (!b->rep.on || t == 0 || t > b->rep.t.size()) return false;
+    const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t - 1];
+    if (mh->instance >= T.base.size()) return false;
+    const uint32_t base = T.base[mh->instance];
+    // the atom is the molecule's already (the attributes' index, its offset added by md_render); the ids the template's
+    switch (mh->kind) {
+    case MD_RENDER_MOL_HIT_BOND: {
+        mh->kind = MD_RENDER_MOL_HIT_ATOM;
+        if (mh->bond >= T.sys.bond.count) break;
+        const md_atom_pair_t p = T.sys.bond.pairs[mh->bond];
+        const uint32_t a = base + (uint32_t)p.idx[0], e = base + (uint32_t)p.idx[1];
+        for (md_bond_iter_t it = md_bond_iter(&sys.bond, a); it.i < it.end_idx; ++it.i) {
+            if ((uint32_t)sys.bond.conn.atom_idx[it.i] == e) { mh->bond = sys.bond.conn.bond_idx[it.i]; mh->kind = MD_RENDER_MOL_HIT_BOND; break; }
+        }
+        break;
+    }
+    case MD_RENDER_MOL_HIT_BACKBONE: {
+        mh->kind = MD_RENDER_MOL_HIT_ATOM;
+        if (mh->segment >= T.sys.protein_backbone.segment.count) break;
+        const int32_t ca = T.sys.protein_backbone.segment.atoms[mh->segment].ca;
+        const md_residue_idx_t r = ca >= 0 ? md_system_residue_find_by_atom_idx(&sys, base + (uint32_t)ca) : -1;
+        if (r < 0) break;
+        // the system's segments are in the order of their residues
+        const md_protein_backbone_data_t& bb = sys.protein_backbone;
+        size_t lo = 0, hi = bb.segment.count;
+        while (lo < hi) { const size_t m = (lo + hi) / 2; if (bb.segment.res_idx[m] < r) lo = m + 1; else hi = m; }
+        if (lo < bb.segment.count && bb.segment.res_idx[lo] == r) { mh->segment = (uint32_t)lo; mh->kind = MD_RENDER_MOL_HIT_BACKBONE; }
+        break;
+    }
+    case MD_RENDER_MOL_HIT_CHAIN_GAP: {
+        const md_residue_idx_t r = mh->atom != UINT32_MAX ? md_system_residue_find_by_atom_idx(&sys, mh->atom) : -1;
+        if (r >= 0) mh->residue = (uint32_t)r; else mh->kind = MD_RENDER_MOL_HIT_ATOM;
+        break;
+    }
+    case MD_RENDER_MOL_HIT_RING:
+    case MD_RENDER_MOL_HIT_NUCLEOTIDE:
+    case MD_RENDER_MOL_HIT_PAIR:
+        mh->kind = MD_RENDER_MOL_HIT_ATOM;
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
 // The hit of an answer of md_render's on what md_render_mol drew (an atom, a bond, a segment of the cartoon, a ring, a
 // gap), in their domains as md_gl's were; nothing of a system no more. Of the main view's representations (panels null)
 // or a panel set's.
@@ -2079,6 +2408,8 @@ static void mol_hit(const MdRenderBridge* b, const MdRenderPanels* panels, Appli
     // Of a system no more (or not known): nothing, rather than what md_render drew there taken for something else
     if (!b->has_topo || !md_render_mol_decode_pick(&found, &mh) || mh.kind == MD_RENDER_MOL_HIT_NONE) return;
     const md_system_t& sys = state->mold.sys;
+    replica_hit(b, sys, &mh);
+    if (mh.atom != UINT32_MAX && mh.atom >= sys.atom.count) return;
     switch (mh.kind) {
     case MD_RENDER_MOL_HIT_BOND: {
         // As md_gl's: the middle half of a bond picks as the bond, the quarters at its ends as their atoms. An
