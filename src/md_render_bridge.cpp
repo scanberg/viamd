@@ -714,10 +714,13 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             a.velocity_dt = 0.0f;
             a.position = pos.gpu;
             const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
-            if (md_render_mol_update(b->mol, b->stream, &T.topo, r.dynamic, &a, flags, b->content)) r.version = R.pos_version;
+            // A new resident's block is new to md_render by its set table: the content as it was (no state
+            // lists or joints redone); an existing one's positions moved: the content changed
+            const bool fresh = r.version == 0;
+            if (md_render_mol_update(b->mol, b->stream, &T.topo, r.dynamic, &a, flags, fresh ? nullptr : b->content)) r.version = R.pos_version;
+            updated |= !fresh;
         }
         md_gpu_temp_end(temp);
-        updated = true;
     }
     if (updated) b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
     // The instances: every molecule's transform (the residents' none) and coordinate set
