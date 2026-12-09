@@ -1328,8 +1328,8 @@ struct ApplicationState {
     // asking. The coefficient buffer is grown to fit the widest basis loaded so far, for the same
     // reason. Whoever evaluates borrows these; nobody else frees them.
     md_gpu_stream_t gpu_stream  = nullptr;   // the device's default compute stream
-    md_gpu_texture_t gpu_volume = nullptr;   // 3d R32F scratch for an evaluated orbital / density
-    md_gpu_texture_t gpu_plane  = nullptr;   // GPU_PLANE_DIM^2 x 1 R32F scratch for the image of a plane
+    md_gpu_texture_t gpu_volume = nullptr;   // 3d R32F scratch for an evaluated orbital / density (made on first use: gpu_scratch, viamd.cpp)
+    md_gpu_texture_t gpu_plane  = nullptr;   // GPU_PLANE_DIM^2 x 1 R32F scratch for the image of a plane (likewise)
     // Where the evaluations write and their readbacks read: gpu_volume when null. An evaluation into another
     // scratch sets it for its call (gpu_eval_target_scope, viamd.cpp); a readback queued records its own.
     md_gpu_texture_t gpu_eval_target = nullptr;

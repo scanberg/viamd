@@ -726,28 +726,7 @@ int main(int argc, char** argv) {
         // The representations' volumes, filled by the evaluations on that stream (gpu_volume.h)
         gpu_volumes_init(state.gpu_stream);
 
-        md_gpu_texture_desc_t vol_desc = {
-            .type            = MD_GPU_TEX_3D,
-            .format          = MD_GPU_FORMAT_R32_FLOAT,
-            .usage           = MD_GPU_TEX_STORAGE,
-            .width           = GPU_VOLUME_DIM,
-            .height          = GPU_VOLUME_DIM,
-            .depth_or_layers = GPU_VOLUME_DIM,
-            .label           = "Evaluation volume",
-        };
-        state.gpu_volume = md_gpu_texture_create(state.gpu_stream, &vol_desc);
-        if (!state.gpu_volume) {
-            VIAMD_LOG_ERROR("Failed to create the GPU evaluation volume: %s", md_gpu_last_error());
-        }
-        md_gpu_texture_desc_t plane_desc = vol_desc;
-        plane_desc.width = GPU_PLANE_DIM;
-        plane_desc.height = GPU_PLANE_DIM;
-        plane_desc.depth_or_layers = 1;
-        plane_desc.label = "Evaluation plane";
-        state.gpu_plane = md_gpu_texture_create(state.gpu_stream, &plane_desc);
-        if (!state.gpu_plane) {
-            VIAMD_LOG_ERROR("Failed to create the GPU evaluation plane: %s", md_gpu_last_error());
-        }
+        // The evaluations' scratch volume and plane are made on first use (gpu_scratch, viamd.cpp)
 
         // Potentials (surface fields). Kernels are made on first use, so this costs nothing until a
         // surface is coloured by one.
@@ -1676,7 +1655,7 @@ int main(int argc, char** argv) {
         md_gto_gpu_shutdown();
 
         md_gpu_free(state.gpu_stream, state.gpu_coeff);
-        md_gpu_texture_destroy(state.gpu_volume);
+        if (state.gpu_volume) md_gpu_texture_destroy(state.gpu_volume);
         if (state.gpu_plane) md_gpu_texture_destroy(state.gpu_plane);
         if (state.gpu_grad) md_gpu_texture_destroy(state.gpu_grad);
         if (state.gpu_normals) md_gpu_texture_destroy(state.gpu_normals);

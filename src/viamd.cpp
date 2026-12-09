@@ -3584,9 +3584,39 @@ static size_t basis_atom_positions_gather(md_float3_t* dst, size_t cap, const md
 
 #if MD_ENABLE_GPU
 
+// The device scratch an evaluation writes (ApplicationState::gpu_volume, or gpu_plane for the image of a plane), made
+// on first use: half a gigabyte (and 16 MB), held from then on, by none of the systems nothing is evaluated for. Null
+// when it cannot be made (said once). A cache of the state's, so made through a const state too.
+static md_gpu_texture_t gpu_scratch(const ApplicationState* state, bool plane) {
+    ApplicationState* s = const_cast<ApplicationState*>(state);
+    md_gpu_texture_t& t = plane ? s->gpu_plane : s->gpu_volume;
+    static bool failed[2] = {};
+    if (t || failed[plane] || !s->gpu_stream) return t;
+    md_gpu_texture_desc_t d = {
+        .type            = MD_GPU_TEX_3D,
+        .format          = MD_GPU_FORMAT_R32_FLOAT,
+        .usage           = MD_GPU_TEX_STORAGE,
+        .width           = GPU_VOLUME_DIM,
+        .height          = GPU_VOLUME_DIM,
+        .depth_or_layers = GPU_VOLUME_DIM,
+        .label           = "Evaluation volume",
+    };
+    if (plane) {
+        d.width = d.height = GPU_PLANE_DIM;
+        d.depth_or_layers = 1;
+        d.label = "Evaluation plane";
+    }
+    t = md_gpu_texture_create(s->gpu_stream, &d);
+    if (!t) {
+        failed[plane] = true;
+        VIAMD_LOG_ERROR("Failed to create the GPU evaluation %s: %s", plane ? "plane" : "volume", md_gpu_last_error());
+    }
+    return t;
+}
+
 // The scratch the evaluations write now (ApplicationState::gpu_eval_target)
 static inline md_gpu_texture_t gpu_eval_target(const ApplicationState* state) {
-    return state->gpu_eval_target ? state->gpu_eval_target : state->gpu_volume;
+    return state->gpu_eval_target ? state->gpu_eval_target : gpu_scratch(state, false);
 }
 
 // The gradient scratch for grid (ApplicationState::gpu_grad): made, or grown, to hold it; false past GPU_GRAD_MAX_VOXELS
@@ -3764,7 +3794,7 @@ static bool gpu_volume_copy_make(ApplicationState* state, md_gpu_texture_t src, 
 // and their point there. False when they could not be recorded (logged; nothing of them is left).
 static bool gpu_volume_job_copy(ApplicationState::GpuVolumeJob* job) {
     ApplicationState* state = job->owner;
-    if (!gpu_volume_copy_make(state, job->src ? job->src : state->gpu_volume, job->grid, job->normals, &job->gpu_tex, &job->gpu_normals)) return false;
+    if (!gpu_volume_copy_make(state, job->src ? job->src : gpu_scratch(state, false), job->grid, job->normals, &job->gpu_tex, &job->gpu_normals)) return false;
     job->gpu_model = grid_texture_to_world(job->grid);
     job->gpu_ready = md_gpu_stream_record(state->gpu_stream);
     return true;
@@ -4517,7 +4547,7 @@ bool electronic_structure_grid_init(md_grid_t* grid, const md_system_t& sys, con
 // True when the device scratch and this dataset's uploaded basis are both present, which is what
 // every GPU path below needs before it can start.
 static bool gpu_evaluation_ready(const ApplicationState* state) {
-    return state->gpu_stream && state->mold.gpu_basis && state->mold.gpu_atoms && state->gpu_coeff && state->gpu_volume;
+    return state->gpu_stream && state->mold.gpu_basis && state->mold.gpu_atoms && state->gpu_coeff && gpu_scratch(state, false);
 }
 #endif
 
@@ -5017,7 +5047,7 @@ static int es_source_ready(ApplicationState* state, const ElectronicStructureRep
 bool es_plane_images_supported(ApplicationState* state, const ElectronicStructureRepresentation& es) {
 #if MD_ENABLE_GPU
     if (es.display != ElectronicStructureDisplay::Planes) return false;
-    if (!gpu_evaluation_ready(state) || !state->gpu_plane) return false;
+    if (!gpu_evaluation_ready(state) || !gpu_scratch(state, true)) return false;
     // the fields evaluated as surface fields, and ELF and LOL without their kernel: into the volume, whole
     if (electronic_structure_source_is_surface_field(es.shown.source)) return false;
     return !electronic_structure_is_localization(es) || localization_gpu_prepare(state) >= 0;
@@ -5091,7 +5121,7 @@ bool electronic_structure_plane_images_update(ApplicationState* state, Represent
         const int b = 1 - f;
         Volume& v = im.img[b];
         init_volume_gpu(&v, grid);
-        state->gpu_eval_target = state->gpu_plane;
+        state->gpu_eval_target = gpu_scratch(state, true);
         const bool ok = es_evaluate_into(state, es, v.gpu, grid);
         state->gpu_eval_target = nullptr;
         if (!ok) continue;
