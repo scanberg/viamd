@@ -446,6 +446,7 @@ struct Bench {
     bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     float       zoom = 1.0f;               // the view this much nearer its pivot, once loaded
+    double      play = 0.0;                // trajectory frames a drawn frame while warming up and measuring, looped (0: still)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
     int         taa = -1;
@@ -1099,6 +1100,11 @@ int main(int argc, char** argv) {
                 state.animation.mode = PlaybackMode::Stopped;
                 state.animation.frame = 0;
             }
+        }
+
+        // The bench's playback: by frames drawn, so that runs compare
+        if (bench.on && bench.play > 0.0 && (bench.phase == 1 || bench.phase == 2) && max_frame > 0) {
+            state.animation.frame = fmod(state.animation.frame + bench.play, (double)max_frame);
         }
 
         {
@@ -5557,6 +5563,8 @@ static void bench_usage() {
         "  --spline-stride <px>     splines' control points subsampled where their kept ones lie under this many pixels apart\n"
         "                           (md_render's default 8; 0: off)\n"
         "  --zoom <factor>          the view this much nearer its pivot once loaded (1)\n"
+        "  --play <frames>          the trajectory this many frames on with every frame drawn, looped, while warming up and\n"
+        "                           measuring; by frames drawn, not time, so that runs compare (0: still)\n"
         "  --screenshot <path>      after the measurement, the view stopped: the image once settled, without the GUI\n"
         "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
         "  --warmup <n>             frames before the measurement (200)\n"
@@ -5602,6 +5610,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
         else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
         else if (strcmp(a, "--zoom") == 0)           { ok = ok && sscanf(v, "%f", &b->zoom) == 1 && b->zoom > 0.0f; }
+        else if (strcmp(a, "--play") == 0)           { ok = ok && sscanf(v, "%lf", &b->play) == 1 && b->play >= 0.0; }
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
