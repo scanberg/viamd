@@ -90,7 +90,6 @@ struct MdRenderBridge {
     md_render_mol_topo_t topo = {};
     md_gpu_addr_t        dynamic = 0;
     uint64_t             dynamic_bytes = 0;        // its size: topo.dynamic_size, dynamic_size_velocity once something moves
-    md_gpu_addr_t        positions = 0;
     uint64_t             topo_bytes = 0;           // the topology block's size (the memory line, md_render_bridge_debug_text)
     md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write)
     uint32_t             atom_count = 0;
@@ -295,7 +294,6 @@ static void upload_pairs(MdRenderBridge* b, PairSet* p, const uint32_t* atom_a, 
 static void free_system(MdRenderBridge* b) {
     if (b->has_topo) md_gpu_free(b->stream, b->topo.base);
     if (b->dynamic)   md_gpu_free(b->stream, b->dynamic);
-    if (b->positions) md_gpu_free(b->stream, b->positions);
     if (b->marks)     md_gpu_free(b->stream, b->marks);
     if (b->secondary) md_gpu_free(b->stream, b->secondary);
     if (b->bonds_block) md_gpu_free(b->stream, b->bonds_block);
@@ -307,7 +305,7 @@ static void free_system(MdRenderBridge* b) {
     free_parts(b);
     b->has_topo = false;
     b->topo = {};
-    b->dynamic = b->positions = b->marks = b->secondary = 0;
+    b->dynamic = b->marks = b->secondary = 0;
     b->dynamic_bytes = 0;
     b->secondary_count = 0;
     b->secondary_hash = 0;
@@ -361,9 +359,8 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     // Without the velocities' part until something moves (take_up): a still system has none to hold
     b->dynamic   = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->topo.dynamic_size).gpu;
     b->dynamic_bytes = b->dynamic ? b->topo.dynamic_size : 0;
-    b->positions = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
     b->marks     = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, n).gpu;
-    if (!b->dynamic || !b->positions || !b->marks) {
+    if (!b->dynamic || !b->marks) {
         set_status(b, "Out of GPU memory for the system%s");
         free_system(b);
         return false;
@@ -378,7 +375,7 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
 
 static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const ApplicationState* state) {
     md_render_mol_atoms_t a = {};
-    a.position  = b->positions;
+    // The positions only for the update, which reads them from temp memory (take_up); emit takes none
     a.marks     = b->marks;
     md_render_mol_frame_cell(a.cell, &state->mold.state.unitcell);
     // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
@@ -435,10 +432,22 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         b->content[MD_RENDER_CONTENT_STATE] += 1;
     }
     if ((dirty & (MolBit_DirtyPosition | MolBit_DirtyRadius | MolBit_ResetBackboneHistory | MolBit_DirtyBonds)) || !b->updated) {
-        if (!md_render_mol_upload_state(b->stream, b->positions, &state->mold.state, b->content)) {
-            set_status(b, "md_render_mol could not upload the positions (see the log)%s");
+        // The positions in host-written temp memory, the update's to read and gone after it: no copy of them held
+        // on the device (on unified memory host-written memory is the device's; elsewhere the gather reads it once)
+        const md_system_state_t& st = state->mold.state;
+        if (st.num_atoms != b->atom_count || !st.xyz) {
+            set_status(b, "md_render: the positions are not of the system's atoms%s");
             return false;
         }
+        const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
+        const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)b->atom_count * 12);
+        if (!pos.gpu || !pos.cpu) {
+            md_gpu_temp_end(temp);
+            set_status(b, "md_render could not allocate the positions' upload%s");
+            return false;
+        }
+        md_memcpy(pos.cpu, st.xyz, (size_t)b->atom_count * 12);
+        b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
         md_render_mol_update_flags_t flags = 0;
         // The small molecules regrouped on a new frame of the trajectory, not between frames
         const int64_t frame = md_state_has_frame(&state->mold.state) ? (int64_t)md_state_frame_nearest(&state->mold.state) : 0;
@@ -463,8 +472,11 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
             b->dynamic = grown;
             b->dynamic_bytes = b->topo.dynamic_size_velocity;
         }
-        const md_render_mol_atoms_t atoms = atoms_of(b, state);
-        if (!md_render_mol_update(b->mol, b->stream, &b->topo, b->dynamic, &atoms, flags, b->content)) {
+        md_render_mol_atoms_t atoms = atoms_of(b, state);
+        atoms.position = pos.gpu;
+        const bool ok = md_render_mol_update(b->mol, b->stream, &b->topo, b->dynamic, &atoms, flags, b->content);
+        md_gpu_temp_end(temp);
+        if (!ok) {
             set_status(b, "md_render_mol could not update the positions (see the log)%s");
             return false;
         }
@@ -1971,11 +1983,15 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
         const double MB = 1.0 / (1024.0 * 1024.0), n = (double)MD_MAX(b->atom_count, 1u);
         md_gpu_memory_stats_t dev = {};
         md_gpu_memory_stats(b->device, MD_GPU_MEM_DEVICE, &dev);
-        md_str_writer_fmt(w, "memory: %u atoms; topology %.1f MB (%.1f B an atom), per-frame block %.1f MB (%.1f B), positions %.1f MB (12 B), marks %.1f MB (1 B)\n",
+        md_str_writer_fmt(w, "memory: %u atoms; topology %.1f MB (%.1f B an atom), per-frame block %.1f MB (%.1f B), marks %.1f MB (1 B)\n",
                           b->atom_count, b->topo_bytes * MB, b->topo_bytes / n, b->dynamic_bytes * MB, b->dynamic_bytes / n,
-                          b->atom_count * 12.0 * MB, b->atom_count * MB);
-        md_str_writer_fmt(w, "memory: device %.1f MB in use (peak %.1f MB), of which textures %.1f MB; %.1f MB held from the driver\n",
-                          dev.bytes_in_use * MB, dev.bytes_peak_in_use * MB, dev.bytes_textures * MB, dev.bytes_reserved * MB);
+                          b->atom_count * MB);
+        md_gpu_memory_stats_t up = {};
+        md_gpu_memory_stats(b->device, MD_GPU_MEM_HOST_WRITE, &up);
+        md_str_writer_fmt(w, "memory: device %.1f MB in use (peak %.1f MB), of which textures %.1f MB; %.1f MB held from the driver; "
+                             "temp arenas %.1f MB; host-written (uploads) %.1f MB in use, %.1f MB held, temp arenas %.1f MB\n",
+                          dev.bytes_in_use * MB, dev.bytes_peak_in_use * MB, dev.bytes_textures * MB, dev.bytes_reserved * MB,
+                          dev.bytes_temp * MB, up.bytes_in_use * MB, up.bytes_reserved * MB, up.bytes_temp * MB);
     }
     if (!kernels) return;
     const char* name = nullptr;
