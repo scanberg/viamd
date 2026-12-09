@@ -138,20 +138,23 @@ struct MdRenderBridge {
             float                radius = 0.0f;   // of its atoms about their centre
             uint64_t             topo_bytes = 0;
             std::vector<uint8_t> resident;        // per molecule: drawn as itself (Resident), not a copy
-            uint32_t             draw_first = 0, draw_count = 0;   // its copies' transforms in xf_draw
-            std::vector<uint32_t> draw_k;         // each copy's molecule (k)
+            // Its batch's instances, one per molecule (k): the transform (the fit; a resident's none, its
+            // coordinates the system's) and the coordinate set (0 its own, the template's; a resident's 1 + its
+            // place in set_base), md_render_batch_t's coord_set and coord_set_base
+            uint32_t              draw_first = 0;
+            std::vector<uint32_t> set_of;
+            std::vector<md_gpu_addr_t> set_base;
         };
-        // A molecule drawn as itself: a system and topology of its own (as a template of one, planned from its
-        // own coordinates: clusters of its shape, its own secondary structure), no transform
+        // A molecule drawn as itself: its template's topology over a per-frame block of its own (a coordinate set
+        // of the template's batch), from its own coordinates, no transform
         struct Resident {
-            uint32_t t = 0, k = 0;
-            uint64_t version = 0;                 // of the positions it was updated from (pos_version)
-            Tmpl     own;
+            uint32_t      t = 0, k = 0;
+            uint64_t      version = 0;            // of the positions it was updated from (pos_version)
+            md_gpu_addr_t dynamic = 0;
         };
         std::vector<Resident>    res;
         std::vector<md_float3_t> center;          // each molecule's centre, by template (first + k)
-        std::vector<float>       xf_draw;         // the copies' transforms, the residents' left out
-        std::vector<uint32_t>    off_draw;
+        std::vector<float>       xf_draw;         // the instances' transforms, by template (first + k): the residents' identity
         uint64_t pos_version = 0;
         uint64_t atom_budget = 0;
         md_float3_t chosen_at = {1e30f, 1e30f, 1e30f};   // the camera where the residents were last chosen
@@ -366,7 +369,7 @@ static void free_system(MdRenderBridge* b) {
     for (size_t i = 0; i < md_array_size(b->reps); ++i) free_rep(b->stream, &b->reps[i]);
     md_array_shrink(b->reps, 0);
     free_parts(b);
-    for (auto& r : b->rep.res) tmpl_free(b, r.own);
+    for (auto& r : b->rep.res) if (r.dynamic) md_gpu_free(b->stream, r.dynamic);
     for (auto& t : b->rep.t) tmpl_free(b, t);
     b->rep = MdRenderBridge::Replica{};
     b->has_topo = false;
@@ -673,7 +676,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     std::vector<MdRenderBridge::Replica::Resident> keep;
     for (auto& r : R.res) {
         if (want[r.t][r.k]) { keep.push_back(std::move(r)); continue; }
-        tmpl_free(b, r.own);
+        if (r.dynamic) md_gpu_free(b->stream, r.dynamic);
         R.t[r.t].resident[r.k] = 0;
         changed = true;
     }
@@ -686,12 +689,8 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             if (!want[t][k] || T.resident[k]) continue;
             MdRenderBridge::Replica::Resident r;
             r.t = t; r.k = k;
-            r.own.atoms = T.atoms;
-            r.own.base  = {T.base[k]};
-            md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
-            const bool ok = tmpl_make(b, &state->mold.sys, &state->mold.state, r.own, temp);
-            md_temp_end(temp);
-            if (!ok) { tmpl_free(b, r.own); continue; }
+            r.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
+            if (!r.dynamic) continue;
             T.resident[k] = 1;
             R.res.push_back(std::move(r));
             made++;
@@ -699,7 +698,6 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         }
     }
     if (made) {
-        b->secondary_hash = 0;     // theirs given (update_secondary)
         if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %u made resident in %.1f ms\n", made, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_make).count());
     }
     // Each from its own positions, at rest (as the templates)
@@ -707,39 +705,37 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     bool updated = false;
     for (auto& r : R.res) {
         if (r.version == R.pos_version) continue;
-        const MdRenderBridge::Replica::Tmpl& T = r.own;
+        const MdRenderBridge::Replica::Tmpl& T = R.t[r.t];
         const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
         const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)T.atoms * 12);
         if (pos.gpu && pos.cpu) {
-            md_memcpy(pos.cpu, st.xyz + T.base[0], (size_t)T.atoms * 12);
+            md_memcpy(pos.cpu, st.xyz + T.base[r.k], (size_t)T.atoms * 12);
             md_render_mol_atoms_t a = atoms_of(b, state);
             a.velocity_dt = 0.0f;
             a.position = pos.gpu;
             const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
-            if (md_render_mol_update(b->mol, b->stream, &T.topo, T.dynamic, &a, flags, b->content)) r.version = R.pos_version;
+            if (md_render_mol_update(b->mol, b->stream, &T.topo, r.dynamic, &a, flags, b->content)) r.version = R.pos_version;
         }
         md_gpu_temp_end(temp);
         updated = true;
     }
     if (updated) b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-    // The copies: every molecule's transform and first atom but the residents'
+    // The instances: every molecule's transform (the residents' none) and coordinate set
     static uint64_t drawn_version = UINT64_MAX;
     if (!changed && drawn_version == R.pos_version && !R.xf_draw.empty()) return;
     drawn_version = R.pos_version;
-    R.xf_draw.clear();
+    R.xf_draw = R.xf;
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (auto& T : R.t) {
-        T.draw_first = (uint32_t)(R.xf_draw.size() / 16);
-        R.off_draw.clear();
-        T.draw_k.clear();
-        for (uint32_t k = 0; k < T.base.size(); ++k) {
-            if (T.resident[k]) continue;
-            T.draw_k.push_back(k);
-            const float* m = &R.xf[(size_t)(T.first + k) * 16];
-            R.xf_draw.insert(R.xf_draw.end(), m, m + 16);
-            R.off_draw.push_back(T.base[k]);
-        }
-        T.draw_count = (uint32_t)R.off_draw.size();
-        if (changed && T.draw_count) md_gpu_upload(b->stream, T.attr_off, R.off_draw.data(), (size_t)T.draw_count * 4);
+        T.draw_first = T.first;
+        T.set_of.assign(T.base.size(), 0u);
+        T.set_base.assign(1, T.dynamic);
+    }
+    for (const auto& r : R.res) {
+        MdRenderBridge::Replica::Tmpl& T = R.t[r.t];
+        T.set_of[r.k] = (uint32_t)T.set_base.size();
+        T.set_base.push_back(r.dynamic);
+        md_memcpy(&R.xf_draw[(size_t)(T.first + r.k) * 16], identity, sizeof(identity));
     }
     if (changed && getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %zu resident molecules, %llu atoms\n", R.res.size(), (unsigned long long)atoms);
 }
@@ -857,7 +853,6 @@ static uint64_t update_secondary(MdRenderBridge* b, ApplicationState* state) {
         std::vector<int32_t> h;
         std::vector<MdRenderBridge::Replica::Tmpl*> all;
         for (auto& T : b->rep.t) all.push_back(&T);
-        for (auto& r : b->rep.res) all.push_back(&r.own);
         for (auto* Tp : all) {
             auto& T = *Tp;
             if (T.seg.empty()) continue;
@@ -1133,19 +1128,21 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
         bool any = false;
         for (uint32_t t = 0; t < R.t.size(); ++t) {
             MdRenderBridge::Replica::Tmpl& T = R.t[t];
-            if (!T.draw_count) continue;
+            if (T.base.empty() || R.xf_draw.empty()) continue;
             md_render_mol_rep_t m = mr;
             m.key = (mr.key & ~0xFFFFull) | (uint64_t)(t + 1);
             m.transform = &R.xf_draw[(size_t)T.draw_first * 16];
-            m.transform_count = T.draw_count;
-            any |= put(T, m, T.dynamic, T.attr_off);
-        }
-        for (auto& r : R.res) {
-            md_render_mol_rep_t m = mr;
-            m.key = (mr.key & ~0xFFFFull) | (uint64_t)(r.t + 1) | ((uint64_t)(R.t[r.t].first + r.k + 1) << 32);
-            m.transform = nullptr;
-            m.transform_count = 0;
-            any |= put(r.own, m, r.own.dynamic, r.own.attr_off);
+            m.transform_count = (uint32_t)T.base.size();
+            const size_t at = md_array_size(o);
+            if (!put(T, m, T.dynamic, T.attr_off)) continue;
+            any = true;
+            if (T.set_base.size() < 2) continue;
+            for (size_t k = at; k < md_array_size(o); ++k) {
+                o[k].coord_set       = T.set_of.data();
+                o[k].coord_set_base  = T.set_base.data();
+                o[k].coord_set_count = (uint32_t)T.set_base.size();
+                o[k].coord_set_bytes = T.topo.dynamic_size;
+            }
         }
         return any;
     }
@@ -2517,19 +2514,10 @@ static bool pair_middle(const MdRenderBridge* b, const MdRenderPanels* panels, c
 static bool replica_hit(const MdRenderBridge* b, const md_system_t& sys, md_render_mol_hit_t* mh) {
     const uint32_t t = (uint32_t)(mh->rep_key & 0xFFFF);
     if (!b->rep.on || t == 0 || t > b->rep.t.size()) return false;
-    // a resident: its molecule in the key's high bits (emit), its own system's indices; else a copy: the molecule of
-    // the copy, its template's indices
-    const MdRenderBridge::Replica::Tmpl* Tp = &b->rep.t[t - 1];
-    const uint32_t mol = (uint32_t)(mh->rep_key >> 32);
-    mh->rep_key &= 0xFFFFFFFFull;
-    uint32_t base = UINT32_MAX;
-    if (mol) {
-        for (const auto& r : b->rep.res) if (r.t == t - 1 && Tp->first + r.k + 1 == mol) { base = r.own.base[0]; Tp = &r.own; }
-    } else if (mh->instance < Tp->draw_k.size()) {
-        base = Tp->base[Tp->draw_k[mh->instance]];
-    }
-    if (base == UINT32_MAX) return false;
-    const MdRenderBridge::Replica::Tmpl& T = *Tp;
+    // the instance is the molecule (a copy or a resident alike), its indices the template's
+    const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t - 1];
+    if (mh->instance >= T.base.size()) return false;
+    const uint32_t base = T.base[mh->instance];
     // the atom is the molecule's already (the attributes' index, its offset added by md_render); the ids the template's
     switch (mh->kind) {
     case MD_RENDER_MOL_HIT_BOND: {
