@@ -421,7 +421,7 @@ static bool profiler_compute_raster = true;
 static float profiler_small_px = 0.0f;       // the compute raster takes elements up to this many pixels across (0: the device's default)
 static float profiler_lod_px = 2.0f;        // spacefill's level of detail where atoms would be under this many pixels (0: off)
 static int   profiler_vis_keep = 8;         // rasters md_render's visible set keeps what it no longer sees
-static float profiler_spline_stride = 4.0f; // splines' control points subsampled where their kept ones lie under this many pixels apart (md_render's default; 0: off)
+static float profiler_spline_stride = 8.0f; // splines' control points subsampled where their kept ones lie under this many pixels apart (md_render's default; 0: off)
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
 // viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
@@ -442,7 +442,7 @@ struct Bench {
     float       lod_px = 2.0f;             // md_render_bridge_lod
     int         vis_keep = 8;              // md_render_bridge_vis_keep
     uint32_t    probe = 0;                 // md_render_bridge_probe: wrong pictures
-    float       spline_stride = -1.0f;     // md_render_debug_spline_stride: < 0 md_render's default (4 px), 0 off
+    float       spline_stride = -1.0f;     // md_render_debug_spline_stride: < 0 md_render's default (8 px), 0 off
     bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     float       zoom = 1.0f;               // the view this much nearer its pivot, once loaded
@@ -5555,7 +5555,7 @@ static void bench_usage() {
         "  profiler's times as CSV and exits (0; 1 if it could not load in time, 2 on bad arguments).\n"
         "  --csv <path>             where the CSV goes (bench.csv)\n"
         "  --spline-stride <px>     splines' control points subsampled where their kept ones lie under this many pixels apart\n"
-        "                           (md_render's default 4; 0: off)\n"
+        "                           (md_render's default 8; 0: off)\n"
         "  --zoom <factor>          the view this much nearer its pivot once loaded (1)\n"
         "  --screenshot <path>      after the measurement, the view stopped: the image once settled, without the GUI\n"
         "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
@@ -5776,7 +5776,7 @@ static void draw_profiler_window(ApplicationState* data) {
             md_render_bridge_lod(data, profiler_lod_px);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderFloat("Spline subsampling", &profiler_spline_stride, 0.0f, 12.0f, profiler_spline_stride > 0.0f ? "points under %.1f px" : "off");
-            ImGui::SetItemTooltip("md_render_debug_spline_stride (its default 4 px): a spline cluster's control points kept only every "
+            ImGui::SetItemTooltip("md_render_debug_spline_stride (its default 8 px): a spline cluster's control points kept only every "
                                   "2nd, 4th or 8th where the kept ones would lie closer than this many pixels apart (the cluster's and "
                                   "its spline's ends always), the others dropped before their parts are made. Seen at the next raster");
             md_render_debug_spline_stride(profiler_spline_stride);
