@@ -90,6 +90,7 @@ struct MdRenderBridge {
     md_render_mol_topo_t topo = {};
     md_gpu_addr_t        dynamic = 0;
     md_gpu_addr_t        positions = 0;
+    uint64_t             topo_bytes = 0;           // the topology block's size (the memory line, md_render_bridge_debug_text)
     md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write)
     uint32_t             atom_count = 0;
     uint32_t             pending = 0;          // MolBit_ flags not yet taken up
@@ -344,6 +345,7 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     bool ok = md_render_mol_plan(&plan, &sys, nullptr, temp);
     if (ok) {
         const md_gpu_addr_t base = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu;
+        b->topo_bytes = plan.size;
         ok = base && md_render_mol_write(b->stream, &b->topo, &plan, base, b->content);
         if (!ok && base) md_gpu_free(b->stream, base);
     }
@@ -1944,6 +1946,17 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
                           s.refitted ? ", refitted" : "");
         md_str_writer_fmt(w, "md_render raster %u: cull lists %.1f MB, entries dropped %llu\n", s.raster,
                           (double)s.list_bytes / (1024.0 * 1024.0), (unsigned long long)s.dropped);
+    }
+    if (raster && b->has_topo) {
+        // what the system and the device hold: the system's blocks by name, the device's in all
+        const double MB = 1.0 / (1024.0 * 1024.0), n = (double)MD_MAX(b->atom_count, 1u);
+        md_gpu_memory_stats_t dev = {};
+        md_gpu_memory_stats(b->device, MD_GPU_MEM_DEVICE, &dev);
+        md_str_writer_fmt(w, "memory: %u atoms; topology %.1f MB (%.1f B an atom), per-frame block %.1f MB (%.1f B), positions %.1f MB (12 B), marks %.1f MB (1 B)\n",
+                          b->atom_count, b->topo_bytes * MB, b->topo_bytes / n, b->topo.dynamic_size_velocity * MB, b->topo.dynamic_size_velocity / n,
+                          b->atom_count * 12.0 * MB, b->atom_count * MB);
+        md_str_writer_fmt(w, "memory: device %.1f MB in use (peak %.1f MB), of which textures %.1f MB; %.1f MB held from the driver\n",
+                          dev.bytes_in_use * MB, dev.bytes_peak_in_use * MB, dev.bytes_textures * MB, dev.bytes_reserved * MB);
     }
     if (!kernels) return;
     const char* name = nullptr;
