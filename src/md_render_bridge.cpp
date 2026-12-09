@@ -89,6 +89,7 @@ struct MdRenderBridge {
     bool                 has_topo = false;
     md_render_mol_topo_t topo = {};
     md_gpu_addr_t        dynamic = 0;
+    uint64_t             dynamic_bytes = 0;        // its size: topo.dynamic_size, dynamic_size_velocity once something moves
     md_gpu_addr_t        positions = 0;
     uint64_t             topo_bytes = 0;           // the topology block's size (the memory line, md_render_bridge_debug_text)
     md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write)
@@ -307,6 +308,7 @@ static void free_system(MdRenderBridge* b) {
     b->has_topo = false;
     b->topo = {};
     b->dynamic = b->positions = b->marks = b->secondary = 0;
+    b->dynamic_bytes = 0;
     b->secondary_count = 0;
     b->secondary_hash = 0;
     b->atom_count = 0;
@@ -356,7 +358,9 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     }
     b->has_topo  = true;
     b->atom_count = n;
-    b->dynamic   = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->topo.dynamic_size_velocity).gpu;    // velocities derived
+    // Without the velocities' part until something moves (take_up): a still system has none to hold
+    b->dynamic   = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->topo.dynamic_size).gpu;
+    b->dynamic_bytes = b->dynamic ? b->topo.dynamic_size : 0;
     b->positions = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, (size_t)n * 12).gpu;
     b->marks     = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, n).gpu;
     if (!b->dynamic || !b->positions || !b->marks) {
@@ -378,8 +382,9 @@ static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const Application
     a.marks     = b->marks;
     md_render_mol_frame_cell(a.cell, &state->mold.state.unitcell);
     // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
-    // so that what moved across the cell moves by what is left of it rather than streaking over the system
-    a.velocity_dt = 1.0f;
+    // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
+    // (at rest) while the per-frame block has no room for them: nothing has moved
+    a.velocity_dt = b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;
     a.bonds = b->frame_bonds ? &b->bonds : nullptr;
     return a;
 }
@@ -444,6 +449,20 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         if (dirty & MolBit_ResetBackboneHistory) flags |= MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
         // A jump (a seek, another trajectory) is not a motion: at rest
         if (dirty & (MolBit_ClearVelocity | MolBit_ResetBackboneHistory)) flags |= MD_RENDER_MOL_UPDATE_RESET_VELOCITY;
+        // The first motion (new positions, not a jump): the per-frame block grown by the velocities' part, at its end.
+        // The copy of the last update (its points, its stamp) comes along, so this update's velocities are its motion
+        const bool moves = b->updated && (dirty & MolBit_DirtyPosition) && !(flags & MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
+        if (moves && b->dynamic_bytes < b->topo.dynamic_size_velocity) {
+            const md_gpu_addr_t grown = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->topo.dynamic_size_velocity).gpu;
+            if (!grown || !md_gpu_copy(b->stream, grown, b->dynamic, b->topo.dynamic_size)) {
+                if (grown) md_gpu_free(b->stream, grown);
+                set_status(b, "md_render could not grow the per-frame block for the velocities%s");
+                return false;
+            }
+            md_gpu_free(b->stream, b->dynamic);
+            b->dynamic = grown;
+            b->dynamic_bytes = b->topo.dynamic_size_velocity;
+        }
         const md_render_mol_atoms_t atoms = atoms_of(b, state);
         if (!md_render_mol_update(b->mol, b->stream, &b->topo, b->dynamic, &atoms, flags, b->content)) {
             set_status(b, "md_render_mol could not update the positions (see the log)%s");
@@ -1953,7 +1972,7 @@ void md_render_bridge_debug_text(const ApplicationState* state, md_str_writer_t*
         md_gpu_memory_stats_t dev = {};
         md_gpu_memory_stats(b->device, MD_GPU_MEM_DEVICE, &dev);
         md_str_writer_fmt(w, "memory: %u atoms; topology %.1f MB (%.1f B an atom), per-frame block %.1f MB (%.1f B), positions %.1f MB (12 B), marks %.1f MB (1 B)\n",
-                          b->atom_count, b->topo_bytes * MB, b->topo_bytes / n, b->topo.dynamic_size_velocity * MB, b->topo.dynamic_size_velocity / n,
+                          b->atom_count, b->topo_bytes * MB, b->topo_bytes / n, b->dynamic_bytes * MB, b->dynamic_bytes / n,
                           b->atom_count * 12.0 * MB, b->atom_count * MB);
         md_str_writer_fmt(w, "memory: device %.1f MB in use (peak %.1f MB), of which textures %.1f MB; %.1f MB held from the driver\n",
                           dev.bytes_in_use * MB, dev.bytes_peak_in_use * MB, dev.bytes_textures * MB, dev.bytes_reserved * MB);
