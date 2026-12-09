@@ -928,6 +928,9 @@ int main(int argc, char** argv) {
         InteractionSurfaceState surface_state = interaction_surface(interaction_surface_main, vec_cast(view_size));
         if (planes_capture) ImGui::EndDisabled();
         ImGui::EndCanvas();
+        // The bench's view is not the mouse's: a highlight under wherever the cursor rests would change the state, and
+        // what is drawn, as the view turns
+        if (bench.on) surface_state.hovered = false;
 
         const md_float4x4_t clip_to_world = camera_view_to_world_matrix(state.view.camera) * state.view.param.matrix.inv.proj;
         const md_float4x4_t world_to_clip = state.view.param.matrix.curr.proj * state.view.param.matrix.curr.view;
