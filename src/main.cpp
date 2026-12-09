@@ -44,6 +44,7 @@
 #include <gfx/postprocessing_utils.h>
 #include <iso_meshes.h>
 #include <md_render_bridge.h>
+#include <md_render_debug.h>
 #include <density_map.h>
 #include <app/imgui_impl_md_gpu.h>
 #include <viamd_revision.h>
@@ -420,6 +421,7 @@ static bool profiler_compute_raster = true;
 static float profiler_small_px = 0.0f;       // the compute raster takes elements up to this many pixels across (0: the device's default)
 static float profiler_lod_px = 2.0f;        // spacefill's level of detail where atoms would be under this many pixels (0: off)
 static int   profiler_vis_keep = 8;         // rasters md_render's visible set keeps what it no longer sees
+static float profiler_spline_stride = 4.0f; // splines' control points subsampled where their kept ones lie under this many pixels apart (md_render's default; 0: off)
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
 
 // viamd --bench: a workspace drawn for a number of frames with the GPU timed, the profiler's times written as CSV, and
@@ -440,6 +442,7 @@ struct Bench {
     float       lod_px = 2.0f;             // md_render_bridge_lod
     int         vis_keep = 8;              // md_render_bridge_vis_keep
     uint32_t    probe = 0;                 // md_render_bridge_probe: wrong pictures
+    float       spline_stride = -1.0f;     // md_render_debug_spline_stride: < 0 md_render's default (4 px), 0 off
     bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     float       zoom = 1.0f;               // the view this much nearer its pivot, once loaded
@@ -863,6 +866,7 @@ int main(int argc, char** argv) {
             md_render_bridge_lod(&state, bench.lod_px);
             md_render_bridge_vis_keep(&state, bench.vis_keep);
             md_render_bridge_probe(&state, bench.probe);
+            md_render_debug_spline_stride(bench.spline_stride);
         }
         profiler::frame_begin();
         PUSH_GPU_SECTION("Start");
@@ -5550,6 +5554,8 @@ static void bench_usage() {
         "  Draws the workspace, once loaded, for --warmup frames, then --frames more (the GPU timed), writes the\n"
         "  profiler's times as CSV and exits (0; 1 if it could not load in time, 2 on bad arguments).\n"
         "  --csv <path>             where the CSV goes (bench.csv)\n"
+        "  --spline-stride <px>     splines' control points subsampled where their kept ones lie under this many pixels apart\n"
+        "                           (md_render's default 4; 0: off)\n"
         "  --zoom <factor>          the view this much nearer its pivot once loaded (1)\n"
         "  --screenshot <path>      after the measurement, the view stopped: the image once settled, without the GUI\n"
         "  --size <W>x<H>           the window's size in pixels (as viamd opens it)\n"
@@ -5601,6 +5607,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
         else if (strcmp(a, "--small-px") == 0)       { ok = ok && sscanf(v, "%f", &b->small_px) == 1 && b->small_px > 0.0f; }
         else if (strcmp(a, "--probe") == 0)          { ok = ok && sscanf(v, "%u", &b->probe) == 1; }
+        else if (strcmp(a, "--spline-stride") == 0)  { ok = ok && sscanf(v, "%f", &b->spline_stride) == 1; }
         else if (strcmp(a, "--gpu-times") == 0)      { ok = ok && bench_on_off(v, &x); b->gpu_times = x != 0; }
         else if (strcmp(a, "--ao") == 0) {
             ok = ok && (strcmp(v, "off") == 0 || strcmp(v, "performance") == 0 || strcmp(v, "quality") == 0);
@@ -5767,6 +5774,12 @@ static void draw_profiler_window(ApplicationState* data) {
                                   "this, spheres of a residue or a piece of a molecule each, handing over one by one from 1.5 times "
                                   "it; farther, spheres of up to 8 of those, and so on, each level at half the size before");
             md_render_bridge_lod(data, profiler_lod_px);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::SliderFloat("Spline subsampling", &profiler_spline_stride, 0.0f, 12.0f, profiler_spline_stride > 0.0f ? "points under %.1f px" : "off");
+            ImGui::SetItemTooltip("md_render_debug_spline_stride (its default 4 px): a spline cluster's control points kept only every "
+                                  "2nd, 4th or 8th where the kept ones would lie closer than this many pixels apart (the cluster's and "
+                                  "its spline's ends always), the others dropped before their parts are made. Seen at the next raster");
+            md_render_debug_spline_stride(profiler_spline_stride);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderFloat("Spin", &profiler_spin, 0.0f, 2.0f, profiler_spin > 0.0f ? "%.2f deg a frame" : "off");
             ImGui::SetItemTooltip("The view turned about its up axis through what it looks at, the same angle every frame: "
