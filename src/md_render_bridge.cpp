@@ -63,6 +63,8 @@ static void free_pairs(md_gpu_stream_t s, PairSet* p) {
 struct BridgeRep {
     uint32_t      id = 0;               // Representation::node.id
     md_gpu_addr_t color = 0;            // uint32 RGBA8 per atom
+    md_render_pager_t* cpg = nullptr;   // replicas: instead, in pages (col), alike pages shared
+    md_render_paged_t  col = {};
     md_gpu_addr_t visible = 0;          // bitset over the atoms, uint32 words
     md_render_pager_t* vpg = nullptr;   // replicas: instead, in pages (vis)
     md_render_paged_t  vis = {};
@@ -78,7 +80,9 @@ static void free_rep(md_gpu_stream_t s, BridgeRep* r) {
     if (r->color)   md_gpu_free(s, r->color);
     if (r->visible) md_gpu_free(s, r->visible);
     if (r->vpg) md_render_pager_destroy(r->vpg, s);
+    if (r->cpg) md_render_pager_destroy(r->cpg, s);
     r->visible = 0; r->vpg = nullptr; r->vis = {};
+    r->cpg = nullptr; r->col = {};
     if (r->profile) md_gpu_free(s, r->profile);
     free_pairs(s, &r->pairs);
 }
@@ -1242,7 +1246,7 @@ static bool draws(const ApplicationState& state, const Representation& rep) {
     if (rep.type == RepresentationType::DipoleMoment || rep.type == RepresentationType::SimulationBox) return shape_shown(state, rep);
     if (!type_drawn(rep.type) || !rep.type_is_valid || !representation_shown(state, rep)) return false;
     const BridgeRep* r = find_rep(state.md_render_bridge, rep.node.id);
-    return r && r->color && (r->visible || r->vpg) && r->atom_count == state.md_render_bridge->atom_count;
+    return r && (r->color || r->cpg) && (r->visible || r->vpg) && r->atom_count == state.md_render_bridge->atom_count;
 }
 
 static BridgeRep* find_or_add_rep(MdRenderBridge* b, uint32_t id, md_allocator_i* alloc) {
@@ -1270,13 +1274,22 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
     if (!b->has_topo || count != b->atom_count || !colors) return;
     BridgeRep* r = find_or_add_rep(b, rep.node.id, state->allocator.persistent);
     if (r->atom_count != count) {
-        r->color   = realloc_gpu(b, r->color, count * sizeof(uint32_t));
-        if (!b->rep.on) r->visible = realloc_gpu(b, r->visible, bitset_words32((uint32_t)count) * 4);
+        if (!b->rep.on) {
+            r->color   = realloc_gpu(b, r->color, count * sizeof(uint32_t));
+            r->visible = realloc_gpu(b, r->visible, bitset_words32((uint32_t)count) * 4);
+        }
         r->visible_hash = 0;
         r->atom_count = (uint32_t)count;
     }
-    if (!r->color || (!b->rep.on && !r->visible)) return;
-    md_gpu_upload(b->stream, r->color, colors, count * sizeof(uint32_t));
+    if (!b->rep.on && (!r->color || !r->visible)) return;
+    if (b->rep.on) {      // in pages: pages of the same colours (the molecules of a type, by most modes) one slot
+        if (!r->cpg) r->cpg = md_render_pager_create(nullptr);
+        const auto t0 = std::chrono::steady_clock::now();
+        md_render_pager_write(r->cpg, b->stream, colors, (uint64_t)count * 4, 32, MD_MAX(b->rep.pg.shift, 5u), nullptr, 0, &r->col);
+        if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(r->cpg); fprintf(stderr, "replica: a representation's colours in %u slots of %u pages (%.1f MB), %u written, %.2f ms\n", ps.slots, ps.pages, (double)ps.slots * (4u << b->rep.pg.shift) / 1e6, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
+    } else {
+        md_gpu_upload(b->stream, r->color, colors, count * sizeof(uint32_t));
+    }
     b->content[MD_RENDER_CONTENT_APPEARANCE] += 1;
     // What it shows is geometry: rasterised again only when it changed
     const uint64_t hash = md_bitset_hash64(rep.atom_mask, count) | 1;
@@ -2451,7 +2464,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
         mr.color.mode = MD_RENDER_COLOR_POINTS;
         // What is not selected, dimmed while something is (to the selection colour's saturation)
         mr.color.desaturate_unmarked = dim;
-        mr.atom_color.data = r->color;
+        mr.atom_color = b->rep.on ? r->col : md_render_paged_t{ r->color, 0, 0, 0 };
         mr.visible = b->rep.on ? r->vis : md_render_paged_t{ r->visible, 0, 0, 0 };
         if (rep.type == RepresentationType::Bonds && !rep.sphere_fallback) {
             // The pairs its filter picks (md_render_bridge_rep_pairs), as thick as a licorice's sticks of the same scale
