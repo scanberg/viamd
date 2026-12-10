@@ -1624,8 +1624,9 @@ static void update_parts(MdRenderBridge* b, ApplicationState* state) {
     b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
 }
 
-// A representation in the copies of the scene: with an assembly shown once per part, of its atoms in its copies (the
-// part in the low bits of the key); else in its periodic images
+// A representation in the copies of the scene (md_render's copies: each of its instances, the molecules of a replica
+// representation, in each copy): with an assembly shown once per part, of its atoms in its copies (the part in the low
+// bits of the key); else in its periodic images
 static void emit_placed(MdRenderBridge* b, const ApplicationState* state, const md_render_mol_atoms_t& atoms, md_render_mol_rep_t mr,
                         const Representation& rep, md_allocator_i* alloc) {
     const size_t num_parts = md_array_size(b->parts);
@@ -1637,24 +1638,25 @@ static void emit_placed(MdRenderBridge* b, const ApplicationState* state, const 
             pa.visible.data = part.atoms;
             md_render_mol_rep_t pr = mr;
             pr.key = mr.key | (uint64_t)(p + 1);
-            pr.transform = &state->view.assembly_transforms[part.c0].elem[0][0];
-            pr.transform_count = part.c1 - part.c0;
+            pr.copy = &state->view.assembly_transforms[part.c0].elem[0][0];
+            pr.copy_count = part.c1 - part.c0;
             emit(b, &b->batches, pa, pr, alloc);
         }
         return;
     }
     const size_t copies = md_array_size(state->view.periodic_transforms);
     if (rep.periodic_images && copies > 1) {
-        mr.transform = &state->view.periodic_transforms[0].elem[0][0];
-        mr.transform_count = (uint32_t)copies;
+        mr.copy = &state->view.periodic_transforms[0].elem[0][0];
+        mr.copy_count = (uint32_t)copies;
     }
     emit(b, &b->batches, atoms, mr, alloc);
 }
 
-// The transform of the copy a hit is in, of the representation of key (emit_placed), if it is in one
+// The transform of copy `instance` (a hit's: of a replica, replica_hit made it its copy's), of the representation of key
+// (emit_placed), if it is in one
 static bool copy_transform(const MdRenderBridge* b, const ApplicationState& state, uint64_t key, uint32_t instance, md_float4x4_t* out) {
     const uint32_t part = (uint32_t)(key & 0xFFFF);
-    if (part > 0) {
+    if (part > 0 && part != 0xFFFF) {     // (0xFFFF: a replica representation's global bonds, in the periodic images)
         if (part > md_array_size(b->parts)) return false;
         const size_t c = (size_t)b->parts[part - 1].c0 + instance;
         if (c >= md_array_size(state.view.assembly_transforms)) return false;
@@ -2900,10 +2902,15 @@ static bool pair_middle(const MdRenderBridge* b, const MdRenderPanels* panels, c
 static bool replica_hit(const MdRenderBridge* b, const md_system_t& sys, md_render_mol_hit_t* mh) {
     const uint32_t t = (uint32_t)(mh->rep_key & 0xFFFF);
     if (!b->rep.on || t == 0 || t > b->rep.t.size()) return false;
-    // the instance is the molecule (a copy or a resident alike), its indices the template's
+    // the instance is a molecule (a copy or a resident alike) in a copy of the scene (md_render's copies: instance
+    // copy * molecules + molecule), its indices the template's
     const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t - 1];
-    if (mh->instance >= T.base.size()) return false;
-    const uint32_t base = T.base[mh->instance];
+    if (T.base.empty()) return false;
+    const uint32_t mol = mh->instance % (uint32_t)T.base.size();
+    const uint32_t base = T.base[mol];
+    // from here as the system's: its instance the copy (copy_transform), its key of no template nor part
+    mh->instance /= (uint32_t)T.base.size();
+    mh->rep_key &= ~0xFFFFull;
     // the atom is the molecule's already (the attributes' index, its offset added by md_render); the ids the template's
     switch (mh->kind) {
     case MD_RENDER_MOL_HIT_BOND: {
