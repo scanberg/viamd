@@ -570,7 +570,7 @@ int main(int argc, char** argv) {
 #else
 #error "Must define DEBUG or RELEASE"
 #endif
-    frame_alloc = md_vm_arena_create(MD_GIGABYTES(4));
+    frame_alloc = md_vm_arena_create(MD_GIGABYTES(64));     // address space: committed as used
 
     struct NotificationState {
         md_mutex_t lock;
