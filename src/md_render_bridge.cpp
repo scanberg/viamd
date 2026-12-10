@@ -537,7 +537,8 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         std::vector<md_part_idx_t> P;
         std::vector<md_urange_t> PR;
         {
-            std::vector<uint32_t> at(mol.atom_idx, mol.atom_idx + mol.count);
+            std::vector<uint32_t> at(mol.count);
+            for (size_t k = 0; k < mol.count; ++k) at[k] = (uint32_t)md_molecule_atom(&mol, k);
             std::sort(at.begin(), at.end());
             for (uint32_t a : at) {
                 if (!PR.empty() && a < PR.back().end) continue;
@@ -595,7 +596,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         const int ty = md_system_molecule_type_idx(sys, m);
         const md_molecule_t mol = md_system_molecule(sys, m);
         int32_t lo = INT32_MAX, hi = -1;
-        for (size_t i = 0; i < mol.count; ++i) { lo = MD_MIN(lo, mol.atom_idx[i]); hi = MD_MAX(hi, mol.atom_idx[i]); }
+        for (size_t i = 0; i < mol.count; ++i) { lo = MD_MIN(lo, md_molecule_atom(&mol, i)); hi = MD_MAX(hi, md_molecule_atom(&mol, i)); }
         const bool run = mol.count && (size_t)(hi - lo + 1) == mol.count;
         if (ty < 0 || !mol.count) { R.skipped++; continue; }
         units_of(mol, (uint32_t)lo, (uint32_t)(hi - lo + 1), run, us);

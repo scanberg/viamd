@@ -256,7 +256,7 @@ struct Contacts : viamd::EventHandler {
         } else {
             for (size_t m = 0; m < md_system_molecule_count(&sys); ++m) {
                 const md_molecule_t mol = md_system_molecule(&sys, m);
-                for (size_t k = 0; k < mol.count; ++k) atoms.push_back((uint32_t)mol.atom_idx[k]);
+                for (size_t k = 0; k < mol.count; ++k) atoms.push_back((uint32_t)md_molecule_atom(&mol, k));
                 off.push_back((uint32_t)atoms.size());
             }
         }

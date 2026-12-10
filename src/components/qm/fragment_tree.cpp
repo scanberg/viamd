@@ -1,3 +1,4 @@
+#include <vector>
 #include "fragment_tree.h"
 
 #include <md_system.h>
@@ -140,7 +141,7 @@ md_array(int32_t) molecule_residues(const Builder& b, size_t m) {
         // nor one seen before (sorted after)
         int32_t last = -1;
         for (size_t k = 0; k < mol.count; ++k) {
-            const int32_t r = b.atom_res[mol.atom_idx[k]];
+            const int32_t r = b.atom_res[md_molecule_atom(&mol, k)];
             if (r < 0 || r == last) continue;
             last = r;
             md_array_push(residues, r, b.temp);
@@ -172,7 +173,11 @@ void molecule_name(char* nm, size_t cap, const Builder& b, size_t m, const int32
         const md_molecule_t mol = md_system_molecule(sys, m);
         if (protein)      snprintf(nm, cap, "protein");
         else if (nucleic) snprintf(nm, cap, "nucleic acid");
-        else              hill_formula(nm, cap, sys, mol.atom_idx, mol.count);
+        else {
+            std::vector<int32_t> atoms(mol.count);
+            for (size_t k = 0; k < mol.count; ++k) atoms[k] = md_molecule_atom(&mol, k);
+            hill_formula(nm, cap, sys, atoms.data(), mol.count);
+        }
     }
 }
 
@@ -300,7 +305,7 @@ bool frag_tree_build(FragmentTree* out, const md_system_t* sys, const bool* incl
     for (size_t m = 0; m < num_mols; ++m) {
         const md_molecule_t mol = md_system_molecule(sys, m);
         bool any = include == nullptr;
-        for (size_t k = 0; k < mol.count && !any; ++k) any = include[mol.atom_idx[k]];
+        for (size_t k = 0; k < mol.count && !any; ++k) any = include[md_molecule_atom(&mol, k)];
         if (!any) continue;
         shown[m] = true;
         tmpl_count[sys->fragment.mol_template[m]]++;
