@@ -1832,7 +1832,7 @@ static void emit_shapes(MdRenderBridge* b, ApplicationState* state, md_allocator
         bt.count = x.count;
         bt.points.count    = 2 * x.count;
         bt.points.position = b->shape_pos + (uint64_t)x.first * sizeof(md_float3_t);
-        bt.points.color    = b->shape_col + (uint64_t)x.first * sizeof(uint32_t);
+        bt.points.color.data = b->shape_col + (uint64_t)x.first * sizeof(uint32_t);
         bt.color.mode      = MD_RENDER_COLOR_POINTS;
         bt.color.sharpness = 1.0f;
         bt.style.capsules  = x.style;
@@ -1948,7 +1948,7 @@ static void emit_glyphs(MdRenderBridge* b, ApplicationState* state, md_allocator
         bt.points.count    = n * per;
         bt.points.position = x->points;
         bt.points.stride   = 16;
-        bt.points.color    = x->colors;
+        bt.points.color.data = x->colors;
         bt.points.marks.data = x->marks;
         bt.color.mode      = MD_RENDER_COLOR_POINTS;
         bt.color.sharpness = 1.0f;
@@ -2133,7 +2133,7 @@ static void emit_meshes(MdRenderBridge* b, ApplicationState* state, md_allocator
             bt.style.triangles.normal = d.normal;
             bt.style.triangles.normal_stride = 16;
             if (colors) {
-                bt.points.color = colors;
+                bt.points.color.data = colors;
                 bt.color.mode = MD_RENDER_COLOR_POINTS;
                 if (tinted) {
                     for (int k = 0; k < 3; ++k) bt.color.tint[k] = srgb_to_linear1(MD_CLAMP(p.color.elem[k], 0.0f, 1.0f));
@@ -2447,7 +2447,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
         mr.color.mode = MD_RENDER_COLOR_POINTS;
         // What is not selected, dimmed while something is (to the selection colour's saturation)
         mr.color.desaturate_unmarked = dim;
-        mr.atom_color = r->color;
+        mr.atom_color.data = r->color;
         mr.visible = b->rep.on ? r->vis : md_render_paged_t{ r->visible, 0, 0, 0 };
         if (rep.type == RepresentationType::Bonds && !rep.sphere_fallback) {
             // The pairs its filter picks (md_render_bridge_rep_pairs), as thick as a licorice's sticks of the same scale
@@ -3480,7 +3480,7 @@ bool md_render_bridge_panels_draw(ApplicationState* state, MdRenderPanels** pp, 
         }
         mr.key = (PANEL_REP_BASE + r) << 16;
         mr.color.mode = MD_RENDER_COLOR_POINTS;
-        mr.atom_color = p->colors[pr.colors].color;
+        mr.atom_color.data = p->colors[pr.colors].color;
         mr.visible.data = p->reps[r].visible;
         if (pr.transform) {
             mr.transform = &p->reps[r].xf.elem[0][0];
