@@ -507,8 +507,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
     // chains, a user's bond); the bonds cut are global. A unit is a run of atoms (the attribute offsets), else its
     // molecule is kept whole. Units of the same atoms (particle types) and bonds within are one template.
     const size_t nm = md_system_molecule_count(sys), nt = md_system_molecule_type_count(sys);
-    const md_bond_conn_data_t& conn = sys->bond.conn;
-    const bool has_conn = conn.offset && conn.offset_count >= sys->atom.count + 1;
+    const bool has_conn = md_bond_has_conn(&sys->bond);
     auto key_of = [&](uint32_t lo, uint32_t n) {
         std::vector<int32_t> key;
         key.reserve((size_t)n * 3 + 1);
@@ -516,11 +515,11 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         for (uint32_t i = 0; i < n; ++i) key.push_back(sys->atom.type_idx ? (int32_t)sys->atom.type_idx[lo + i] : 0);
         if (has_conn) {
             for (uint32_t i = 0; i < n; ++i) {
-                for (uint32_t c = conn.offset[lo + i]; c < conn.offset[lo + i + 1]; ++c) {
-                    const uint32_t j = (uint32_t)conn.atom_idx[c];
+                for (md_bond_iter_t it = md_bond_iter(&sys->bond, lo + i); md_bond_iter_has_next(&it); md_bond_iter_next(&it)) {
+                    const uint32_t j = (uint32_t)md_bond_iter_atom_index(&it);
                     if (j <= lo + i || j >= lo + n) continue;
                     key.push_back((int32_t)i); key.push_back((int32_t)(j - lo));
-                    key.push_back(sys->bond.flags ? (int32_t)md_bond_kind(sys->bond.flags[conn.bond_idx[c]]) : 0);
+                    key.push_back((int32_t)md_bond_kind((md_bond_flags_t)md_bond_iter_bond_flags(&it)));
                 }
             }
         }
@@ -570,8 +569,8 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         for (uint32_t k = 0; k < np; ++k) if (strand[k] >= 0) { auto it = first_of_strand.emplace(strand[k], k); if (!it.second) join(it.first->second, k); }
         for (uint32_t x = 0; x < np; ++x) {
             for (uint32_t a = PR[x].beg; a < PR[x].end; ++a) {
-                for (uint32_t c = conn.offset[a]; c < conn.offset[a + 1]; ++c) {
-                    const uint32_t j = (uint32_t)conn.atom_idx[c];
+                for (md_bond_iter_t it = md_bond_iter(&sys->bond, a); md_bond_iter_has_next(&it); md_bond_iter_next(&it)) {
+                    const uint32_t j = (uint32_t)md_bond_iter_atom_index(&it);
                     if (j <= a) continue;
                     const uint32_t y = local(j);
                     if (y >= np || x == y || (strand[x] >= 0 && strand[y] >= 0 && strand[x] != strand[y])) continue;
@@ -652,16 +651,19 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         size_t global = 0, global_first = 0;
         std::vector<md_atom_pair_t> gp;
         std::vector<md_bond_flags_t> gf;
-        for (size_t i = 0; i < nb; ++i) {
-            const uint32_t a = (uint32_t)sys->bond.pairs[i].idx[0], e = (uint32_t)sys->bond.pairs[i].idx[1];
+        md_atom_pair_t bp;
+        md_bond_flags_t bf;
+        for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, nb); md_bond_walk_next(&w, &bp, &bf);) {
+            const size_t i = w.idx - 1;
+            const uint32_t a = (uint32_t)bp.idx[0], e = (uint32_t)bp.idx[1];
             if (a >= na || e >= na) continue;
             const uint32_t ma = mol_of(a), me = mol_of(e);
             if (i < sys->bond.count && ma == me) continue;      // (of a molecule of none: not drawn, as its atoms)
             words[a >> 6] |= 1ull << (a & 63);
             words[e >> 6] |= 1ull << (e & 63);
             global++;
-            gp.push_back(sys->bond.pairs[i]);
-            gf.push_back(sys->bond.flags ? sys->bond.flags[i] : (md_bond_flags_t)0);
+            gp.push_back(bp);
+            gf.push_back(bf);
             if (i < sys->bond.count) global_first++;
         }
         MdRenderBridge::Replica::Global& G = R.g;
@@ -676,9 +678,9 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
             const md_bitset_t resident = { 0, (uint32_t)na, words.data() };
             // the system with these bonds alone (no connectivity): no bond within a unit drawn twice
             md_system_t gs = *sys;
-            gs.bond.pairs = gp.data(); gs.bond.flags = gf.data();
+            gs.bond = {};
+            gs.bond.explicit_pairs = gp.data(); gs.bond.explicit_flags = gf.data();
             gs.bond.count = global_first; gs.bond.interaction_count = global - global_first;
-            gs.bond.conn = {};
             md_render_mol_plan_t plan = {};
             const md_gpu_addr_t gb = md_render_mol_plan(&plan, &gs, &resident, temp) ? md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu : 0;
             if (!gb || !md_render_mol_write(b->stream, &G.topo, &plan, gb, b->content)) {
@@ -2917,10 +2919,10 @@ static bool replica_hit(const MdRenderBridge* b, const md_system_t& sys, md_rend
     case MD_RENDER_MOL_HIT_BOND: {
         mh->kind = MD_RENDER_MOL_HIT_ATOM;
         if (mh->bond >= T.sys.bond.count) break;
-        const md_atom_pair_t p = T.sys.bond.pairs[mh->bond];
+        const md_atom_pair_t p = md_bond_pair(&T.sys.bond, (md_bond_idx_t)mh->bond);
         const uint32_t a = base + (uint32_t)p.idx[0], e = base + (uint32_t)p.idx[1];
-        for (md_bond_iter_t it = md_bond_iter(&sys.bond, a); it.i < it.end_idx; ++it.i) {
-            if ((uint32_t)sys.bond.conn.atom_idx[it.i] == e) { mh->bond = sys.bond.conn.bond_idx[it.i]; mh->kind = MD_RENDER_MOL_HIT_BOND; break; }
+        for (md_bond_iter_t it = md_bond_iter(&sys.bond, a); md_bond_iter_has_next(&it); md_bond_iter_next(&it)) {
+            if ((uint32_t)md_bond_iter_atom_index(&it) == e) { mh->bond = (uint32_t)md_bond_iter_bond_index(&it); mh->kind = MD_RENDER_MOL_HIT_BOND; break; }
         }
         break;
     }
@@ -2969,7 +2971,7 @@ static void mol_hit(const MdRenderBridge* b, const MdRenderPanels* panels, Appli
         // interaction over the sticks of a licorice (past the system's bonds), of the representation's range of them.
         if (mh.bond >= sys.bond.count) {
             set_hit(*state, hit, PickingDomain_Bond, (mh.rep_key >> 16) - 1, (uint32_t)(mh.bond - sys.bond.count));
-        } else if (pair_middle(b, panels, *state, mh, sys.bond.pairs[mh.bond])) {
+        } else if (pair_middle(b, panels, *state, mh, md_bond_pair(&sys.bond, (md_bond_idx_t)mh.bond))) {
             set_hit(*state, hit, PickingDomain_Bond, 0, mh.bond);
         } else {
             set_hit(*state, hit, PickingDomain_Atom, 0, mh.atom);
@@ -2993,7 +2995,7 @@ static void mol_hit(const MdRenderBridge* b, const MdRenderPanels* panels, Appli
             pair = rep->bond_pairs[mh.bond];
             key = rep_id;
         } else if (rep && rep->type != RepresentationType::Bonds && mh.bond < sys.bond.count) {
-            pair = sys.bond.pairs[mh.bond];
+            pair = md_bond_pair(&sys.bond, (md_bond_idx_t)mh.bond);
         } else if (rep && rep->type != RepresentationType::Bonds && delta && mh.bond - sys.bond.count < delta->num_formed) {
             pair = delta->formed_pair[mh.bond - sys.bond.count];
         } else {

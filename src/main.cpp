@@ -2439,7 +2439,7 @@ static void draw_main_menu(ApplicationState* data) {
                         md_bitset_iter_t it = md_bitset_iter(delta->broken);
                         while (md_bitset_iter_next(&it)) {
                             if (it.idx >= data->mold.sys.bond.count) break;
-                            const md_atom_pair_t p = data->mold.sys.bond.pairs[it.idx];
+                            const md_atom_pair_t p = md_bond_pair(&data->mold.sys.bond, (md_bond_idx_t)it.idx);
                             md_bitmask_set_bit(&data->selection.highlight_mask, (uint32_t)p.idx[0]);
                             md_bitmask_set_bit(&data->selection.highlight_mask, (uint32_t)p.idx[1]);
                         }

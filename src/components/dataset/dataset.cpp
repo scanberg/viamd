@@ -1392,8 +1392,9 @@ struct Dataset : viamd::EventHandler {
 
         // Both ranges: the bond graph, then the interactions
         c.bonds_interaction = sys.bond.interaction_count;
-        for (size_t b = 0; b < sys.bond.count + sys.bond.interaction_count; ++b) {
-            const uint32_t f = sys.bond.flags ? (uint32_t)sys.bond.flags[b] : 0u;
+        md_bond_flags_t bf;
+        for (md_bond_walk_t w = md_bond_walk(&sys.bond, 0, sys.bond.count + sys.bond.interaction_count); md_bond_walk_next(&w, nullptr, &bf);) {
+            const uint32_t f = (uint32_t)bf;
             if (md_bond_kind((md_bond_flags_t)f) == MD_BOND_KIND_ELASTIC) {
                 c.bonds_elastic += 1;
                 continue;
@@ -2050,10 +2051,12 @@ struct Dataset : viamd::EventHandler {
             if (ImGui::IsItemHovered()) {
                 md_bitmask_t* hb = &data.selection.highlight_mask;
                 md_bitmask_clear(hb);
-                for (size_t b = 0; b < sys.bond.count + sys.bond.interaction_count; ++b) {
-                    if (sys.bond.flags && md_bond_origin(sys.bond.flags[b]) == MD_BOND_ORIGIN_USER) {
-                        md_bitmask_set_bit(hb, (uint32_t)sys.bond.pairs[b].idx[0]);
-                        md_bitmask_set_bit(hb, (uint32_t)sys.bond.pairs[b].idx[1]);
+                md_atom_pair_t bp;
+                md_bond_flags_t bf;
+                for (md_bond_walk_t w = md_bond_walk(&sys.bond, 0, sys.bond.count + sys.bond.interaction_count); md_bond_walk_next(&w, &bp, &bf);) {
+                    if (md_bond_origin(bf) == MD_BOND_ORIGIN_USER) {
+                        md_bitmask_set_bit(hb, (uint32_t)bp.idx[0]);
+                        md_bitmask_set_bit(hb, (uint32_t)bp.idx[1]);
                     }
                 }
             }
@@ -3782,12 +3785,13 @@ struct Dataset : viamd::EventHandler {
     // the workspace
     void draw_bonds_tab(ApplicationState& data) {
         md_system_t& sys = data.mold.sys;
-        const uint64_t key = sys.topology_version ^ (uint64_t)(uintptr_t)sys.bond.flags ^ ((uint64_t)sys.bond.count << 40);
+        const uint64_t key = sys.topology_version ^ (uint64_t)(uintptr_t)sys.bond.explicit_flags ^ (uint64_t)(uintptr_t)sys.bond.tmpl_flags ^ ((uint64_t)sys.bond.count << 40);
         if (bond_counts.key != key) {
             bond_counts = {};
             bond_counts.key = key;
-            for (size_t i = 0; i < sys.bond.count + sys.bond.interaction_count; ++i) {
-                bond_counts.origin[md_bond_origin(sys.bond.flags[i]) & 3] += 1;
+            md_bond_flags_t bf;
+            for (md_bond_walk_t w = md_bond_walk(&sys.bond, 0, sys.bond.count + sys.bond.interaction_count); md_bond_walk_next(&w, nullptr, &bf);) {
+                bond_counts.origin[md_bond_origin(bf) & 3] += 1;
             }
             bond_counts.interactions = sys.bond.interaction_count;
         }

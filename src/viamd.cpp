@@ -433,9 +433,11 @@ static void tooltip_atom(TooltipLines* req, const ApplicationState& state, uint3
     // Of a metallic phase: an atom of a metallic bond (md_bond_metallic_atoms), which only a metal is. A metal takes no
     // part in the perception, which gives it no hybridization, so only an atom without one is looked for in the bonds.
     if (hyb == MD_HYBRIDIZATION_UNKNOWN && z > 1) {
-        for (size_t i = 0; i < sys.bond.count; ++i) {
-            const md_atom_pair_t p = sys.bond.pairs[i];
-            if (md_bond_kind(sys.bond.flags[i]) == MD_BOND_KIND_METALLIC && (p.idx[0] == (md_atom_idx_t)atom_idx || p.idx[1] == (md_atom_idx_t)atom_idx)) {
+        // Outside the graph: past the compact bonds (md_bond_data_t, COMPACT), which are of it
+        md_atom_pair_t p;
+        md_bond_flags_t f;
+        for (md_bond_walk_t w = md_bond_walk(&sys.bond, sys.bond.compact_count, sys.bond.count); md_bond_walk_next(&w, &p, &f);) {
+            if (md_bond_kind(f) == MD_BOND_KIND_METALLIC && (p.idx[0] == (md_atom_idx_t)atom_idx || p.idx[1] == (md_atom_idx_t)atom_idx)) {
                 tooltip_row(req, MD_STR_LIT("metallic"), "True");
                 break;
             }
@@ -462,13 +464,15 @@ static md_bond_idx_t tooltip_stored_bond(const md_system_t& sys, md_atom_pair_t 
     const md_bond_data_t* bd = &sys.bond;
     const md_bond_kind_t kind = md_bond_kind(flags);
     md_bond_idx_t b = md_bond_find(bd, pair.idx[0], pair.idx[1]);
-    if (b >= 0 && md_bond_kind(bd->flags[b]) == kind) return b;
+    if (b >= 0 && md_bond_kind(md_bond_flags(bd, b)) == kind) return b;
     b = md_bond_find_interaction(bd, pair.idx[0], pair.idx[1]);
-    if (b >= 0 && md_bond_kind(bd->flags[b]) == kind) return b;
-    for (size_t i = 0; i < bd->count; ++i) {
-        const md_atom_pair_t p = bd->pairs[i];
+    if (b >= 0 && md_bond_kind(md_bond_flags(bd, b)) == kind) return b;
+    // Outside the graph: past the compact bonds (md_bond_data_t, COMPACT), which are of it
+    md_atom_pair_t p;
+    md_bond_flags_t f;
+    for (md_bond_walk_t w = md_bond_walk(bd, bd->compact_count, bd->count); md_bond_walk_next(&w, &p, &f);) {
         const bool same = (p.idx[0] == pair.idx[0] && p.idx[1] == pair.idx[1]) || (p.idx[0] == pair.idx[1] && p.idx[1] == pair.idx[0]);
-        if (same && md_bond_kind(bd->flags[i]) == kind) return (md_bond_idx_t)i;
+        if (same && md_bond_kind(f) == kind) return (md_bond_idx_t)(w.idx - 1);
     }
     return -1;
 }
@@ -6253,17 +6257,18 @@ static PickedBondSource bond_between(const ApplicationState& app, md_atom_pair_t
     if (a < 0 || b < 0 || (size_t)a >= sys.atom.count || (size_t)b >= sys.atom.count) return PickedBondSource::Unbonded;
     md_bond_idx_t idx = md_system_bond_find(&sys, a, b);
     if (idx == -1) idx = md_bond_find_interaction(&sys.bond, a, b);
-    if (idx == -1 && sys.bond.pairs && sys.bond.flags) {
+    if (idx == -1) {
         // The elastic and metallic bonds have no connectivity: all of the range is looked through, as for the tooltip
-        // of an atom of a metal
-        for (size_t i = 0; i < sys.bond.count && idx == -1; ++i) {
-            if (md_bond_is_graph(sys.bond.flags[i])) continue;
-            const md_atom_pair_t p = sys.bond.pairs[i];
-            if ((p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a)) idx = (md_bond_idx_t)i;
+        // of an atom of a metal; past the compact bonds (md_bond_data_t, COMPACT), which are of the graph
+        md_atom_pair_t p;
+        md_bond_flags_t f;
+        for (md_bond_walk_t w = md_bond_walk(&sys.bond, sys.bond.compact_count, sys.bond.count); idx == -1 && md_bond_walk_next(&w, &p, &f);) {
+            if (md_bond_is_graph(f)) continue;
+            if ((p.idx[0] == a && p.idx[1] == b) || (p.idx[0] == b && p.idx[1] == a)) idx = (md_bond_idx_t)(w.idx - 1);
         }
     }
     if (idx != -1) {
-        *flags = (size_t)idx < sys.bond.count ? frame_bond_flags(app, (size_t)idx, sys.bond.flags[idx]) : md_system_bond_flags(&sys, idx);
+        *flags = (size_t)idx < sys.bond.count ? frame_bond_flags(app, (size_t)idx, md_bond_flags(&sys.bond, idx)) : md_system_bond_flags(&sys, idx);
         return PickedBondSource::System;
     }
     const md_bond_delta_t* delta = bond_tracking_delta(&app);
@@ -6294,8 +6299,8 @@ bool picked_bond(const ApplicationState& app, const PickingHit& hit, md_atom_pai
     const md_system_t& sys = app.mold.sys;
     const size_t idx = hit.local_idx;
     if (idx < sys.bond.count) {
-        *pair = sys.bond.pairs[idx];
-        *flags = frame_bond_flags(app, idx, sys.bond.flags[idx]);
+        *pair = md_bond_pair(&sys.bond, (md_bond_idx_t)idx);
+        *flags = frame_bond_flags(app, idx, md_bond_flags(&sys.bond, (md_bond_idx_t)idx));
         *source = PickedBondSource::System;
         return true;
     }
