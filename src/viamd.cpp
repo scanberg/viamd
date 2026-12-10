@@ -1934,8 +1934,11 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
                 // A topology replaces bonds (and with them structures), which the GPU holds a copy of: the system
                 // is inferred again by it (md_itp_system_supplement, md_topology_system_supplement), all of what is
                 // derived in a new arena, so what is built of that is built again
-                state->mold.dirty_gpu_buffers |= MolBit_DirtyBonds;
-                if (!topology_first && state->mold.sys.topology_version != topology_version) system_inferred_refresh(state);
+                // (For a topology first, the system has no bonds until its inference is published, which marks them)
+                if (!topology_first) {
+                    state->mold.dirty_gpu_buffers |= MolBit_DirtyBonds;
+                    if (state->mold.sys.topology_version != topology_version) system_inferred_refresh(state);
+                }
                 // attr() in the script resolves against the table when it is compiled.
                 state->script.compile_ir = true;
                 if (role == FileRole_Series) {
@@ -6937,7 +6940,7 @@ bool file_queue_full(const FileQueue* queue) {
 void file_queue_push(FileQueue* queue, md_str_t path, FileFlags flags) {
     MD_ASSERT(queue);
     MD_ASSERT(!file_queue_full(queue));
-    int prio = 5;
+    int prio = 6;
 
 
     md_str_t ext = md_path_ext(path);
@@ -6950,15 +6953,20 @@ void file_queue_push(FileQueue* queue, md_str_t path, FileFlags flags) {
         LoaderFlags loader_flags = detected.flags;
         if (md_str_eq(ext, WORKSPACE_FILE_EXTENSION)) {
             prio = 1;
-        } else if (loader_flags & LoaderFlag_System) {
+        } else if ((loader_flags & LoaderFlag_System) && (loader_flags & LoaderFlag_NeedsCoordinates)) {
+            // A topology without coordinates (a PSF, a prmtop) before the structure file it may come with: it waits, and
+            // the structure builds the system and has it applied at once, before the structure's inference has run,
+            // which it then replaces (one inference, not the structure's and the topology's: load_data, topology_first)
             prio = 2;
+        } else if (loader_flags & LoaderFlag_System) {
+            prio = 3;
         } else if (loader_flags & LoaderFlag_Temporal) {
             // Joins the trajectory's run, so it goes after the trajectory when both are dropped
-            prio = 4;
+            prio = 5;
         } else if (loader_flags & (LoaderFlag_Trajectory | LoaderFlag_Supplemental | LoaderFlag_Coordinates)) {
             // A supplemental file (a topology) needs the system in place, same as a trajectory; coordinates are
             // for a topology, which is a system file
-            prio = 3;
+            prio = 4;
         } else {
             flags |= FileFlags_ShowDialogue;
         }
