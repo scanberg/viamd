@@ -1078,11 +1078,12 @@ FilterResult filter_bonds(Language, md_array(md_atom_pair_t)* dst, md_array(uint
             memset(in, 0, na);
             for (uint32_t k = 0; k < v.offsets[v.num_sets]; ++k) if (v.atoms[k] < na) in[v.atoms[k]] = 1;
             const size_t total = sys->bond.count + sys->bond.interaction_count;
-            for (size_t i = 0; i < total; ++i) {
-                const md_atom_pair_t p = sys->bond.pairs[i];
+            md_atom_pair_t p;
+            md_bond_flags_t pf;
+            for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, total); md_bond_walk_next(&w, &p, &pf);) {
                 if ((size_t)p.idx[0] < na && (size_t)p.idx[1] < na && in[p.idx[0]] && in[p.idx[1]]) {
                     md_array_push(*dst, p, alloc);
-                    if (flags) md_array_push(*flags, (uint32_t)sys->bond.flags[i], alloc);
+                    if (flags) md_array_push(*flags, (uint32_t)pf, alloc);
                 }
             }
         }

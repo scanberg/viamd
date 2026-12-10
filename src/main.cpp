@@ -2629,7 +2629,7 @@ static void draw_main_menu(ApplicationState* data) {
                         md_bitset_iter_t it = md_bitset_iter(delta->broken);
                         while (md_bitset_iter_next(&it)) {
                             if (it.idx >= data->mold.sys.bond.count) break;
-                            const md_atom_pair_t p = data->mold.sys.bond.pairs[it.idx];
+                            const md_atom_pair_t p = md_bond_pair(&data->mold.sys.bond, (md_bond_idx_t)it.idx);
                             md_bitmask_set_bit(&data->selection.highlight_mask, (uint32_t)p.idx[0]);
                             md_bitmask_set_bit(&data->selection.highlight_mask, (uint32_t)p.idx[1]);
                         }
@@ -7239,7 +7239,7 @@ static void update_md_buffers(ApplicationState* data) {
         if (delta && (delta->num_formed > 0 || !md_bitset_empty(delta->broken))) {
             const size_t count = sys.bond.count + delta->num_formed;
             md_atom_pair_t* pairs = (md_atom_pair_t*)md_vm_arena_push(data->allocator.frame, sizeof(md_atom_pair_t) * count);
-            if (sys.bond.count) md_memcpy(pairs, sys.bond.pairs, sizeof(md_atom_pair_t) * sys.bond.count);
+            md_bond_get(pairs, nullptr, &sys.bond, 0, sys.bond.count);
             md_bitset_iter_t it = md_bitset_iter(delta->broken);
             while (md_bitset_iter_next(&it)) {
                 if (it.idx < sys.bond.count) pairs[it.idx].idx[1] = pairs[it.idx].idx[0];
@@ -7247,7 +7247,10 @@ static void update_md_buffers(ApplicationState* data) {
             if (delta->num_formed) md_memcpy(pairs + sys.bond.count, delta->formed_pair, sizeof(md_atom_pair_t) * delta->num_formed);
             md_gl_mol_set_bonds(data->mold.gl_mol, 0, (uint32_t)count, pairs, sizeof(md_atom_pair_t));
         } else {
-            md_gl_mol_set_bonds(data->mold.gl_mol, 0, (uint32_t)sys.bond.count, sys.bond.pairs, sizeof(md_atom_pair_t));
+            // Of either form (md_bond_data_t, COMPACT): as an array, for the upload
+            md_atom_pair_t* pairs = (md_atom_pair_t*)md_vm_arena_push(data->allocator.frame, sizeof(md_atom_pair_t) * MD_MAX(sys.bond.count, 1));
+            md_bond_get(pairs, nullptr, &sys.bond, 0, sys.bond.count);
+            md_gl_mol_set_bonds(data->mold.gl_mol, 0, (uint32_t)sys.bond.count, pairs, sizeof(md_atom_pair_t));
         }
         // The orders of the frame shown where the bonds tracked changed them (bond_tracking_chem)
         md_gl_mol_set_bond_orders(data->mold.gl_mol, &sys, delta, bond_tracking_chem(data));
@@ -7848,8 +7851,8 @@ static float bond_length_limit(ApplicationState* state) {
         const md_system_state_t& frame = state->mold.state;
         float max_d2 = 0.0f;
         if (frame.xyz && frame.num_atoms == sys.atom.count) {
-            for (size_t i = 0; i < sys.bond.count; ++i) {
-                const md_atom_pair_t pair = sys.bond.pairs[i];
+            md_atom_pair_t pair;
+            for (md_bond_walk_t w = md_bond_walk(&sys.bond, 0, sys.bond.count); md_bond_walk_next(&w, &pair, nullptr);) {
                 if ((size_t)pair.idx[0] < frame.num_atoms && (size_t)pair.idx[1] < frame.num_atoms) {
                     max_d2 = MD_MAX(max_d2, md_float3_distance_squared(frame.xyz[pair.idx[0]], frame.xyz[pair.idx[1]]));
                 }

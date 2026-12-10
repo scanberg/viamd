@@ -1009,8 +1009,8 @@ void representation_set_weak_bonds(ApplicationState* state, Representation* rep)
     const md_bond_flags_t* flags = nullptr;   // Of the bonds, which give their dashes
     size_t count = 0;
     if (rep->type == RepresentationType::Licorice || rep->type == RepresentationType::BallAndStick) {
-        pairs = sys.bond.pairs ? sys.bond.pairs + sys.bond.count : nullptr;
-        flags = sys.bond.flags ? sys.bond.flags + sys.bond.count : nullptr;
+        pairs = md_bond_interaction_pairs(&sys.bond);
+        flags = md_bond_interaction_flags(&sys.bond);
         count = pairs && flags ? sys.bond.interaction_count : 0;
     } else if (rep->type == RepresentationType::Bonds) {
         pairs = rep->bond_pairs;
@@ -1036,7 +1036,9 @@ void representation_set_weak_bonds(ApplicationState* state, Representation* rep)
         // pair without one (a bond formed in a frame) counts as covalent.
         md_bond_flags_t* found = (md_bond_flags_t*)md_vm_arena_push(state->allocator.frame, sizeof(md_bond_flags_t) * count);
         // The interactions have no connectivity: sorted by their atoms once, to be found by bisection
-        const size_t nc_count = sys.bond.pairs && sys.bond.flags ? sys.bond.interaction_count : 0;
+        const md_atom_pair_t* nc_pairs = md_bond_interaction_pairs(&sys.bond);
+        const md_bond_flags_t* nc_flags = md_bond_interaction_flags(&sys.bond);
+        const size_t nc_count = nc_pairs && nc_flags ? sys.bond.interaction_count : 0;
         uint64_t* nc_keys = nc_count ? (uint64_t*)md_vm_arena_push(state->allocator.frame, sizeof(uint64_t) * nc_count) : nullptr;
         auto pair_key = [](int32_t a, int32_t b) -> uint64_t {
             const uint32_t lo = (uint32_t)MD_MIN(a, b), hi = (uint32_t)MD_MAX(a, b);
@@ -1044,7 +1046,7 @@ void representation_set_weak_bonds(ApplicationState* state, Representation* rep)
         };
         for (size_t i = 0; i < nc_count; ++i) {
             // Unique: an atom pair has one bond at most
-            const md_atom_pair_t p = sys.bond.pairs[sys.bond.count + i];
+            const md_atom_pair_t p = nc_pairs[i];
             nc_keys[i] = pair_key(p.idx[0], p.idx[1]);
         }
         size_t* nc_order = nc_count ? (size_t*)md_vm_arena_push(state->allocator.frame, sizeof(size_t) * nc_count) : nullptr;
@@ -1056,13 +1058,13 @@ void representation_set_weak_bonds(ApplicationState* state, Representation* rep)
             if (a < 0 || b < 0 || (size_t)a >= sys.atom.count || (size_t)b >= sys.atom.count) continue;
             const md_bond_idx_t bond = md_bond_find(&sys.bond, a, b);
             if (bond != -1) {
-                found[i] = sys.bond.flags[bond];
+                found[i] = md_bond_flags(&sys.bond, bond);
                 continue;
             }
             const uint64_t key = pair_key(a, b);
             const size_t* it = std::lower_bound(nc_order, nc_order + nc_count, key, [nc_keys](size_t x, uint64_t k) { return nc_keys[x] < k; });
             if (it != nc_order + nc_count && nc_keys[*it] == key) {
-                found[i] = sys.bond.flags[sys.bond.count + *it];
+                found[i] = nc_flags[*it];
             }
         }
         flags = found;
@@ -1074,7 +1076,7 @@ size_t representation_weak_bond_count(const ApplicationState& state, const Repre
     const md_system_t& sys = state.mold.sys;
     if (rep.type == RepresentationType::Licorice || rep.type == RepresentationType::BallAndStick) {
         // As representation_set_weak_bonds gives them
-        return rep.interaction_bonds && sys.bond.pairs && sys.bond.flags ? sys.bond.interaction_count : 0;
+        return rep.interaction_bonds && md_bond_interaction_pairs(&sys.bond) && md_bond_interaction_flags(&sys.bond) ? sys.bond.interaction_count : 0;
     }
     if (rep.type == RepresentationType::Bonds) {
         return md_array_size(rep.bond_pairs);
@@ -1099,7 +1101,7 @@ bool representation_weak_bond_pair(md_atom_pair_t* pair, const ApplicationState&
     const Representation& rep = state.representation.reps[idx];
     if (i >= representation_weak_bond_count(state, rep)) return false;
     // Those of a licorice are the interactions of the system, all of them in order
-    *pair = rep.type == RepresentationType::Bonds ? rep.bond_pairs[i] : state.mold.sys.bond.pairs[state.mold.sys.bond.count + i];
+    *pair = rep.type == RepresentationType::Bonds ? rep.bond_pairs[i] : md_bond_interaction_pairs(&state.mold.sys.bond)[i];
     return true;
 }
 
@@ -3997,8 +3999,9 @@ static bool system_has_bond_kind(const md_system_t& sys, md_bond_kind_t kind) {
     if (version != sys.topology_version || version == 0) {
         version = sys.topology_version;
         kinds = 0;
-        for (size_t i = 0; i < sys.bond.count && sys.bond.flags; ++i) {
-            kinds |= 1u << ((uint32_t)md_bond_kind(sys.bond.flags[i]) >> 5);
+        md_bond_flags_t f;
+        for (md_bond_walk_t w = md_bond_walk(&sys.bond, 0, sys.bond.count); md_bond_walk_next(&w, nullptr, &f);) {
+            kinds |= 1u << ((uint32_t)md_bond_kind(f) >> 5);
         }
     }
     return (kinds >> ((uint32_t)kind >> 5)) & 1u;
