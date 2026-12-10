@@ -187,7 +187,7 @@ struct MdRenderBridge {
         // drawn exact from them; any other unit as a copy of its template); written per page, as they come in and
         // when the positions change. The pool grows (doubling) and holds what is present alone.
         struct Pages {
-            uint32_t              shift = 12;
+            uint32_t              shift = 6;            // pages of 64 atoms (VIAMD_PAGE_SHIFT)
             std::vector<uint32_t> slot;           // per page
             std::vector<uint32_t> free;           // the pool's free slots
             std::vector<uint64_t> loaded;         // per slot: the positions (pos_version) it holds, 0 none
