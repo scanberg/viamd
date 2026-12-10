@@ -1672,6 +1672,16 @@ LoadResult load_data_from_file(ApplicationState* state, md_str_t filepath, const
     return load_in_order(&state->files.pending, ops, filepath, load_state);
 }
 
+// A GROMACS topology (.top, .itp) waiting in the queue: a supplement which replaces the bonds of the system loaded before
+// it, so that system's inference waits for it (SystemInference::held)
+static bool file_queue_has_gromacs_topology(const FileQueue* queue) {
+    for (uint32_t i = queue->tail; i != queue->head; i = (i + 1) % MD_COUNTOF(queue->arr)) {
+        const md_str_t ext = md_path_ext(queue->arr[i].path);
+        if (md_str_eq_ignore_case(ext, MD_STR_LIT("top")) || md_str_eq_ignore_case(ext, MD_STR_LIT("itp"))) return true;
+    }
+    return false;
+}
+
 // ### INFERENCE IN THE BACKGROUND ###
 //
 // The work (md_system_infer_prepare) shares the core of the system, which nothing writes until it is published or
@@ -1730,6 +1740,7 @@ void system_inference_start(ApplicationState* app, const md_system_state_t* stat
     inf.done = false;
     inf.pending = true;
     inf.restart = false;
+    inf.held = false;
 
     SystemInference* p = &inf;
     inf.job.start(MD_STR_LIT("Inferring structure"),
@@ -1901,17 +1912,18 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
             // backbone data.
             if (state->script.eval) script::eval_interrupt(state->script.eval);
             // A supplement adds to the system as inferred, as it did before inference went to the background. Except a
-            // topology (a PSF, a prmtop) for a system not inferred yet (a structure file just loaded, its inference
+            // topology (a PSF, a prmtop, a GROMACS .top or .itp) for a system not inferred yet (a structure file just loaded, its inference
             // under way): the topology's bonds replace those that inference finds, and the system is inferred once,
             // after it, on the pool. Finished first, its inference was thrown away by the supplement's own.
-            const bool topology_first = (load_state.flags & LoaderFlag_NeedsCoordinates) && !state->mold.sys.derived_arena &&
-                                        system_inference_pending(*state);
+            const bool replaces_bonds = (load_state.flags & LoaderFlag_NeedsCoordinates) || load_state.type == LoaderType_ITP;
+            const bool topology_first = replaces_bonds && !state->mold.sys.derived_arena && system_inference_pending(*state);
             if (topology_first) {
                 SystemInference& inf = state->mold.inference;
                 inf.job.cancel_and_wait();
                 inference_discard_work(inf);
                 inf.pending = false;
                 inf.restart = false;
+                inf.held = false;
             } else {
                 system_inference_finish(state);
             }
@@ -1997,8 +2009,14 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
             if (opens_own_run) {
                 open_run(state, path_to_file, load_state);
             }
-            // After the run is opened, which interrupts what runs on the pool
-            system_inference_start(state, nullptr);
+            // After the run is opened, which interrupts what runs on the pool. Held back when a GROMACS topology follows in
+            // the queue (dropped with the structure file): its bonds replace those inference would find, and the system is
+            // inferred once, with them (as a PSF dropped with its structure, which waits for it: load_order.h)
+            if (file_queue_has_gromacs_topology(&state->file_queue)) {
+                state->mold.inference.held = true;
+            } else {
+                system_inference_start(state, nullptr);
+            }
         } else if (role == FileRole_Trajectory) {
             if (!state->mold.sys.atom.count) {
                 VIAMD_LOG_ERROR("Before loading a trajectory, molecular data needs to be present");
@@ -7003,6 +7021,11 @@ FileQueue::Entry file_queue_pop(FileQueue* queue) {
 
 void file_queue_process(ApplicationState* state) {
     MD_ASSERT(state);
+    // A structure's inference held for a topology which did not take it up (it failed before, or was of other atoms)
+    if (state->mold.inference.held && !file_queue_has_gromacs_topology(&state->file_queue)) {
+        state->mold.inference.held = false;
+        system_inference_start(state, nullptr);
+    }
     if (!file_queue_empty(&state->file_queue) && !state->load_dataset.show_window) {
         FileQueue::Entry e = file_queue_pop(&state->file_queue);
 
