@@ -54,12 +54,69 @@ static void free_pairs(md_gpu_stream_t s, PairSet* p) {
     *p = {};
 }
 
+// PROTOTYPE (replicas): an array of the atoms' attributes in pages (md_render_points_t's pages), as a VM's with its
+// constant pages shared: a table (uint32 per page, its slot) and a pool of the slots, those of the constants first
+// (one each, standing for every page of that value), then each mixed page's
+struct PagedArray {
+    md_gpu_addr_t table = 0, pool = 0;
+    size_t        table_cap = 0, pool_cap = 0;     // bytes
+    uint32_t      slots = 0;                       // in the pool
+};
+static void free_paged(md_gpu_stream_t s, PagedArray* p) {
+    if (p->table) md_gpu_free(s, p->table);
+    if (p->pool)  md_gpu_free(s, p->pool);
+    *p = {};
+}
+// `bytes` of data in pages of `page` bytes, each page of one of the `nc` byte values `consts` (in its bytes of data;
+// past them, unread) its constant's slot, any other its own
+static bool paged_upload(md_gpu_stream_t s, PagedArray* p, const uint8_t* data, size_t bytes, size_t page, const uint8_t* consts, uint32_t nc) {
+    const size_t np = (bytes + page - 1) / page;
+    std::vector<uint32_t> table(np);
+    std::vector<uint8_t>  pool((size_t)nc * page);
+    for (uint32_t c = 0; c < nc; ++c) memset(pool.data() + (size_t)c * page, consts[c], page);
+    uint32_t slots = nc;
+    for (size_t q = 0; q < np; ++q) {
+        const uint8_t* d = data + q * page;
+        const size_t   n = MD_MIN(page, bytes - q * page);
+        uint32_t t = UINT32_MAX;
+        for (uint32_t c = 0; c < nc && t == UINT32_MAX; ++c) {
+            size_t k = 0;
+            while (k < n && d[k] == consts[c]) ++k;
+            if (k == n) t = c;
+        }
+        if (t == UINT32_MAX) {
+            t = slots++;
+            pool.resize((size_t)slots * page, 0);
+            memcpy(pool.data() + (size_t)t * page, d, n);
+        }
+        table[q] = t;
+    }
+    if (np * 4 > p->table_cap) {
+        if (p->table) md_gpu_free(s, p->table);
+        p->table = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, np * 4).gpu;
+        p->table_cap = p->table ? np * 4 : 0;
+    }
+    if (pool.size() > p->pool_cap) {
+        if (p->pool) md_gpu_free(s, p->pool);
+        const size_t cap = MD_MAX(pool.size(), p->pool_cap * 2);
+        p->pool = md_gpu_malloc(s, MD_GPU_MEM_DEVICE, cap).gpu;
+        p->pool_cap = p->pool ? cap : 0;
+    }
+    if (!p->table || !p->pool) return false;
+    md_gpu_upload(s, p->table, table.data(), np * 4);
+    md_gpu_upload(s, p->pool, pool.data(), pool.size());
+    p->slots = slots;
+    return true;
+}
+static constexpr uint32_t ATTR_PAGE_SHIFT = 12;    // replicas' attributes: pages of 4096 atoms
+
 // A representation's arrays on the GPU: its atoms' colours and which it shows, as md_gl has them (rep_colors), and the
 // profile of its cartoon
 struct BridgeRep {
     uint32_t      id = 0;               // Representation::node.id
     md_gpu_addr_t color = 0;            // uint32 RGBA8 per atom
-    md_gpu_addr_t visible = 0;          // bitset over the atoms, uint32 words
+    md_gpu_addr_t visible = 0;          // bitset over the atoms, uint32 words (replicas: vpg's pool)
+    PagedArray    vpg;                  // replicas: visible in pages
     uint64_t      visible_hash = 0;     // of what it holds
     uint32_t      atom_count = 0;
     bool          seen = false;         // still a representation (render)
@@ -70,7 +127,8 @@ struct BridgeRep {
 
 static void free_rep(md_gpu_stream_t s, BridgeRep* r) {
     if (r->color)   md_gpu_free(s, r->color);
-    if (r->visible) md_gpu_free(s, r->visible);
+    if (r->vpg.pool) free_paged(s, &r->vpg); else if (r->visible) md_gpu_free(s, r->visible);
+    r->visible = 0;
     if (r->profile) md_gpu_free(s, r->profile);
     free_pairs(s, &r->pairs);
 }
@@ -95,7 +153,8 @@ struct MdRenderBridge {
     md_gpu_addr_t        dynamic = 0;
     uint64_t             dynamic_bytes = 0;        // its size: topo.dynamic_size, dynamic_size_velocity once something moves
     uint64_t             topo_bytes = 0;           // the topology block's size (the memory line, md_render_bridge_debug_text)
-    md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write)
+    md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write); replicas: marks_pg's pool
+    PagedArray           marks_pg;             // replicas: the marks in pages
     uint32_t             atom_count = 0;
     uint32_t             pending = 0;          // MolBit_ flags not yet taken up
     bool                 updated = false;      // the per-frame block holds the positions
@@ -394,7 +453,7 @@ static void tmpl_free(MdRenderBridge* b, MdRenderBridge::Replica::Tmpl& t) {
 static void free_system(MdRenderBridge* b) {
     if (b->has_topo) md_gpu_free(b->stream, b->topo.base);
     if (b->dynamic)   md_gpu_free(b->stream, b->dynamic);
-    if (b->marks)     md_gpu_free(b->stream, b->marks);
+    if (b->marks_pg.pool) free_paged(b->stream, &b->marks_pg); else if (b->marks) md_gpu_free(b->stream, b->marks);
     if (b->secondary) md_gpu_free(b->stream, b->secondary);
     if (b->bonds_block) md_gpu_free(b->stream, b->bonds_block);
     b->bonds_block = 0;
@@ -762,9 +821,7 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
         b->atom_count = n;
         b->topo.topology_version = sys.topology_version;
         b->topo.atom_count = n;
-        b->marks = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, n).gpu;
-        if (!b->marks) { free_system(b); return false; }
-        md_gpu_memset(b->stream, b->marks, 0, n);
+        b->marks = 0;       // in pages (take_up)
         b->pending |= MolBit_DirtyPosition | MolBit_DirtyFlags | MolBit_DirtyBonds | MolBit_ResetBackboneHistory;
         flag_all_representations_as_dirty(state);
         return true;
@@ -804,6 +861,7 @@ static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const Application
     md_render_mol_atoms_t a = {};
     // The positions only for the update, which reads them from temp memory (take_up); emit takes none
     a.marks     = b->marks;
+    if (b->rep.on && b->marks_pg.table) { a.marks_pages = b->marks_pg.table; a.attr_page_shift = ATTR_PAGE_SHIFT; }
     md_render_mol_frame_cell(a.cell, &state->mold.state.unitcell);
     // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
     // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
@@ -1070,7 +1128,13 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         for (size_t g = 0; g < groups.count; ++g) {
             md_render_marks_tag(marks, b->atom_count, groups.sets[g], (uint32_t)(g % HIGHLIGHT_GROUP_COLORS));
         }
-        md_gpu_upload(b->stream, b->marks, marks, b->atom_count);
+        if (b->rep.on) {      // in pages: those of no marks one slot
+            const uint8_t none = 0;
+            if (paged_upload(b->stream, &b->marks_pg, marks, b->atom_count, (size_t)1 << ATTR_PAGE_SHIFT, &none, 1)) b->marks = b->marks_pg.pool;
+            if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: marks in %u slots of %zu pages\n", b->marks_pg.slots, (b->atom_count + ((size_t)1 << ATTR_PAGE_SHIFT) - 1) >> ATTR_PAGE_SHIFT);
+        } else {
+            md_gpu_upload(b->stream, b->marks, marks, b->atom_count);
+        }
         md_temp_end(temp);
         b->content[MD_RENDER_CONTENT_STATE] += 1;
     }
@@ -1252,15 +1316,28 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
     BridgeRep* r = find_or_add_rep(b, rep.node.id, state->allocator.persistent);
     if (r->atom_count != count) {
         r->color   = realloc_gpu(b, r->color, count * sizeof(uint32_t));
-        r->visible = realloc_gpu(b, r->visible, bitset_words32((uint32_t)count) * 4);
+        if (!b->rep.on) r->visible = realloc_gpu(b, r->visible, bitset_words32((uint32_t)count) * 4);
         r->visible_hash = 0;
         r->atom_count = (uint32_t)count;
     }
-    if (!r->color || !r->visible) return;
+    if (!r->color || (!b->rep.on && !r->visible)) return;
     md_gpu_upload(b->stream, r->color, colors, count * sizeof(uint32_t));
     b->content[MD_RENDER_CONTENT_APPEARANCE] += 1;
     // What it shows is geometry: rasterised again only when it changed
     const uint64_t hash = md_bitset_hash64(rep.atom_mask, count) | 1;
+    if (hash != r->visible_hash && b->rep.on) {     // in pages: all shown one slot, all hidden another
+        md_allocator_i* alloc = state->allocator.frame;
+        md_temp_scope_t temp = md_temp_begin_in(alloc);
+        const size_t words = ((size_t)count + 63) / 64;
+        uint64_t* bits = (uint64_t*)md_vm_arena_push(alloc, words * 8);
+        dense_words(bits, (uint32_t)count, rep.atom_mask);
+        const uint8_t consts[2] = { 0xFF, 0x00 };
+        if (paged_upload(b->stream, &r->vpg, (const uint8_t*)bits, ((size_t)count + 7) / 8, ((size_t)1 << ATTR_PAGE_SHIFT) / 8, consts, 2)) r->visible = r->vpg.pool;
+        md_temp_end(temp);
+        if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: a representation's visibility in %u slots of %zu pages\n", r->vpg.slots, (count + ((size_t)1 << ATTR_PAGE_SHIFT) - 1) >> ATTR_PAGE_SHIFT);
+        r->visible_hash = hash;
+        b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
+    }
     if (hash != r->visible_hash) {
         upload_set(b, r->visible, (uint32_t)count, rep.atom_mask, state->allocator.frame);
         r->visible_hash = hash;
@@ -2425,6 +2502,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
         mr.color.desaturate_unmarked = dim;
         mr.atom_color = r->color;
         mr.visible = r->visible;
+        if (b->rep.on) mr.visible_pages = r->vpg.table;
         if (rep.type == RepresentationType::Bonds && !rep.sphere_fallback) {
             // The pairs its filter picks (md_render_bridge_rep_pairs), as thick as a licorice's sticks of the same scale
             if (pair_count(r->pairs) == 0) continue;
