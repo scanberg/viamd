@@ -365,7 +365,7 @@ static void molecules_of_part(md_array(int32_t)* mols, int32_t inst, const int32
     }
     for (size_t k = 0; k < n; ++k) {
         for (uint32_t s = st.offset[touched[k]]; s < st.offset[touched[k] + 1]; ++s) {
-            const md_part_idx_t other = md_system_part_find_by_atom_idx(&sys, (size_t)st.atom_idx[s]);
+            const md_part_idx_t other = md_system_part_find_by_atom_idx(&sys, (size_t)md_system_molecule_slot_atom(&sys, s));
             if (other < 0 || !bsearch(&other, insts, num_insts, sizeof(int32_t), cmp_int32)) return;
         }
     }

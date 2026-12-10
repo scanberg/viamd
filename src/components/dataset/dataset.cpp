@@ -1323,7 +1323,7 @@ struct Dataset : viamd::EventHandler {
             row.num_atoms += mol.count;
             c.row_mol_offset[t + 1] += 1;
             for (size_t i = 0; i < mol.count; ++i) {
-                const int32_t a = mol.atom_idx[i];
+                const int32_t a = md_molecule_atom(&mol, i);
                 atom_row[a] = t;
                 row.mass += md_atom_mass(&sys.atom, a);
                 if (charge && !atom_attribute_value_absent(charge[a])) row.charge += charge[a];
@@ -1439,12 +1439,12 @@ struct Dataset : viamd::EventHandler {
             md_bitmask_set_range(hb, 0, (uint32_t)sys.atom.count);
             for (size_t m = 0; m < sys.molecule.count; ++m) {
                 const md_molecule_t mol = md_system_molecule(&sys, m);
-                for (size_t i = 0; i < mol.count; ++i) md_bitmask_clear_bit(hb, (uint32_t)mol.atom_idx[i]);
+                for (size_t i = 0; i < mol.count; ++i) md_bitmask_clear_bit(hb, (uint32_t)md_molecule_atom(&mol, i));
             }
         } else {
             for (uint32_t k = c.row_mol_offset[row.type]; k < c.row_mol_offset[row.type + 1]; ++k) {
                 const md_molecule_t mol = md_system_molecule(&sys, c.row_mol[k]);
-                for (size_t i = 0; i < mol.count; ++i) md_bitmask_set_bit(hb, (uint32_t)mol.atom_idx[i]);
+                for (size_t i = 0; i < mol.count; ++i) md_bitmask_set_bit(hb, (uint32_t)md_molecule_atom(&mol, i));
             }
         }
     }
@@ -1453,7 +1453,7 @@ struct Dataset : viamd::EventHandler {
         const md_molecule_t mol = md_system_molecule(&data.mold.sys, mol_idx);
         md_bitmask_t* hb = &data.selection.highlight_mask;
         md_bitmask_clear(hb);
-        for (size_t i = 0; i < mol.count; ++i) md_bitmask_set_bit(hb, (uint32_t)mol.atom_idx[i]);
+        for (size_t i = 0; i < mol.count; ++i) md_bitmask_set_bit(hb, (uint32_t)md_molecule_atom(&mol, i));
     }
 
     // Where a molecule is, as every table and tooltip says it (system_labels.h): its chain ids where they tell anything
@@ -1701,7 +1701,7 @@ struct Dataset : viamd::EventHandler {
         for (size_t a = 0; a < N; ++a) atom_mol[a] = -1;
         for (size_t m = 0; m < M; ++m) {
             const md_molecule_t mol = md_system_molecule(&sys, m);
-            for (size_t i = 0; i < mol.count; ++i) atom_mol[mol.atom_idx[i]] = (int32_t)m;
+            for (size_t i = 0; i < mol.count; ++i) atom_mol[md_molecule_atom(&mol, i)] = (int32_t)m;
         }
         // Per group: the atoms it holds of each molecule, and of those molecules how many of each type whole or in part
         uint32_t* in_mol = md_temp_alloc_zero_array(temp, uint32_t, M + 1);

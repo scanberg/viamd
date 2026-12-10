@@ -2261,7 +2261,7 @@ static inline void frame_selection_clear(ApplicationState* app) {
 
 static inline void mask_set_molecule(md_bitmask_t* mask, size_t mol_idx, const md_system_t& sys) {
     const md_molecule_t mol = md_system_molecule(&sys, mol_idx);
-    for (size_t k = 0; k < mol.count; ++k) md_bitmask_set_bit(mask, (uint32_t)mol.atom_idx[k]);
+    for (size_t k = 0; k < mol.count; ++k) md_bitmask_set_bit(mask, (uint32_t)md_molecule_atom(&mol, k));
 }
 
 // A fragment is not a range of atoms (its hydrogens are interleaved with other atoms), so its atoms are set one by one

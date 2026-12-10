@@ -272,7 +272,7 @@ void label_append_molecule_place(md_writer_i* w, const md_system_t& sys, size_t 
     if (script_chain_ids_tell_apart(sys)) {
         md_residue_idx_t last_res = -1;
         for (size_t k = 0; k < mol.count; ++k) {
-            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(&sys, (size_t)mol.atom_idx[k]);
+            const md_residue_idx_t r = md_system_residue_find_by_atom_idx(&sys, (size_t)md_molecule_atom(&mol, k));
             if (r < 0 || r == last_res) continue;
             last_res = r;
             const int c = md_system_chain_find_by_residue_idx(&sys, (size_t)r);
@@ -293,7 +293,7 @@ void label_append_molecule_place(md_writer_i* w, const md_system_t& sys, size_t 
     }
     // A molecule of one strand is the strand, as polymer[i] has it, its segments all of it; else the molecule by its
     // position
-    const int part = md_system_part_find_by_atom_idx(&sys, (size_t)mol.atom_idx[0]);
+    const int part = md_system_part_find_by_atom_idx(&sys, (size_t)md_molecule_atom(&mol, 0));
     const int strand = label_polymer_position(sys, part);
     bool one_strand = false;
     if (strand >= 0) {
@@ -311,7 +311,7 @@ void label_append_molecule_place(md_writer_i* w, const md_system_t& sys, size_t 
 void label_molecule(md_writer_i* w, const md_system_t& sys, size_t mol_idx, script::Language lang) {
     const md_molecule_t mol = md_system_molecule(&sys, mol_idx);
     if (mol.count == 0) return;
-    const int part = md_system_part_find_by_atom_idx(&sys, (size_t)mol.atom_idx[0]);
+    const int part = md_system_part_find_by_atom_idx(&sys, (size_t)md_molecule_atom(&mol, 0));
     if (part >= 0) {
         const md_urange_t pa = md_system_part_atom_range(&sys, (size_t)part);
         if (pa.end - pa.beg == mol.count) {
