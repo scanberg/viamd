@@ -775,7 +775,7 @@ static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const Application
     // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
     // (at rest) while the per-frame block has no room for them: nothing has moved
     a.velocity_dt = !b->rep.on && b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;   // replicas: at rest
-    a.bonds = b->frame_bonds ? &b->bonds : nullptr;
+    a.bonds = b->frame_bonds && !b->rep.on ? &b->bonds : nullptr;     // replicas: the system's bonds, no frame's
     return a;
 }
 
@@ -789,7 +789,8 @@ static void update_frame_bonds(MdRenderBridge* b, ApplicationState* state) {
     const md_chem_delta_t* chem = bond_tracking_chem(state);
     b->frame_bonds = false;
     b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-    if (!delta || (delta->num_formed == 0 && md_bitset_empty(delta->broken))) return;
+    // PROTOTYPE replicas: none (their indices the system's, not a template's; a detail past what replicas show)
+    if (b->rep.on || !delta || (delta->num_formed == 0 && md_bitset_empty(delta->broken))) return;
     md_allocator_i* alloc = state->allocator.frame;
     md_temp_scope_t temp = md_temp_begin_in(alloc);
     md_render_mol_bonds_plan_t plan;
