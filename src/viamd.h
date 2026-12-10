@@ -1310,6 +1310,9 @@ struct SystemInference {
     std::atomic<bool>   done{false};            // The work is inferred: not cancelled half way
     bool                pending = false;        // The system shows its core: inference is under way, or to be started again
     bool                restart = false;        // Cancelled (the pool was interrupted) or of a topology since changed
+    // Not started: a structure file's inference held back for a GROMACS topology queued after it, which replaces its
+    // bonds (load_data): started by that topology's load, or once none is left in the queue (file_queue_process)
+    bool                held = false;
     // The default representations wait for it: a placeholder shows the atoms meanwhile, replaced unless it was changed
     bool                defaults_pending = false;
     char                placeholder_name[64] = "";
