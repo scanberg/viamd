@@ -751,9 +751,16 @@ int main(int argc, char** argv) {
     // rather than destroyed between loads, so this handle is set once and never reassigned.
     // What is inferred of the system (its bonds, molecules, rings, chemistry, ...) is in an arena of its own, replaced
     // whole whenever it is inferred again (an edit of its bonds, Recompute Bonds), whose pages come from where this one
-    // takes its own: the persistent allocator, which gives them back (md_system_t, ALLOCATORS). Destroyed with the
-    // system in free_system_data.
-    state.mold.sys.alloc   = md_arena_allocator_create(persistent_alloc, MD_MEGABYTES(1));
+    // takes its own (md_system_t, ALLOCATORS). Destroyed with the system in free_system_data.
+    // The pages are mappings of their own from the OS (md_get_page_allocator), unmapped when freed: malloc keeps freed
+    // large blocks dirty in the footprint until memory runs short (H1N1 after inference: 2.24 -> 1.45 GB). Tracked in
+    // a debug build, as the persistent allocator is.
+#if MD_DEBUG
+    md_allocator_i* dataset_pages = md_tracking_allocator_create(md_get_page_allocator());
+#else
+    md_allocator_i* dataset_pages = md_get_page_allocator();
+#endif
+    state.mold.sys.alloc   = md_arena_allocator_create(dataset_pages, MD_MEGABYTES(1));
     state.mold.state.alloc = state.mold.sys.alloc;
 
     md_temp_arena_system_init();

@@ -1587,7 +1587,7 @@ void free_system_data(ApplicationState* data) {
     // the only pointer to the arena has to be carried across by hand. Rewound, not destroyed - the
     // next load reuses it.
     md_allocator_i* sys_alloc = data->mold.sys.alloc;
-    // What was inferred is in an arena of the persistent allocator's pages, which the arena's rewind does not give back
+    // What was inferred is in an arena of its own (of the same pages), which the arena's rewind does not give back
     md_system_derived_free(&data->mold.sys);
     md_arena_allocator_reset(sys_alloc);
     md_memset(&data->mold.sys, 0, sizeof(data->mold.sys));
@@ -1735,9 +1735,9 @@ void system_inference_start(ApplicationState* app, const md_system_state_t* stat
     inf.job.start(MD_STR_LIT("Inferring structure"),
         [p]() {
             md_system_infer_run(&p->work, task_system::executor());
-            // Bond inference leaves its scratch committed in this thread's arenas (it rewinds them, which keeps the
-            // pages): given back, as this was large and is done
-            md_temp_trim();
+            // Inference leaves its scratch committed in the arenas of this thread and the pool's workers (rewinding keeps
+            // the pages up to the retain limit): given back on every thread, as this was large and is done
+            md_temp_trim_all();
             if (!task_system::cancelled()) p->done = true;
         },
         [app](task_system::Status status) { system_inference_on_main(app, status); });
@@ -1820,7 +1820,7 @@ static bool inference_publish(ApplicationState* app) {
     if (app->mold.run[0]) trajectory_backbone_start(app);
 
     inference_defaults(app);
-    md_temp_trim();
+    md_temp_trim_all();
     VIAMD_LOG_INFO("The structure of the system is inferred: %zu bonds, %zu molecules", sys.bond.count, md_system_molecule_count(&sys));
     return true;
 }
@@ -1951,12 +1951,13 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
             MD_ASSERT(state->mold.sys.alloc && state->mold.state.alloc == state->mold.sys.alloc);
             if (!loader::load(&state->mold.sys, &state->mold.state, path_to_file, load_state)) {
                 VIAMD_LOG_ERROR("Failed to load molecular data from file '" MD_STR_FMT "'", MD_STR_ARG(path_to_file));
-                md_temp_trim();
+                md_temp_trim_all();
                 return LoadResult_Failed;
             }
-            // A loader's scratch is in this thread's temp arenas (its read buffer, what it holds per block), which keep
-            // their pages once rewound: given back, as a load is large and is done
-            md_temp_trim();
+            // A loader's scratch is in the temp arenas of this thread and of the pool's workers that parsed its blocks
+            // (its read buffer, what it holds per block), which keep their pages once rewound, up to the retain limit:
+            // given back on every thread, as a load is large and is done
+            md_temp_trim_all();
             result = LoadResult_System;
             VIAMD_LOG_SUCCESS("Successfully loaded molecular data from file '" MD_STR_FMT "'", MD_STR_ARG(path_to_file));
 
