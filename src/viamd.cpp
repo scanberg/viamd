@@ -1552,7 +1552,7 @@ void free_system_data(ApplicationState* data) {
     // the only pointer to the arena has to be carried across by hand. Rewound, not destroyed - the
     // next load reuses it.
     md_allocator_i* sys_alloc = data->mold.sys.alloc;
-    // What was inferred is in an arena of the persistent allocator's pages, which the arena's rewind does not give back
+    // What was inferred is in an arena of its own (of the same pages), which the arena's rewind does not give back
     md_system_derived_free(&data->mold.sys);
     md_arena_allocator_reset(sys_alloc);
     md_memset(&data->mold.sys, 0, sizeof(data->mold.sys));
