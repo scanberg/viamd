@@ -1840,8 +1840,21 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
             // interrupted - an interrupted backbone task leaves a just loaded trajectory without its
             // backbone data.
             if (state->script.eval) script::eval_interrupt(state->script.eval);
-            // A supplement adds to the system as inferred, as it did before inference went to the background
-            system_inference_finish(state);
+            // A supplement adds to the system as inferred, as it did before inference went to the background. Except a
+            // topology (a PSF, a prmtop) for a system not inferred yet (a structure file just loaded, its inference
+            // under way): the topology's bonds replace those that inference finds, and the system is inferred once,
+            // after it, on the pool. Finished first, its inference was thrown away by the supplement's own.
+            const bool topology_first = (load_state.flags & LoaderFlag_NeedsCoordinates) && !state->mold.sys.derived_arena &&
+                                        system_inference_pending(*state);
+            if (topology_first) {
+                SystemInference& inf = state->mold.inference;
+                inf.job.cancel_and_wait();
+                inference_discard_work(inf);
+                inf.pending = false;
+                inf.restart = false;
+            } else {
+                system_inference_finish(state);
+            }
             task_system::wait_all();
 
             const size_t num_atoms = state->mold.sys.atom.count;
@@ -1862,7 +1875,7 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
                 // is inferred again by it (md_itp_system_supplement, md_topology_system_supplement), all of what is
                 // derived in a new arena, so what is built of that is built again
                 state->mold.dirty_gpu_buffers |= MolBit_DirtyBonds;
-                if (state->mold.sys.topology_version != topology_version) system_inferred_refresh(state);
+                if (!topology_first && state->mold.sys.topology_version != topology_version) system_inferred_refresh(state);
                 // attr() in the script resolves against the table when it is compiled.
                 state->script.compile_ir = true;
                 if (role == FileRole_Series) {
@@ -1876,6 +1889,9 @@ LoadResult load_data(ApplicationState* state, md_str_t filepath, const loader::L
             } else {
                 VIAMD_LOG_ERROR("Failed to load supplemental data from file '" MD_STR_FMT "'", MD_STR_ARG(path_to_file));
             }
+            // The inference given up for the topology, made with it (or without it, as before, when it failed); published
+            // as any is, which refreshes what is built of the system
+            if (topology_first) system_inference_start(state, nullptr);
         } else if (role == FileRole_System && (load_state.flags & LoaderFlag_NeedsCoordinates) && !(load_state.coordinates && load_state.coordinates[0])) {
             state->files.pending.topology = file_entry_from(path_to_file, load_state);
             VIAMD_LOG_INFO("'" MD_STR_FMT "' is a topology without coordinates; it waits for a restart, a structure file or a trajectory of its atoms", MD_STR_ARG(path_to_file));
