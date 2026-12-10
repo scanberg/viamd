@@ -1,5 +1,6 @@
 #include "md_render_bridge.h"
 #include <vector>
+#include <map>
 #include <algorithm>
 #include <chrono>
 
@@ -153,9 +154,9 @@ struct MdRenderBridge {
             md_gpu_addr_t dynamic = 0;
         };
         std::vector<Resident>    res;
-        // What spans molecules, or differs between the molecules of a type, is in no template: the interactions
-        // (hydrogen, ionic, halogen bonds, contacts: theirs, not the type's) and the bonds between molecules (elastic,
-        // metallic, of a molecule of no template). A topology of the system with their atoms alone resident, its
+        // What spans units, or differs between the units of a template, is in no template: the interactions
+        // (hydrogen, ionic, halogen bonds, contacts: theirs, not the type's) and the bonds between units (elastic,
+        // metallic, those cut between strands, of a molecule of no template). A topology of the system with their atoms alone resident, its
         // per-frame block from where each atom's molecule is drawn (a copy's fit of its template, a resident's own),
         // its sticks drawn over the templates' (emit). System indices throughout: its picks need no mapping.
         struct Global {
@@ -177,6 +178,7 @@ struct MdRenderBridge {
         float cartoon_scale[3] = {};              // the cartoon being emitted's (mol_rep_params), for its profiles
         double rmsd_sum = 0; size_t rmsd_n = 0;
         size_t skipped = 0;                       // molecules of no template (not drawn)
+        size_t cut = 0;                           // molecules cut into units (by their strands)
     } rep;
 
     // The shapes (emit_shapes): the points of their capsules, a colour each and a radius scale a capsule, on the GPU
@@ -462,23 +464,116 @@ static bool tmpl_make(MdRenderBridge* b, const md_system_t* sys, const md_system
 
 static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, md_temp_scope_t temp) {
     MdRenderBridge::Replica& R = b->rep;
+    // The units replicated: the molecules, each cut where a bond joins two polymer strands (a disulfide between
+    // chains, a user's bond); the bonds cut are global. A unit is a run of atoms (the attribute offsets), else its
+    // molecule is kept whole. Units of the same atoms (particle types) and bonds within are one template.
     const size_t nm = md_system_molecule_count(sys), nt = md_system_molecule_type_count(sys);
-    std::vector<int> tmpl_of(nt, -1);
+    const md_bond_conn_data_t& conn = sys->bond.conn;
+    const bool has_conn = conn.offset && conn.offset_count >= sys->atom.count + 1;
+    auto key_of = [&](uint32_t lo, uint32_t n) {
+        std::vector<int32_t> key;
+        key.reserve((size_t)n * 3 + 1);
+        key.push_back((int32_t)n);
+        for (uint32_t i = 0; i < n; ++i) key.push_back(sys->atom.type_idx ? (int32_t)sys->atom.type_idx[lo + i] : 0);
+        if (has_conn) {
+            for (uint32_t i = 0; i < n; ++i) {
+                for (uint32_t c = conn.offset[lo + i]; c < conn.offset[lo + i + 1]; ++c) {
+                    const uint32_t j = (uint32_t)conn.atom_idx[c];
+                    if (j <= lo + i || j >= lo + n) continue;
+                    key.push_back((int32_t)i); key.push_back((int32_t)(j - lo));
+                    key.push_back(sys->bond.flags ? (int32_t)md_bond_kind(sys->bond.flags[conn.bond_idx[c]]) : 0);
+                }
+            }
+        }
+        return key;
+    };
+    // a molecule's units: by its parts, those of one strand together, joined by its bonds but between two strands;
+    // none where a unit is no run of atoms (the molecule whole, if it is one)
+    auto units_of = [&](const md_molecule_t& mol, uint32_t lo, uint32_t n, bool run, std::vector<std::pair<uint32_t, uint32_t>>& out) {
+        out.clear();
+        auto whole = [&]() { out.clear(); if (run) out.push_back({lo, n}); };
+        const md_part_idx_t pl = md_system_part_find_by_atom_idx(sys, lo), ph = md_system_part_find_by_atom_idx(sys, lo + n - 1);
+        if (!has_conn || pl < 0 || ph < 0 || (run && pl == ph)) return whole();
+        // its parts, in order, and their atoms
+        std::vector<md_part_idx_t> P;
+        std::vector<md_urange_t> PR;
+        {
+            std::vector<uint32_t> at(mol.atom_idx, mol.atom_idx + mol.count);
+            std::sort(at.begin(), at.end());
+            for (uint32_t a : at) {
+                if (!PR.empty() && a < PR.back().end) continue;
+                const md_part_idx_t p = md_system_part_find_by_atom_idx(sys, a);
+                if (p < 0) return whole();
+                P.push_back(p);
+                PR.push_back(md_system_part_atom_range(sys, (size_t)p));
+            }
+        }
+        const uint32_t np = (uint32_t)P.size();
+        std::vector<int32_t> strand(np);
+        bool multi = false;      // two strands at all
+        for (uint32_t k = 0, s0 = UINT32_MAX; k < np; ++k) {
+            strand[k] = md_system_part_strand(sys, (size_t)P[k]);
+            if (strand[k] < 0) continue;
+            if (s0 == UINT32_MAX) s0 = (uint32_t)strand[k]; else if ((uint32_t)strand[k] != s0) multi = true;
+        }
+        if (!multi) return whole();
+        std::vector<uint32_t> up(np);
+        for (uint32_t k = 0; k < np; ++k) up[k] = k;
+        auto find = [&](uint32_t x) { while (up[x] != x) x = up[x] = up[up[x]]; return x; };
+        auto join = [&](uint32_t x, uint32_t y) { x = find(x); y = find(y); if (x != y) up[MD_MAX(x, y)] = MD_MIN(x, y); };
+        auto local = [&](uint32_t a) {
+            uint32_t l = 0, h = np;
+            while (l < h) { const uint32_t m = (l + h) / 2; if (PR[m].end <= a) l = m + 1; else h = m; }
+            return l;
+        };
+        std::map<int32_t, uint32_t> first_of_strand;
+        for (uint32_t k = 0; k < np; ++k) if (strand[k] >= 0) { auto it = first_of_strand.emplace(strand[k], k); if (!it.second) join(it.first->second, k); }
+        for (uint32_t x = 0; x < np; ++x) {
+            for (uint32_t a = PR[x].beg; a < PR[x].end; ++a) {
+                for (uint32_t c = conn.offset[a]; c < conn.offset[a + 1]; ++c) {
+                    const uint32_t j = (uint32_t)conn.atom_idx[c];
+                    if (j <= a) continue;
+                    const uint32_t y = local(j);
+                    if (y >= np || x == y || (strand[x] >= 0 && strand[y] >= 0 && strand[x] != strand[y])) continue;
+                    join(x, y);
+                }
+            }
+        }
+        // each set a run: its parts consecutive, their atoms adjacent
+        for (uint32_t k = 0; k < np;) {
+            const uint32_t r = find(k);
+            uint32_t e = k + 1;
+            while (e < np && find(e) == r && PR[e].beg == PR[e - 1].end) ++e;
+            for (uint32_t q = e; q < np; ++q) if (find(q) == r) return whole();
+            out.push_back({PR[k].beg, PR[e - 1].end - PR[k].beg});
+            k = e;
+        }
+    };
+    std::vector<int> tmpl_of_type(nt, -1);      // a molecule type kept whole: its template
+    std::map<std::vector<int32_t>, int> tmpl_of_key;
+    std::vector<std::pair<uint32_t, uint32_t>> us;
     for (size_t m = 0; m < nm; ++m) {
         const int ty = md_system_molecule_type_idx(sys, m);
         const md_molecule_t mol = md_system_molecule(sys, m);
         int32_t lo = INT32_MAX, hi = -1;
         for (size_t i = 0; i < mol.count; ++i) { lo = MD_MIN(lo, mol.atom_idx[i]); hi = MD_MAX(hi, mol.atom_idx[i]); }
         const bool run = mol.count && (size_t)(hi - lo + 1) == mol.count;
-        if (ty < 0 || !run) { R.skipped++; continue; }
-        if (tmpl_of[ty] < 0) {
-            tmpl_of[ty] = (int)R.t.size();
-            R.t.emplace_back();
-            R.t.back().atoms = (uint32_t)mol.count;
+        if (ty < 0 || !mol.count) { R.skipped++; continue; }
+        units_of(mol, (uint32_t)lo, (uint32_t)(hi - lo + 1), run, us);
+        if (us.empty()) { R.skipped++; continue; }
+        if (us.size() > 1) R.cut++;
+        for (const auto& u : us) {
+            int t = us.size() == 1 ? tmpl_of_type[ty] : -1;
+            if (t < 0) {
+                auto it = tmpl_of_key.emplace(key_of(u.first, u.second), (int)R.t.size());
+                t = it.first->second;
+                if (it.second) { R.t.emplace_back(); R.t.back().atoms = u.second; }
+                if (us.size() == 1) tmpl_of_type[ty] = t;
+            }
+            MdRenderBridge::Replica::Tmpl& T = R.t[t];
+            if (u.second != T.atoms) { R.skipped++; continue; }
+            T.base.push_back(u.first);
         }
-        MdRenderBridge::Replica::Tmpl& T = R.t[tmpl_of[ty]];
-        if (mol.count != T.atoms) { R.skipped++; continue; }
-        T.base.push_back((uint32_t)lo);
     }
     uint32_t first = 0;
     for (auto& T : R.t) { T.first = first; first += (uint32_t)T.base.size(); }
@@ -494,7 +589,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         topo_bytes += T.topo_bytes;
         dyn_bytes  += T.topo.dynamic_size;
     }
-    // The global bonds: every interaction, and a bond of the graph's range between two molecules (or of one of none)
+    // The global bonds: every interaction, and a bond of the graph's range between two units (or of one of none)
     {
         std::vector<std::pair<uint32_t, uint32_t>> runs;       // each molecule's first atom, its index (first + k)
         for (const auto& T : R.t) for (uint32_t k = 0; k < T.base.size(); ++k) runs.push_back({T.base[k], T.first + k});
@@ -509,7 +604,9 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         };
         const size_t na = sys->atom.count, nb = sys->bond.count + sys->bond.interaction_count;
         std::vector<uint64_t> words((na + 63) / 64, 0);
-        size_t global = 0;
+        size_t global = 0, global_first = 0;
+        std::vector<md_atom_pair_t> gp;
+        std::vector<md_bond_flags_t> gf;
         for (size_t i = 0; i < nb; ++i) {
             const uint32_t a = (uint32_t)sys->bond.pairs[i].idx[0], e = (uint32_t)sys->bond.pairs[i].idx[1];
             if (a >= na || e >= na) continue;
@@ -518,6 +615,9 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
             words[a >> 6] |= 1ull << (a & 63);
             words[e >> 6] |= 1ull << (e & 63);
             global++;
+            gp.push_back(sys->bond.pairs[i]);
+            gf.push_back(sys->bond.flags ? sys->bond.flags[i] : (md_bond_flags_t)0);
+            if (i < sys->bond.count) global_first++;
         }
         MdRenderBridge::Replica::Global& G = R.g;
         if (global) {
@@ -529,8 +629,13 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
                 }
             }
             const md_bitset_t resident = { 0, (uint32_t)na, words.data() };
+            // the system with these bonds alone (no connectivity): no bond within a unit drawn twice
+            md_system_t gs = *sys;
+            gs.bond.pairs = gp.data(); gs.bond.flags = gf.data();
+            gs.bond.count = global_first; gs.bond.interaction_count = global - global_first;
+            gs.bond.conn = {};
             md_render_mol_plan_t plan = {};
-            const md_gpu_addr_t gb = md_render_mol_plan(&plan, sys, &resident, temp) ? md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu : 0;
+            const md_gpu_addr_t gb = md_render_mol_plan(&plan, &gs, &resident, temp) ? md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu : 0;
             if (!gb || !md_render_mol_write(b->stream, &G.topo, &plan, gb, b->content)) {
                 if (gb) md_gpu_free(b->stream, gb);
                 return false;
@@ -543,8 +648,8 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         fprintf(stderr, "replica: %zu global bonds over %zu atoms\n", global, G.atom.size());
     }
     b->topo_bytes = topo_bytes;
-    fprintf(stderr, "replica: %zu templates, %u molecules (%zu of none), topologies %.1f MB, per-frame blocks %.1f MB\n",
-            R.t.size(), first, R.skipped, topo_bytes / 1048576.0, dyn_bytes / 1048576.0);
+    fprintf(stderr, "replica: %zu templates, %u units (%zu molecules cut by strands, %zu of none), topologies %.1f MB, per-frame blocks %.1f MB\n",
+            R.t.size(), first, R.cut, R.skipped, topo_bytes / 1048576.0, dyn_bytes / 1048576.0);
     R.on = true;
     return true;
 }
@@ -1257,8 +1362,10 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             }
         }
         // the global bonds, over the templates' sticks, in the representation's styles: sticks alone
-        // (the kinds that cross molecules: the graph's covalent and coordinate bonds do not, being the molecules)
-        const uint32_t kinds = mr.bond_kinds & (interactions | MD_RENDER_MOL_BONDS(MD_BOND_KIND_ELASTIC) | MD_RENDER_MOL_BONDS(MD_BOND_KIND_METALLIC));
+        // (the interactions, the bonds between molecules, and those cut between strands)
+        const uint32_t kinds = mr.bond_kinds ? mr.bond_kinds       // its topology holds the global bonds alone
+                             : mr.type == MD_RENDER_MOL_REP_BONDS ? MD_RENDER_MOL_BONDS_ALL
+                             : MD_RENDER_MOL_BONDS(MD_BOND_KIND_COVALENT) | MD_RENDER_MOL_BONDS(MD_BOND_KIND_COORDINATE);
         if (R.g.dynamic && kinds && (mr.type == MD_RENDER_MOL_REP_LICORICE || mr.type == MD_RENDER_MOL_REP_BALL_AND_STICK || mr.type == MD_RENDER_MOL_REP_BONDS)) {
             md_render_mol_rep_t m = mr;
             m.bond_kinds = kinds;
