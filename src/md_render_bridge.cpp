@@ -56,7 +56,7 @@ static void free_pairs(md_gpu_stream_t s, PairSet* p) {
 
 // PROTOTYPE (replicas): the marks and the representations' visibility in pages (md_render_pager_t), their constant
 // pages shared, the pages that changed alone written
-static constexpr uint32_t ATTR_PAGE_SHIFT = 12;    // pages of 4096 atoms
+// pages of the residency's size (rep.pg.shift): an attribute's page and a position's the same atoms
 
 // A representation's arrays on the GPU: its atoms' colours and which it shows, as md_gl has them (rep_colors), and the
 // profile of its cartoon
@@ -813,7 +813,7 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
 static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const ApplicationState* state) {
     md_render_mol_atoms_t a = {};
     // The positions only for the update, which reads them from temp memory (take_up); emit takes none
-    a.marks     = b->rep.on ? b->marks_paged : md_render_paged_t{ b->marks, 0, 0, 0 };
+    a.marks     = b->rep.on ? b->marks_paged : md_render_paged_t{ b->marks, 0, 0, 0 };     // replicas: none if no page has any
     md_render_mol_frame_cell(a.cell, &state->mold.state.unitcell);
     // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
     // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
@@ -1083,8 +1083,10 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         if (b->rep.on) {      // in pages: those of no marks one slot
             const uint8_t none = 0;
             if (!b->marks_pager) b->marks_pager = md_render_pager_create(nullptr);
-            md_render_pager_write(b->marks_pager, b->stream, marks, b->atom_count, 8, ATTR_PAGE_SHIFT, &none, 1, &b->marks_paged);
-            if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(b->marks_pager); fprintf(stderr, "replica: marks in %u slots of %u pages, %u written\n", ps.slots, ps.pages, ps.written); }
+            const auto t0 = std::chrono::steady_clock::now();
+            md_render_pager_write(b->marks_pager, b->stream, marks, b->atom_count, 8, MD_MAX(b->rep.pg.shift, 5u), &none, 1, &b->marks_paged);
+            if (md_render_pager_stats(b->marks_pager).all_const == 0) b->marks_paged = {};     // none marked: none read
+            if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(b->marks_pager); fprintf(stderr, "replica: marks in %u slots of %u pages, %u written, %.2f ms\n", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
         } else {
             md_gpu_upload(b->stream, b->marks, marks, b->atom_count);
         }
@@ -1240,7 +1242,7 @@ static bool draws(const ApplicationState& state, const Representation& rep) {
     if (rep.type == RepresentationType::DipoleMoment || rep.type == RepresentationType::SimulationBox) return shape_shown(state, rep);
     if (!type_drawn(rep.type) || !rep.type_is_valid || !representation_shown(state, rep)) return false;
     const BridgeRep* r = find_rep(state.md_render_bridge, rep.node.id);
-    return r && r->color && (r->visible || r->vis.data) && r->atom_count == state.md_render_bridge->atom_count;
+    return r && r->color && (r->visible || r->vpg) && r->atom_count == state.md_render_bridge->atom_count;
 }
 
 static BridgeRep* find_or_add_rep(MdRenderBridge* b, uint32_t id, md_allocator_i* alloc) {
@@ -1280,8 +1282,10 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
     const uint64_t hash = md_bitset_hash64(rep.atom_mask, count) | 1;
     if (hash != r->visible_hash && b->rep.on) {     // in pages: all shown one slot, all hidden another
         if (!r->vpg) r->vpg = md_render_pager_create(nullptr);
-        md_render_pager_write_set(r->vpg, b->stream, rep.atom_mask, (uint32_t)count, ATTR_PAGE_SHIFT, &r->vis);
-        if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(r->vpg); fprintf(stderr, "replica: a representation's visibility in %u slots of %u pages, %u written\n", ps.slots, ps.pages, ps.written); }
+        const auto t0 = std::chrono::steady_clock::now();
+        md_render_pager_write_set(r->vpg, b->stream, rep.atom_mask, (uint32_t)count, MD_MAX(b->rep.pg.shift, 5u), &r->vis);
+        if (md_render_pager_stats(r->vpg).all_const == 1) r->vis = {};    // all shown: none read
+        if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(r->vpg); fprintf(stderr, "replica: a representation's visibility in %u slots of %u pages, %u written, %.2f ms\n", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
         r->visible_hash = hash;
         b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
     }
