@@ -189,6 +189,7 @@ enum class ElectronicStructureSource {
     GostshypEffectivePotential,
     GostshypEnergyDensity,
     CpcmPotential,              // of the C-PCM surface charges of a run in a continuum solvent (surface_field.h)
+    EmbeddingPotentialStandardError,    // of an environment of samples (surface_field.h)
     Count
 };
 
@@ -369,6 +370,7 @@ static inline SurfaceFieldKind electronic_structure_source_field_kind(Electronic
     case ElectronicStructureSource::GostshypEffectivePotential:    return SurfaceFieldKind::GostshypEffectivePotential;
     case ElectronicStructureSource::GostshypEnergyDensity:         return SurfaceFieldKind::GostshypEnergyDensity;
     case ElectronicStructureSource::CpcmPotential:                 return SurfaceFieldKind::CpcmPotential;
+    case ElectronicStructureSource::EmbeddingPotentialStandardError: return SurfaceFieldKind::EmbeddingPotentialStandardError;
     default:                                                       return SurfaceFieldKind::Count;
     }
 }
@@ -408,6 +410,7 @@ enum ElectronicStructureSourceFlag_ : uint32_t {
     ElectronicStructureSourceFlag_GostshypEffectivePotential= 1u << (int)ElectronicStructureSource::GostshypEffectivePotential,
     ElectronicStructureSourceFlag_GostshypEnergyDensity     = 1u << (int)ElectronicStructureSource::GostshypEnergyDensity,
     ElectronicStructureSourceFlag_CpcmPotential             = 1u << (int)ElectronicStructureSource::CpcmPotential,
+    ElectronicStructureSourceFlag_EmbeddingPotentialStandardError = 1u << (int)ElectronicStructureSource::EmbeddingPotentialStandardError,
 };
 
 typedef uint32_t ElectronicStructureSourceFlags;

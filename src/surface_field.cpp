@@ -85,6 +85,8 @@ static const SurfaceFieldKindInfo* kind_table() {
         { "Localized Orbital Locator (LOL)", md_unit_none(),                                      SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 0.5, true },
         // CpcmPotential: of the sign opposite to the molecule's own, a fraction of it
         { "C-PCM Reaction Potential", md_unit_div(md_unit_hartree(), md_unit_elementary_charge()), SurfaceFieldScale::Diverging,  COLOR_SCALE_COLORMAP_RDBU,    0.02 },
+        // EmbeddingPotentialStandardError: >= 0, how uncertain the potential's average is
+        { "Embedding Potential Standard Error", md_unit_div(md_unit_hartree(), md_unit_elementary_charge()), SurfaceFieldScale::Sequential, COLOR_SCALE_COLORMAP_VIRIDIS, 0.001 },
     };
     return table;
 }
@@ -210,7 +212,16 @@ SurfaceFieldEmbeddingContent surface_field_embedding_content(const md_system_t& 
 
 // The environment's classical sites as points with their charge, and their dipole and quadrupole
 // where the potential has them. A site's dipole is its permanent one and the one induced on it.
-static bool build_embedding_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc& desc, md_allocator_i* alloc) {
+struct EmbeddingSites {
+    std::vector<float>    xyz;      // bohr
+    std::vector<double>   charge;
+    std::vector<double>   dipole;   // empty when no site has one
+    std::vector<double>   quad;     // empty when no site has one
+    std::vector<uint32_t> atom;     // the atom each site is
+    size_t count() const { return charge.size(); }
+};
+
+static bool collect_embedding_sites(EmbeddingSites* out, const SurfaceFieldDesc& desc) {
     const md_system_t& sys = *desc.sys;
     const md_attribute_t* attr = find_atom_charges(sys);
     const size_t num_atoms = md_system_atom_count(&sys);
@@ -219,7 +230,7 @@ static bool build_embedding_charges(md_gto_int_charges_t* out, const SurfaceFiel
     }
     const md_system_state_t& state = *desc.state;
 
-    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
 
     double* q = (double*)md_temp_alloc(temp, sizeof(double) * num_atoms);
@@ -234,11 +245,14 @@ static bool build_embedding_charges(md_gto_int_charges_t* out, const SurfaceFiel
     const bool has_ind = extract_atom_column(mu_ind, sys, EMBEDDING_INDUCED_DIPOLE_PATH, 3, md_unit_elementary_charge_bohr());
     const bool has_Q   = extract_atom_column(Q,  sys, MD_STR_LIT("atom/quadrupole"), 6, e_bohr2);
 
-    float*  xyz    = (float*)md_temp_alloc(temp, sizeof(float) * 3 * num_atoms);
-    double* charge = (double*)md_temp_alloc(temp, sizeof(double) * num_atoms);
-    double* dipole = (has_mu || has_ind) ? (double*)md_temp_alloc(temp, sizeof(double) * 3 * num_atoms) : nullptr;
-    double* quad   = has_Q  ? (double*)md_temp_alloc(temp, sizeof(double) * 6 * num_atoms) : nullptr;
-    size_t  n = 0;
+    const bool has_dipole = has_mu || has_ind;
+    EmbeddingSites& s = *out;
+    s = EmbeddingSites{};
+    s.xyz.reserve(3 * num_atoms);
+    s.charge.reserve(num_atoms);
+    s.atom.reserve(num_atoms);
+    if (has_dipole) s.dipole.reserve(3 * num_atoms);
+    if (has_Q)      s.quad.reserve(6 * num_atoms);
     for (size_t i = 0; i < num_atoms; ++i) {
         // An atom of the QM region is not a site, whatever it carries
         if (!atom_in_environment(sys, i)) continue;
@@ -253,26 +267,172 @@ static bool build_embedding_charges(md_gto_int_charges_t* out, const SurfaceFiel
         for (int k = 0; k < 9; ++k) any |= m[k] != 0.0;
         if (!any) continue;
 
-        xyz[3 * n + 0] = (float)(state.xyz[i].x * ANGSTROM_TO_BOHR_D);
-        xyz[3 * n + 1] = (float)(state.xyz[i].y * ANGSTROM_TO_BOHR_D);
-        xyz[3 * n + 2] = (float)(state.xyz[i].z * ANGSTROM_TO_BOHR_D);
-        charge[n] = q[i];
-        if (dipole) md_memcpy(dipole + 3 * n, m, sizeof(double) * 3);
-        if (quad)   md_memcpy(quad + 6 * n, m + 3, sizeof(double) * 6);
-        n += 1;
+        s.xyz.push_back((float)(state.xyz[i].x * ANGSTROM_TO_BOHR_D));
+        s.xyz.push_back((float)(state.xyz[i].y * ANGSTROM_TO_BOHR_D));
+        s.xyz.push_back((float)(state.xyz[i].z * ANGSTROM_TO_BOHR_D));
+        s.charge.push_back(q[i]);
+        if (has_dipole) s.dipole.insert(s.dipole.end(), m, m + 3);
+        if (has_Q)      s.quad.insert(s.quad.end(), m + 3, m + 9);
+        s.atom.push_back((uint32_t)i);
     }
-    if (n == 0) {
-        return false;
-    }
+    return s.count() > 0;
+}
 
+// The charge distribution of the sites idx[0, n) of s, of all of them when idx is null. far_field_theta: of
+// md_gto_int_charges_desc_t, 0 for none (every site summed at every point)
+static bool embedding_charges_of(md_gto_int_charges_t* out, const EmbeddingSites& s, const uint32_t* idx, size_t n, double far_field_theta,
+                                 md_allocator_i* alloc) {
+    if (!idx) n = s.count();
+    if (n == 0) return false;
+    md_temp_scope_t temp = md_temp_begin_avoid(alloc);
+    MD_DEFER { md_temp_end(temp); };
+    float*  xyz    = (float*)md_temp_alloc(temp, sizeof(float) * 3 * n);
+    double* charge = (double*)md_temp_alloc(temp, sizeof(double) * n);
+    double* dipole = s.dipole.empty() ? nullptr : (double*)md_temp_alloc(temp, sizeof(double) * 3 * n);
+    double* quad   = s.quad.empty()   ? nullptr : (double*)md_temp_alloc(temp, sizeof(double) * 6 * n);
+    for (size_t k = 0; k < n; ++k) {
+        const size_t i = idx ? idx[k] : k;
+        md_memcpy(xyz + 3 * k, &s.xyz[3 * i], sizeof(float) * 3);
+        charge[k] = s.charge[i];
+        if (dipole) md_memcpy(dipole + 3 * k, &s.dipole[3 * i], sizeof(double) * 3);
+        if (quad)   md_memcpy(quad + 6 * k, &s.quad[6 * i], sizeof(double) * 6);
+    }
     md_gto_int_charges_desc_t cd = {};
     cd.point_xyz        = xyz;
     cd.point_charge     = charge;
     cd.num_points       = n;
     cd.point_dipole     = dipole;
     cd.point_quadrupole = quad;
-    cd.far_field_theta  = MD_GTO_INT_FAR_FIELD_THETA;   // an environment can be tens of thousands of sites
+    cd.far_field_theta  = far_field_theta;
     return md_gto_int_charges_init(out, &cd, alloc);
+}
+
+static bool build_embedding_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc& desc, md_allocator_i* alloc) {
+    EmbeddingSites s;
+    // an environment can be tens of thousands of sites
+    return collect_embedding_sites(&s, desc) && embedding_charges_of(out, s, nullptr, 0, MD_GTO_INT_FAR_FIELD_THETA, alloc);
+}
+
+// ---------------------------------------------------------------------------
+// The standard error of an environment of samples (SurfaceFieldKind::EmbeddingPotentialStandardError)
+// ---------------------------------------------------------------------------
+
+// Which sample a site is of (md_vlx), NAN for the QM atoms
+static const md_str_t EMBEDDING_SAMPLE_PATH = MD_STR_INIT("atom/embedding_sample");
+
+static bool embedding_samples_available(const md_system_t& sys) {
+    const md_attribute_t* attr = md_attributes_find(&sys.attributes, EMBEDDING_SAMPLE_PATH);
+    return attr && attr->format.components == 1 && md_attribute_value_count(&attr->format) == md_system_atom_count(&sys);
+}
+
+size_t surface_field_embedding_samples(const md_system_t& sys) {
+    if (!embedding_samples_available(sys)) return 0;
+    const size_t num_atoms = md_system_atom_count(&sys);
+    std::vector<double> sample(num_atoms);
+    const md_attribute_t* attr = md_attributes_find(&sys.attributes, EMBEDDING_SAMPLE_PATH);
+    if (md_attribute_extract_f64(sample.data(), num_atoms, &sys.attributes, attr, md_attribute_slice_all(), md_unit_none()) != num_atoms) {
+        return 0;
+    }
+    double top = -1.0;
+    for (double v : sample) {
+        if (is_finite_f64(v)) top = MD_MAX(top, v);
+    }
+    return top < 0.0 ? 0 : (size_t)top + 1;
+}
+
+// The charge distribution of each sample's sites, as the file weights them: the samples equally, 1/N each, so that
+// all of them together are the average (md_vlx, pe_frame_total.py). Sample k's own potential is then N times its
+// sites'. A sample whose sites all carry nothing has none, and a potential of zero.
+struct EmbeddingSamples {
+    std::vector<md_gto_int_charges_t> sets;     // [N]
+    std::vector<uint8_t>              has;      // [N] whether sets[k] was made
+    uint64_t                          work = 0; // per point, of all of them
+};
+
+static void samples_destroy(EmbeddingSamples* e) {
+    if (!e) return;
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (size_t k = 0; k < e->sets.size(); ++k) {
+        if (e->has[k]) md_gto_int_charges_free(&e->sets[k], heap);
+    }
+    delete e;
+}
+
+static EmbeddingSamples* build_embedding_samples(const SurfaceFieldDesc& desc) {
+    const md_system_t& sys = *desc.sys;
+    if (!embedding_samples_available(sys)) return nullptr;
+    EmbeddingSites s;
+    if (!collect_embedding_sites(&s, desc)) return nullptr;
+    const size_t num_atoms = md_system_atom_count(&sys);
+    std::vector<double> sample(num_atoms);
+    const md_attribute_t* attr = md_attributes_find(&sys.attributes, EMBEDDING_SAMPLE_PATH);
+    if (md_attribute_extract_f64(sample.data(), num_atoms, &sys.attributes, attr, md_attribute_slice_all(), md_unit_none()) != num_atoms) {
+        return nullptr;
+    }
+    // The sites by sample (a counting sort): sample k's are by[beg[k], beg[k+1])
+    size_t num = 0;
+    std::vector<uint32_t> of(s.count());
+    for (size_t i = 0; i < s.count(); ++i) {
+        const double v = sample[s.atom[i]];
+        if (!is_finite_f64(v) || v < 0.0 || v != (double)(uint32_t)v) {
+            MD_LOG_ERROR("Embedding Potential Standard Error: site %u is of no sample", s.atom[i]);
+            return nullptr;
+        }
+        of[i] = (uint32_t)v;
+        num = MD_MAX(num, (size_t)of[i] + 1);
+    }
+    if (num < 2) {
+        MD_LOG_ERROR("Embedding Potential Standard Error: the environment is one sample, of which there is no spread");
+        return nullptr;
+    }
+    std::vector<uint32_t> beg(num + 1, 0), by(s.count());
+    for (uint32_t k : of) beg[k + 1] += 1;
+    for (size_t k = 0; k < num; ++k) beg[k + 1] += beg[k];
+    std::vector<uint32_t> at(beg.begin(), beg.end() - 1);
+    for (size_t i = 0; i < s.count(); ++i) by[at[of[i]]++] = (uint32_t)i;
+
+    EmbeddingSamples* e = new EmbeddingSamples();
+    e->sets.resize(num);
+    e->has.assign(num, 0);
+    // Each sample summed site by site, without a far field: a frame of a solvent shell is a few thousand sites, and at
+    // the points of a QM surface 2-15 Angstrom from them md_gto_int's far field (theta 0.4) costs ~120 us a point where
+    // the sum costs ~13 (4700 point charges and dipoles, one thread) - its tree pays off for many more sites
+    md_allocator_i* heap = md_get_heap_allocator();
+    for (size_t k = 0; k < num; ++k) {
+        md_memset(&e->sets[k], 0, sizeof(md_gto_int_charges_t));
+        if (embedding_charges_of(&e->sets[k], s, by.data() + beg[k], beg[k + 1] - beg[k], 0.0, heap)) {
+            e->has[k] = 1;
+            e->work += md_gto_int_charges_work_per_point(&e->sets[k]);
+        }
+    }
+    MD_LOG_DEBUG("Embedding Potential Standard Error: %zu samples of %zu sites", num, s.count());
+    return e;
+}
+
+// The standard error at the points: each sample's potential phi_k = N v_k (v_k that of its sites as weighted, 1/N),
+// their variance s^2 = sum (phi_k - mean)^2 / (N - 1), and s / sqrt(N). Of v: var(phi) = N^2 var(v), so
+// var(phi) / N = N var(v). In double, from the sums of v and v^2 over the samples: the snapshots spread about as much
+// as their mean is large, which leaves nearly all of double's digits.
+static void samples_evaluate(double* out, const float* xyz, size_t n, const EmbeddingSamples* e) {
+    const double N = (double)e->sets.size();
+    double sum[8], sq[8], v[8];
+    for (size_t b = 0; b < n; b += 8) {
+        const size_t m = MD_MIN(n - b, (size_t)8);
+        for (size_t i = 0; i < m; ++i) sum[i] = sq[i] = 0.0;
+        for (size_t k = 0; k < e->sets.size(); ++k) {
+            if (!e->has[k]) continue;   // a potential of zero
+            md_gto_int_potential_xyz(v, NULL, xyz + 3 * b, m, 0, &e->sets[k]);
+            for (size_t i = 0; i < m; ++i) {
+                sum[i] += v[i];
+                sq[i]  += v[i] * v[i];
+            }
+        }
+        for (size_t i = 0; i < m; ++i) {
+            const double mean = sum[i] / N;
+            const double var  = MD_MAX(0.0, (sq[i] - N * mean * mean) / (N - 1.0));
+            out[b + i] = sqrt(N * var);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -679,6 +839,8 @@ bool surface_field_available(SurfaceFieldKind kind, const md_system_t& sys) {
         return gostshyp_available(sys) && basis_published(sys) && md_qm_density_available(&sys);
     case SurfaceFieldKind::CpcmPotential:
         return cpcm_available(sys);
+    case SurfaceFieldKind::EmbeddingPotentialStandardError:
+        return find_atom_charges(sys) != nullptr && has_environment(sys) && embedding_samples_available(sys);
     case SurfaceFieldKind::ElectronDensity:
         return basis_published(sys) && md_qm_density_available(&sys);
     case SurfaceFieldKind::ElectronLocalization:
@@ -962,13 +1124,15 @@ struct FieldData {
     md_gto_basis_t*       rho_basis = nullptr;  // its basis, owned
     std::shared_ptr<const DensityTiles> rho_tiles;  // what rho reads where it is of tiles (total_density_field)
     LocalizationFields*   loc = nullptr;        // ELF or LOL
+    EmbeddingSamples*     samples = nullptr;    // the standard error of an environment of samples
 };
 
-static inline bool field_data_valid(const FieldData& d) { return d.charges || d.ratio || d.wall || d.rho || d.loc; }
+static inline bool field_data_valid(const FieldData& d) { return d.charges || d.ratio || d.wall || d.rho || d.loc || d.samples; }
 
 // What a point costs on the CPU, roughly, for the size of a pool task's grain
 static uint64_t field_data_work_per_point(const FieldData& d) {
     if (d.charges) return md_gto_int_charges_work_per_point(d.charges);
+    if (d.samples) return d.samples->work;
     if (d.ratio)   return 64 * (uint64_t)(d.ratio->num_orbitals + 16);  // two fields, ~64 AOs reaching a point
     if (d.loc)     return 512;                                          // a density with its gradient and tau, per spin
     if (d.rho)     return 128;
@@ -984,6 +1148,7 @@ static void evaluate_points_range(double* out, const float* xyz, uint32_t beg, u
         const uint32_t e = MD_MIN(b + 8, end);
         const float* p = xyz + 3 * (size_t)b;
         if (d.charges)   md_gto_int_potential_xyz(out + b, NULL, p, e - b, 0, d.charges);
+        else if (d.samples) samples_evaluate(out + b, p, e - b, d.samples);
         else if (d.ratio) ratio_evaluate(out + b, p, e - b, d.ratio);
         else if (d.loc)   localization_evaluate(out + b, p, e - b, d.loc);
         else if (d.wall && d.rho) {
@@ -1047,6 +1212,7 @@ static void field_data_destroy(FieldData* d) {
         delete d->rho_basis;
     }
     localization_destroy(d->loc);
+    samples_destroy(d->samples);
     *d = FieldData{};
 }
 
@@ -1155,6 +1321,9 @@ static void build_run(FieldBuild* b) {
         b->data.rho_basis = new md_gto_basis_t{};
         b->data.rho = density_field_create(b->data.rho_basis, &b->data.rho_tiles, *b->sys, b->density_cache, b->basis_atom_xyz, b->num_basis_atoms);
         b->ok = b->data.rho != nullptr;
+    } else if (b->kind == SurfaceFieldKind::EmbeddingPotentialStandardError) {
+        b->data.samples = build_embedding_samples(desc);
+        b->ok = b->data.samples != nullptr;
     } else if (b->kind == SurfaceFieldKind::ElectronLocalization || b->kind == SurfaceFieldKind::LocalizedOrbitalLocator) {
         b->data.loc = localization_create(*b->sys, b->density_cache, b->basis_atom_xyz, b->num_basis_atoms, b->kind == SurfaceFieldKind::LocalizedOrbitalLocator);
         b->ok = b->data.loc != nullptr;
@@ -1708,9 +1877,12 @@ static void surface_statistics(SurfaceFieldVolume* vol, const SurfaceFieldWork& 
     }
     vol->num_surface_samples = count;
     if (count == 0) {
-        vol->surface_min = vol->surface_max = vol->surface_lo = vol->surface_hi = 0.0f;
+        vol->surface_min = vol->surface_max = vol->surface_lo = vol->surface_hi = vol->surface_mean = 0.0f;
         return;
     }
+    double sum = 0.0;
+    for (size_t i = 0; i < count; ++i) sum += samples[i];
+    vol->surface_mean = (float)(sum / (double)count);
     const size_t lo_idx = (size_t)(0.01 * (double)(count - 1));
     const size_t hi_idx = (size_t)(0.99 * (double)(count - 1));
     std::nth_element(samples, samples + lo_idx, samples + count);
@@ -2186,6 +2358,8 @@ ColorScaleSpan surface_field_span(const SurfaceFieldVolume& vol) {
     span.max = vol.surface_max;
     span.lo  = vol.surface_lo;
     span.hi  = vol.surface_hi;
+    span.mean = vol.surface_mean;
+    span.has_mean = true;
     return span;
 }
 
@@ -2516,6 +2690,10 @@ ColorScaleSpan surface_field_span_of(const float* values, size_t count) {
     span.valid = true;
     span.min = *std::min_element(v, v + count);
     span.max = *std::max_element(v, v + count);
+    double sum = 0.0;
+    for (size_t i = 0; i < count; ++i) sum += v[i];
+    span.mean = (float)(sum / (double)count);
+    span.has_mean = true;
     std::nth_element(v, v + lo_idx, v + count);
     span.lo = v[lo_idx];
     std::nth_element(v, v + hi_idx, v + count);

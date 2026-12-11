@@ -631,11 +631,16 @@ bool color_scale_draw_controls(ColorScale* scale, const ColorScaleSpan& span, md
 
     if (span.valid) {
         prop::hint("%s: %.4g to %.4g %s", span_label ? span_label : "values", span.lo * scl, span.hi * scl, unit_str);
-        if (span.lo != span.min || span.hi != span.max) {
-            ImGui::SetItemTooltip("%s%sextremes %.4g to %.4g %s", span_tooltip ? span_tooltip : "", span_tooltip ? "; " : "", span.min * scl, span.max * scl, unit_str);
-        } else if (span_tooltip && span_tooltip[0]) {
-            ImGui::SetItemTooltip("%s", span_tooltip);
-        }
+        // The tooltip given, the extremes where the range shown is not them, and the mean where there is one
+        char tip[512] = "";
+        size_t len = 0;
+        auto add = [&](const char* fmt, auto... args) {
+            if (len < sizeof(tip)) len += (size_t)MD_MAX(0, snprintf(tip + len, sizeof(tip) - len, fmt, args...));
+        };
+        if (span_tooltip && span_tooltip[0]) add("%s", span_tooltip);
+        if (span.lo != span.min || span.hi != span.max) add("%sextremes %.4g to %.4g %s", len ? "; " : "", span.min * scl, span.max * scl, unit_str);
+        if (span.has_mean) add("%smean %.4g %s", len ? "; " : "", span.mean * scl, unit_str);
+        if (tip[0]) ImGui::SetItemTooltip("%s", tip);
     }
 
     ImGui::PopID();

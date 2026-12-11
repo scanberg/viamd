@@ -2123,7 +2123,8 @@ static const char* const es_source_names_legacy[]    = { "MolecularOrbital", "Na
                                                          "DensityProperty", "ElectronLocalization", "LocalizedOrbitalLocator",
                                                          "ElectrostaticPotential", "EmbeddingPotential", "AverageLocalIonizationEnergy",
                                                          "LocalElectronAttachmentEnergy", "DensityScaleLength", "GostshypWallPotential",
-                                                         "GostshypEffectivePotential", "GostshypEnergyDensity", "CpcmPotential" };
+                                                         "GostshypEffectivePotential", "GostshypEnergyDensity", "CpcmPotential",
+                                                         "EmbeddingPotentialStandardError" };
 static const char* const es_spin_names[]             = { "None", "Alpha", "Beta", "Total", "Difference" };
 static const char* const es_nto_component_names[]    = { "Particle", "Hole" };
 static const char* const es_transition_component_names[] = { "Attachment", "Detachment", "Difference" };
@@ -2132,7 +2133,8 @@ static const char* const surface_coloring_names[]    = { "Uniform", "AtomColors"
 static const char* const surface_field_kind_names[]  = { "EmbeddingPotential", "ElectrostaticPotential", "AverageLocalIonizationEnergy",
                                                          "LocalElectronAttachmentEnergy", "DensityScaleLength", "GostshypWallPotential",
                                                          "GostshypEffectivePotential", "GostshypEnergyDensity", "ElectronDensity",
-                                                         "ElectronLocalization", "LocalizedOrbitalLocator", "CpcmPotential" };
+                                                         "ElectronLocalization", "LocalizedOrbitalLocator", "CpcmPotential",
+                                                         "EmbeddingPotentialStandardError" };
 static const char* const es_legacy_surface_names[]   = { "Other", "Own" };   // of older workspaces
 static const char* const iso_rendering_names[]       = { "Raycast", "Mesh" };
 static const char* const glyph_shape_names[]         = { "Cylinder", "Sphere" };
@@ -3047,6 +3049,16 @@ static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const m
                 ImGui::Text("The PERMANENT part only: %zu sites are polarizable, but the file keeps no induced\n"
                             "dipoles, so their part of what the QM region was embedded in is missing.", c.polarizable);
             }
+            ImGui::EndTooltip();
+        }
+    } else if (es.field_kind == SurfaceFieldKind::EmbeddingPotentialStandardError) {
+        // N, which the standard error is of. Counted only while the tooltip shows: it reads a column over every atom.
+        if (ImGui::BeginItemTooltip()) {
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 40.0f);
+            ImGui::TextUnformatted(field_description_of_kind(es.field_kind));
+            ImGui::PopTextWrapPos();
+            ImGui::Separator();
+            ImGui::Text("This dataset: an environment of %zu samples", surface_field_embedding_samples(sys));
             ImGui::EndTooltip();
         }
     }

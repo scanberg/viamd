@@ -132,6 +132,15 @@ enum class SurfaceFieldKind {
     // potential is, in its units; inside the cavity smooth and of the sign opposite to the molecule's own potential
     // where that is strongest. Evaluated as the ESP is, by md_gto_int: exact, on the GPU where there is one.
     CpcmPotential,
+
+    // How far the Embedding Potential above may be from the one it estimates, where the environment is SAMPLES: the
+    // sites of N snapshots of a fluctuating environment around the same QM region, each weighted 1/N, so that their
+    // potential is the average of the snapshots' (md_vlx: atom/embedding_sample, which snapshot a site is of). The
+    // standard error of that average, sigma / sqrt(N), sigma the standard deviation of the snapshots' potentials about
+    // it: each snapshot's potential evaluated on its own (N of them at every point, on the CPU, as the point dipoles
+    // are) - the snapshots taken as independent, which holds when they are further apart than the environment's
+    // correlation time. In the potential's units, >= 0.
+    EmbeddingPotentialStandardError,
     Count
 };
 
@@ -204,6 +213,7 @@ struct SurfaceFieldVolume {
     float     surface_max = 0.0f;
     float     surface_lo = 0.0f;
     float     surface_hi = 0.0f;
+    float     surface_mean = 0.0f;  // of the same samples
 };
 
 // Everything one update needs. The geometry is the caller's to choose, as everywhere an evaluation
@@ -260,7 +270,7 @@ static inline bool surface_field_is_orbital_ratio(SurfaceFieldKind kind) {
 
 // Whether the field is made of the QM region's basis, at basis_atom_xyz (SurfaceFieldDesc)
 static inline bool surface_field_uses_basis(SurfaceFieldKind kind) {
-    return kind != SurfaceFieldKind::EmbeddingPotential;
+    return kind != SurfaceFieldKind::EmbeddingPotential && kind != SurfaceFieldKind::EmbeddingPotentialStandardError;
 }
 
 // Whether the system has what the field is made from. Cheap: the attributes are looked up, and for the
@@ -289,6 +299,10 @@ struct SurfaceFieldEmbeddingContent {
     size_t polarizable = 0;
 };
 SurfaceFieldEmbeddingContent surface_field_embedding_content(const md_system_t& sys);
+
+// How many samples the environment is (atom/embedding_sample, SurfaceFieldKind::EmbeddingPotentialStandardError): 0
+// for an environment of none. Reads the column over every atom: for when it is shown.
+size_t surface_field_embedding_samples(const md_system_t& sys);
 
 // The first kind the system has what to make of, Count for none
 SurfaceFieldKind surface_field_first_available(const md_system_t& sys);
@@ -365,5 +379,5 @@ SurfaceFieldPointsStatus surface_field_points_poll(SurfaceFieldPoints* fp, const
 
 void surface_field_points_free(SurfaceFieldPoints* fp);
 
-// The spread of values (1st to 99th percentile, and the extremes) as a colour scale reads it
+// The spread of values (1st to 99th percentile, the extremes and the mean) as a colour scale reads it
 ColorScaleSpan surface_field_span_of(const float* values, size_t count);
