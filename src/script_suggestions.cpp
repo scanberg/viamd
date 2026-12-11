@@ -340,9 +340,10 @@ static int32_t molecule_of_part(const md_system_t& sys, int32_t inst) {
     return mol >= 0 && md_system_molecule_atom_count(&sys, mol) == r.end - r.beg ? mol : -1;
 }
 
-// The molecules of a part which is not one molecule: those it is part of (a protein and its glycans are parts of one
-// molecule) where they are wholly among the parts (sorted). None where they are not: its residues are written then. A
-// part is never more than one molecule (md_part_data_t), so what is inside one is the molecule itself.
+// The molecules of a part which is not one molecule: those inside it (a builder files the copies of a molecule as one
+// residue: residues and molecules are two partitions of the atoms, neither within the other), or those it is part of
+// (a protein and its glycans are parts of one molecule) where they are wholly among the parts (sorted). None where
+// they are not: its residues are written then.
 static void molecules_of_part(md_array(int32_t)* mols, int32_t inst, const int32_t* insts, size_t num_insts, const Ctx& c) {
     const md_system_t& sys = *c.sys;
     const md_molecule_data_t& st = sys.molecule;

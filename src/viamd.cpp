@@ -672,7 +672,9 @@ static void tooltip_chain_gap(TooltipLines* req, const ApplicationState& state, 
     md_str_writer_t index = md_str_writer_create(req->alloc);
     label_append_index_pair(&index.w, state.script.language, "residue", res_idx, (int64_t)res_idx + 1);
     const int strand = label_polymer_position(sys, place[0].part_idx);
-    const md_molecule_idx_t mol = range.beg < range.end ? md_system_molecule_find_by_atom_idx(&sys, range.beg) : -1;
+    // The molecule the residue is in, where it is in one (a residue may hold several: the copies a builder files as one)
+    md_molecule_idx_t mol = range.beg < range.end ? md_system_molecule_find_by_atom_idx(&sys, range.beg) : -1;
+    if (mol != -1 && md_system_molecule_find_by_atom_idx(&sys, range.end - 1) != mol) mol = -1;
     if (strand != -1)      script_write_position(&index, state.script.language, "polymer", strand);
     else if (mol != -1)    script_write_position(&index, state.script.language, "molecule", mol);
     tooltip_row_list(req, MD_STR_LIT("index"), index);

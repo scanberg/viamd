@@ -1287,25 +1287,35 @@ struct Dataset : viamd::EventHandler {
         }
         const size_t rest_row = num_types;
 
-        // The molecule of each part (a part is within one), and the parts of each molecule in order
+        // The parts of each molecule in order: those it overlaps. Residues and molecules are two partitions of the atoms,
+        // neither within the other (a builder files copies of a molecule as one residue), and parts are runs of residues:
+        // a part may hold several molecules, a molecule several parts. The parts in atom order, a molecule's are those
+        // from the part of its first atom to that of its last.
         const size_t num_mols = sys.molecule.count;
         md_array_resize(c.mol_part_offset, num_mols + 1, alloc);
         md_memset(c.mol_part_offset, 0, (num_mols + 1) * sizeof(uint32_t));
-        int32_t* part_mol = md_temp_alloc_array(temp, int32_t, md_system_part_count(&sys) + 1);
-        for (size_t p = 0; p < md_system_part_count(&sys); ++p) {
-            const md_urange_t atoms = md_system_part_atom_range(&sys, p);
-            const md_molecule_idx_t m = atoms.beg < atoms.end ? md_system_molecule_find_by_atom_idx(&sys, atoms.beg) : -1;
-            part_mol[p] = m;
-            if (m >= 0) c.mol_part_offset[m + 1] += 1;
+        int32_t* mol_part_beg = md_temp_alloc_array(temp, int32_t, num_mols + 1);
+        int32_t* mol_part_end = md_temp_alloc_array(temp, int32_t, num_mols + 1);
+        for (size_t m = 0; m < num_mols; ++m) {
+            const md_molecule_t mol = md_system_molecule(&sys, m);
+            int32_t lo = INT32_MAX, hi = -1;
+            if (md_molecule_data_compact(&sys.molecule)) {
+                lo = (int32_t)sys.molecule.offset[m];
+                hi = (int32_t)sys.molecule.offset[m + 1] - 1;
+            } else {
+                for (size_t i = 0; i < mol.count; ++i) { const int32_t a = md_molecule_atom(&mol, i); lo = MD_MIN(lo, a); hi = MD_MAX(hi, a); }
+            }
+            const md_part_idx_t pb = hi >= lo ? md_system_part_find_by_atom_idx(&sys, (size_t)lo) : -1;
+            const md_part_idx_t pe = hi >= lo ? md_system_part_find_by_atom_idx(&sys, (size_t)hi) : -1;
+            mol_part_beg[m] = pb;
+            mol_part_end[m] = pb >= 0 && pe >= pb ? pe + 1 : pb;
+            if (pb >= 0) c.mol_part_offset[m + 1] = (uint32_t)(mol_part_end[m] - pb);
         }
         for (size_t m = 0; m < num_mols; ++m) c.mol_part_offset[m + 1] += c.mol_part_offset[m];
         md_array_resize(c.mol_part, c.mol_part_offset[num_mols], alloc);
-        {
-            uint32_t* fill = md_temp_alloc_array(temp, uint32_t, num_mols + 1);
-            md_memcpy(fill, c.mol_part_offset, (num_mols + 1) * sizeof(uint32_t));
-            for (size_t p = 0; p < md_system_part_count(&sys); ++p) {
-                if (part_mol[p] >= 0) c.mol_part[fill[part_mol[p]]++] = (uint32_t)p;
-            }
+        for (size_t m = 0; m < num_mols; ++m) {
+            uint32_t k = c.mol_part_offset[m];
+            for (int32_t p = mol_part_beg[m]; p >= 0 && p < mol_part_end[m]; ++p) c.mol_part[k++] = (uint32_t)p;
         }
 
         // The row each atom counts toward
