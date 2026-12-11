@@ -1113,10 +1113,9 @@ enum class TargetUnit { Residue, Part, Molecule, Lipid, Fragment };
 int64_t lipid_of_residue(const md_system_t& sys, size_t res_idx) {
     const md_lipid_data_t& lipids = sys.lipid;
     for (size_t i = 0; i < lipids.count; ++i) {
-        const int32_t* res = md_lipid_residues(&lipids, i);
-        const size_t n = md_lipid_residue_count(&lipids, i);
-        for (size_t k = 0; k < n; ++k) {
-            if ((size_t)res[k] == res_idx) return (int64_t)i;
+        const md_lipid_span_t res = md_lipid_residues(&lipids, i);
+        for (size_t k = 0; k < res.count; ++k) {
+            if ((size_t)md_lipid_span_at(res, k) == res_idx) return (int64_t)i;
         }
     }
     return -1;
@@ -1145,9 +1144,9 @@ void target_unit_set(md_bitmask_t* mask, TargetUnit unit, size_t atom, const md_
     case TargetUnit::Lipid: {
         const int64_t lipid = res >= 0 ? lipid_of_residue(sys, (size_t)res) : -1;
         if (lipid < 0) break;
-        const int32_t* lres = md_lipid_residues(&sys.lipid, (size_t)lipid);
-        for (size_t k = 0; k < md_lipid_residue_count(&sys.lipid, (size_t)lipid); ++k) {
-            const md_urange_t r = md_system_residue_atom_range(&sys, (size_t)lres[k]);
+        const md_lipid_span_t lres = md_lipid_residues(&sys.lipid, (size_t)lipid);
+        for (size_t k = 0; k < lres.count; ++k) {
+            const md_urange_t r = md_system_residue_atom_range(&sys, (size_t)md_lipid_span_at(lres, k));
             if (r.beg < r.end) md_bitmask_set_range(mask, r.beg, r.end);
         }
         return;
@@ -1304,9 +1303,10 @@ void target_suggest(RepresentationTarget* t, const ApplicationState& app) {
     // The lipids and nucleic acids the cartoon draws (md_render_mol's): of their residues
     size_t num_glyphs = 0;
     const md_lipid_data_t& lip = sys.lipid;
-    for (size_t i = 0; i < lip.count && num_glyphs == 0 && lip.residue_offset; ++i) {
-        for (uint32_t k = lip.residue_offset[i]; k < lip.residue_offset[i + 1] && num_glyphs == 0; ++k) {
-            const md_urange_t r = md_system_residue_atom_range(&sys, (size_t)lip.residue_idx[k]);
+    for (size_t i = 0; i < lip.count && num_glyphs == 0; ++i) {
+        const md_lipid_span_t lres = md_lipid_residues(&lip, i);
+        for (size_t k = 0; k < lres.count && num_glyphs == 0; ++k) {
+            const md_urange_t r = md_system_residue_atom_range(&sys, (size_t)md_lipid_span_at(lres, k));
             num_glyphs += r.beg < r.end && md_bitset_test_any_range(atoms, r.beg, r.end);
         }
     }
