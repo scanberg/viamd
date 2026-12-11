@@ -396,10 +396,12 @@ void context_part_and_molecule_rows(TooltipLines* t, const md_system_t& sys, con
     if (place.part_idx != -1) {
         const md_str_t name = md_vial_part_name(&sys, (size_t)place.part_idx);
         const char* kind = md_vial_part_kind(&sys, (size_t)place.part_idx);
+        // Keyed as the selector which takes it, as the index row writes it: a strand by polymer(), the rest by part()
+        const md_str_t key = label_polymer_position(sys, place.part_idx) >= 0 ? MD_STR_LIT("polymer") : MD_STR_LIT("part");
         if (md_str_empty(name) || md_str_eq_cstr(name, kind)) {
-            tooltip_row(t, MD_STR_LIT("part"), "%s", kind);
+            tooltip_row(t, key, "%s", kind);
         } else {
-            tooltip_row(t, MD_STR_LIT("part"), MD_STR_FMT " (%s)", MD_STR_ARG(name), kind);
+            tooltip_row(t, key, MD_STR_FMT " (%s)", MD_STR_ARG(name), kind);
         }
         part_name = name;
     }

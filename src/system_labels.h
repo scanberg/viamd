@@ -116,7 +116,8 @@ void label_append_index_pair(md_writer_i* w, script::Language lang, const char* 
 
 // ### CONTEXT ###
 
-// What a place is of: its part, by its name and kind, and its molecule, by its type, where that says more than the part
+// What a place is of: its part, by its name and kind, keyed "polymer" for a strand and "part" else, as the selectors
+// which take them; and its molecule, by its type, where that says more than the part (a dimer, a glycoprotein)
 void context_part_and_molecule_rows(TooltipLines* t, const md_system_t& sys, const LabelPlace& place);
 // What chemical piece of its molecule the atom is in, and the other residues the piece is of: "ester, with POPC 12"
 void context_fragment_row(TooltipLines* t, const md_system_t& sys, size_t atom_idx);

@@ -144,6 +144,9 @@ UTEST(system_labels, residue_context) {
     EXPECT_TRUE(md_str_eq_cstr(t.lines[1].key, "kind"));
     EXPECT_TRUE(md_str_eq_cstr(t.lines[2].key, "own"));
     EXPECT_TRUE(md_str_eq_cstr(t.lines[3].key, "atoms"));
+    // A strand's row is keyed as polymer() takes it
+    EXPECT_TRUE(md_str_eq_cstr(t.lines[4].key, "polymer"));
+    EXPECT_TRUE(md_str_eq_cstr(t.lines[4].text, "peptide"));
     EXPECT_TRUE(md_str_eq_cstr(t.lines[n - 1].key, "index"));
     EXPECT_TRUE(md_str_eq_cstr(t.lines[n - 1].text, "residue[3] polymer[0]"));
     unload(&l);
