@@ -51,6 +51,10 @@ struct ColorScaleSpan {
     float max = 0.0f;
     float lo  = 0.0f;
     float hi  = 0.0f;
+    // The mean of the values, where the producer has them all (a surface field's: over the surface's samples or a
+    // mesh's vertices), shown beside the extremes
+    float mean = 0.0f;
+    bool  has_mean = false;
 };
 
 static inline ColorScaleSpan color_scale_span(float min, float max) {
