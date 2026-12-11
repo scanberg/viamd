@@ -39,9 +39,10 @@
 #include <transfer_function_widget.h>
 #include <implot.h>
 
-// Pairs of atoms drawn as sticks (md_render_mol_rep_t.pairs): by kind, each with its id (what a pick of it reports)
+// Pairs of atoms drawn as sticks (md_render_mol_rep_t.pair_points): by kind, each with its id (what a pick of it
+// reports); their points (md_render_mol_points_of) translated before each emit
 struct PairSet {
-    md_gpu_addr_t pairs = 0, ids = 0;
+    md_gpu_addr_t pairs = 0, ids = 0, points = 0;
     uint32_t      cap = 0;
     uint32_t      offset[MD_RENDER_MOL_BOND_KIND_COUNT + 1] = {};
 };
@@ -51,6 +52,7 @@ static uint32_t pair_count(const PairSet& p) { return p.offset[MD_RENDER_MOL_BON
 static void free_pairs(md_gpu_stream_t s, PairSet* p) {
     if (p->pairs) md_gpu_free(s, p->pairs);
     if (p->ids)   md_gpu_free(s, p->ids);
+    if (p->points) md_gpu_free(s, p->points);
     *p = {};
 }
 
@@ -374,7 +376,8 @@ static void upload_pairs(MdRenderBridge* b, PairSet* p, const uint32_t* atom_a, 
     if (num > p->cap) {
         p->pairs = realloc_gpu(b, p->pairs, (size_t)num * 8);
         p->ids   = realloc_gpu(b, p->ids, (size_t)num * 4);
-        p->cap   = p->pairs && p->ids ? num : 0;
+        p->points = realloc_gpu(b, p->points, (size_t)num * 8);
+        p->cap   = p->pairs && p->ids && p->points ? num : 0;
     }
     if (num == 0 || !p->cap) return;
     md_temp_scope_t temp = md_temp_begin_in(alloc);
@@ -850,7 +853,8 @@ static void update_frame_bonds(MdRenderBridge* b, ApplicationState* state) {
             b->bonds_block = realloc_gpu(b, b->bonds_block, (size_t)plan.size);
             b->bonds_cap = b->bonds_block ? plan.size : 0;
         }
-        b->frame_bonds = b->bonds_block && md_render_mol_bonds_write(b->stream, &b->bonds, &plan, b->bonds_block, b->content);
+        b->frame_bonds = b->bonds_block && md_render_mol_bonds_write(b->stream, &b->bonds, &plan, b->bonds_block, b->content) &&
+                         (!b->topo.base || md_render_mol_bonds_points(b->mol, b->stream, &b->topo, &b->bonds));   // drawn as points (the updates keep them)
     }
     md_temp_end(temp);
 }
@@ -2474,11 +2478,13 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
         if (rep.type == RepresentationType::Bonds && !rep.sphere_fallback) {
             // The pairs its filter picks (md_render_bridge_rep_pairs), as thick as a licorice's sticks of the same scale
             if (pair_count(r->pairs) == 0) continue;
+            // their points, as the last update grouped the copy (cheap: as many as the pairs)
+            if (!b->topo.base || !md_render_mol_points_of(b->mol, b->stream, &b->topo, r->pairs.pairs, r->pairs.points, 2u * pair_count(r->pairs))) continue;
             mr.type = MD_RENDER_MOL_REP_PAIRS;
             mr.color.sharpness = rep.bond_color == BondColorMode::SmoothAtom ? 1.0f - MD_CLAMP(rep.bond_sharpness, 0.0f, 1.0f) : 1.0f;
             mr.chain_gaps = rep.chain_gaps;
             mr.params.pairs.radius = 0.2f * rep.scale.x;
-            mr.pairs = r->pairs.pairs;
+            mr.pair_points = r->pairs.points;
             mr.pair_id = r->pairs.ids;
             mr.pair_offset = r->pairs.offset;
             pair_styles(styles, rep);
