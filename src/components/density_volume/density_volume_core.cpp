@@ -162,42 +162,20 @@ void cube_free(Cube* cube) {
 
 // ### ALIGNMENT ###
 
-bool align(Alignment* out, const md_system_t* sys, const int32_t* atoms, size_t count, const md_float3_t* xyz, const Cube& other,
-           md_allocator_i* alloc, char* err, size_t err_cap) {
-    *out = Alignment{};
-    if (!sys || !atoms || !count || !xyz) return fail(err, err_cap, "this volume has no reference structure");
-    if (!other.num_atoms) return fail(err, err_cap, "the cube has no atoms to place it by");
-    md_allocator_i* temp = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
-
-    // The cube's atoms as a system of their own: elements and the bonds their distances give
+bool cube_system(md_system_t* sys, md_system_state_t* state, const Cube& cube) {
+    if (!cube.num_atoms || !cube.atomic_numbers || !cube.xyz) return false;
+    md_allocator_i* alloc = sys->alloc;
     md_array(char) text = nullptr;
-    {
-        char line[128];
-        int n = snprintf(line, sizeof(line), "%zu\ncube\n", other.num_atoms);
-        md_array_push_array(text, line, (size_t)n, temp);
-        for (size_t i = 0; i < other.num_atoms; ++i) {
-            const md_str_t sym = md_atomic_number_symbol((md_atomic_number_t)other.atomic_numbers[i]);
-            n = snprintf(line, sizeof(line), "%.*s %.6f %.6f %.6f\n", (int)sym.len, sym.ptr, other.xyz[i].x, other.xyz[i].y, other.xyz[i].z);
-            md_array_push_array(text, line, (size_t)n, temp);
-        }
+    char line[128];
+    int n = snprintf(line, sizeof(line), "%zu\ncube\n", cube.num_atoms);
+    md_array_push_array(text, line, (size_t)n, alloc);
+    for (size_t i = 0; i < cube.num_atoms; ++i) {
+        const md_str_t sym = md_atomic_number_symbol((md_atomic_number_t)cube.atomic_numbers[i]);
+        n = snprintf(line, sizeof(line), "%.*s %.6f %.6f %.6f\n", (int)sym.len, sym.ptr, cube.xyz[i].x, cube.xyz[i].y, cube.xyz[i].z);
+        md_array_push_array(text, line, (size_t)n, alloc);
     }
-    md_system_t osys = {.alloc = temp};
-    md_system_state_t ostate = {.alloc = temp};
-    bool ok = md_xyz_system_init_from_str(&osys, &ostate, {text, md_array_size(text)}, NULL) &&
-              md_system_infer(&osys, &ostate, NULL);
-    if (!ok) {
-        md_arena_allocator_destroy(temp);
-        return fail(err, err_cap, "the cube's atoms could not be read as a structure");
-    }
-    int32_t* oatoms = (int32_t*)md_alloc(temp, other.num_atoms * sizeof(int32_t));
-    for (size_t i = 0; i < other.num_atoms; ++i) oatoms[i] = (int32_t)i;
-
-    ok = superpose(out, Structure{sys, atoms, count, xyz}, Structure{&osys, oatoms, other.num_atoms, (const md_float3_t*)ostate.xyz}, err, err_cap);
-    if (!ok && out->matched > 0 && out->matched < 3) {
-        fail(err, err_cap, "%zu heavy atoms in common: too few to place the other volume by", out->matched);
-    }
-    md_arena_allocator_destroy(temp);
-    (void)alloc;
+    const bool ok = md_xyz_system_init_from_str(sys, state, {text, md_array_size(text)}, NULL) && md_system_infer(sys, state, NULL);
+    md_array_free(text, alloc);
     return ok;
 }
 
