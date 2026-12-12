@@ -1329,6 +1329,8 @@ struct PickingReadbackRequest {
 // (script::aggregate_request): asked for by what is shown over the period (series_resolve_histogram,
 // series_resolve_volume)
 #define SCRIPT_SLOT_PERIOD(id) (((uint64_t)1 << 32) | (uint64_t)(id))
+// The whole run's volume of a point cloud, made from its points (v2), in a slot of its own as a period's is
+#define SCRIPT_SLOT_CLOUD ((uint64_t)2 << 32)
 
 // What the script visualization is to show this frame (script_visualize_ref, script_visualize_str)
 struct ScriptVisTarget {
