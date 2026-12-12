@@ -157,7 +157,8 @@ static struct {
     md_gpu_stream_t  stream = nullptr;          // GRAPHICS: draws, presents
     md_gpu_surface_t surface = nullptr;         // the window's, unless through OpenGL
     bool             vsync = true;              // the surfaces' present mode
-    md_gpu_sync_t    frame_done = {};           // the last frame's work: the next waits for it (update)
+    md_gpu_sync_t    frame_done = {};           // the last frame's work
+    md_gpu_sync_t    frame_older = {};          // the one before's: the next frame waits for it (update), two in flight
     // Through OpenGL
     bool                gl = false;
     GlFn                fn = {};
@@ -565,6 +566,7 @@ void shutdown(Context* ctx) {
     present.device = nullptr;
     present.stream = nullptr;
     present.frame_done = {};
+    present.frame_older = {};
     glfwDestroyWindow((GLFWwindow*)data.internal_ctx.window.ptr);
     glfwTerminate();
 
@@ -572,10 +574,14 @@ void shutdown(Context* ctx) {
 }
 
 void update(Context* ctx) {
-    // The previous frame's work done before this one's input is taken: a frame ahead of the GPU at most. Acquire
-    // alone does not hold the CPU back where the driver hands an image back early (NVIDIA): frames queued up to
-    // md_gpu's limit of acquires, each a frame of the latency from input to the screen.
-    md_gpu_sync_wait(present.frame_done);
+    // Two frames in flight: the one before the last done before this one's input is taken, so that the CPU makes
+    // this frame while the GPU draws the last (waiting for the last itself put them in series: CPU + GPU a frame).
+    // A frame ahead of the GPU at most: acquire alone does not hold the CPU back where the driver hands an image
+    // back early (NVIDIA): frames queued up to md_gpu's limit of acquires, each a frame of the latency from input to
+    // the screen. What the CPU writes for the GPU goes through md_gpu_upload (staged while the stream is busy) or
+    // md_gpu_temp memory (recycled when its frame is done), never in place under a frame in flight.
+    md_gpu_sync_wait(present.frame_older);
+    present.frame_older = present.frame_done;
     present.frame_done = {};
     glfwPollEvents();
     check_c_numeric_locale();
