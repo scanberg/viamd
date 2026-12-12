@@ -15,6 +15,9 @@
 #include <color_utils.h>
 #include <gpu_volume.h>
 #include <md_render_bridge.h>
+#if MD_ENABLE_GPU
+#include <md_point_cloud_gpu.h>
+#endif
 #include <app/imgui_impl_md_gpu.h>
 
 #include <imgui_internal.h>
@@ -41,6 +44,9 @@ constexpr size_t DENSITY_VOLUME_MAX_SHOWN_STRUCTURES = 256;
 
 // The datasets shown together in the window: as many volumes as a panel composites (PanelSurfaces, md_compose)
 constexpr size_t DENSITY_VOLUME_MAX_DATASETS = 4;
+// The most voxels of the field of the point clouds (DensityVolume::field): about 32 bytes each on the GPU (its RGBA32F
+// texture and what a deposit works in), 512 MB
+constexpr size_t DENSITY_FIELD_MAX_VOXELS = (size_t)1 << 24;
 
 // A representation of the reference structures. Its settings, name, filter and colours are those of a representation of
 // the Representations window: the same Representation, edited with the same code (representation.h) and drawn as the
@@ -417,6 +423,28 @@ struct DensityDataset : DensityLook {
     double   host_bulk = NAN;
     uint64_t host_version = 0;
 
+    // A point cloud's volume, with a GPU: its points deposited into a channel of the window's field (DensityVolume::field)
+    // rather than made here. Whether it is (as of the last update), the cloud as resolved then (its arrays good for that
+    // frame) and the frames it is of, its dims, its points on the GPU and the version of the cloud they are of, its
+    // channel (-1: none) and what that holds (a key of all a deposit is made of)
+    bool     on_field = false;
+    md_point_cloud_t cloud = {};
+    uint32_t frame_beg = 0, frame_end = 0;
+    uint32_t vol_dim[3] = {};
+#if MD_ENABLE_GPU
+    md_point_cloud_gpu_t* points_gpu = nullptr;
+#endif
+    uint64_t points_version = 0;
+    int      channel = -1;
+    uint64_t deposit_key = 0;
+    // Its channel read back onto its own grid, for a comparison with a volume not in the field (a cube), and the deposit
+    // it was read of
+    md_array(float) host_values = nullptr;
+    uint64_t host_values_key = 0;
+
+    // A cloud's smoothing (Å): > 0 every group's, else the script's (its sigma=, else each group's own, from the vdW radii)
+    float sigma = 0.0f;
+
     bool show_reference_structures = true;
     bool show_reference_ensemble = false;
     bool show_volume = true;        // Its volume drawn (its eye in the tree), in whichever way it is rendered
@@ -471,6 +499,19 @@ struct DensityDataset : DensityLook {
     ApplicationState* app = nullptr;
 
     bool selected() const { return source == Source_Cube ? cube.path[0] != '\0' : volume_key.path[0] != '\0'; }
+
+    // The narrowest smoothing of its cloud's groups that add anything (Å), as its deposit has it; 0 for none
+    double min_sigma() const {
+        if (sigma > 0.0f) return sigma;
+        if (!isnan(cloud.sigma)) return cloud.sigma;
+        double m = 0.0;
+        for (uint32_t g = 0; cloud.group_sigmas && g < cloud.num_groups; ++g) {
+            if (cloud.group_weights && cloud.group_weights[g] == 0.0) continue;
+            const double s = cloud.group_sigmas[g];
+            if (s > 0.0 && (m == 0.0 || s < m)) m = s;
+        }
+        return m;
+    }
 
     // Its texture space in the window's space
     md_float4x4_t world_model() const { return base * model_mat; }
@@ -1057,6 +1098,7 @@ struct DensityDataset : DensityLook {
         viamd::write_flt_vec(s, p("Base"), base.elem[0], 16);
         write_look(s, p);
         viamd::write_bool(s, p("RelativeToBulk"), relative_to_bulk);
+        if (sigma > 0.0f) viamd::write_flt(s, p("Sigma"), sigma);
         if (source == Source_Cube) viamd::write_str(s, p("CubeFile"), md_str_from_cstr(cube.path));
         viamd::write_bool(s, p("ShowVolume"), show_volume);
         viamd::write_bool(s, p("ShowReferenceStructures"), show_reference_structures);
@@ -1087,6 +1129,8 @@ struct DensityDataset : DensityLook {
         if (viamd::get(e, p("Base"), b, 16)) md_memcpy(base.elem, b, sizeof(b));
         read_look(e, p);
         viamd::get(e, p("RelativeToBulk"), relative_to_bulk);
+        viamd::get(e, p("Sigma"), sigma);
+        sigma = MD_MAX(sigma, 0.0f);
         if (viamd::get(e, p("CubeFile"), cube.path, sizeof(cube.path))) {
             source = Source_Cube;
             cube.load = true;
@@ -1213,7 +1257,12 @@ struct DensityDataset : DensityLook {
     void free_all() {
 #if MD_ENABLE_GPU
         gpu_volume_destroy(&volume_gpu);
+        if (points_gpu) md_point_cloud_gpu_destroy(points_gpu);
+        points_gpu = nullptr;
 #endif
+        points_version = 0;
+        md_array_free(host_values, md_get_heap_allocator());
+        host_values = nullptr;
         remove_all_reps();
         md_array_free(reps, md_get_heap_allocator());
         clear_structures();
@@ -1222,7 +1271,8 @@ struct DensityDataset : DensityLook {
         cube_clear();
     }
 
-    void update(ApplicationState* state, bool frame_changed_in, bool program_changed) {
+    // field: a cloud's volume is deposited into the window's field (on the GPU) rather than made here
+    void update(ApplicationState* state, bool frame_changed_in, bool program_changed, bool field) {
         md_allocator_i* temp_arena = state->allocator.frame;
         md_temp_scope_t temp_scope = md_temp_begin_in(temp_arena);
         MD_DEFER { md_temp_end(temp_scope); };
@@ -1238,14 +1288,26 @@ struct DensityDataset : DensityLook {
         // Resolved by path every frame: the evaluation's table is rebuilt when the script recompiles
         const bool selected = !from_cube && volume_key.path[0] != '\0';
         SeriesVolumeView vol_view = {};
-        const bool resolved = selected && series_resolve_volume(&vol_view, state, volume_key, volume_member);
+        const bool resolved = selected && series_resolve_volume(&vol_view, state, volume_key, volume_member, !field);
         if (resolved) {
             // Of an array which became shorter, the last of it
             volume_member = vol_view.member;
         }
 
+        // A cloud deposited into the field: no values here
+        const bool was_on_field = on_field;
+        on_field = field && resolved && vol_view.cloud;
+        cloud = on_field ? vol_view.points : md_point_cloud_t{};
+        frame_beg = vol_view.frame_beg;
+        frame_end = vol_view.frame_end;
+        if (on_field != was_on_field) {
+            dirty_vol = true;
+            deposit_key = 0;
+        }
         const float* vol_data = from_cube ? (cube.loaded ? cube.cube.values : NULL) : resolved ? vol_view.data : NULL;
         const uint32_t* vol_dim = from_cube ? cube.cube.grid.dim : vol_view.dim;
+        const bool has_data = vol_data || on_field;
+        for (int a = 0; a < 3; ++a) this->vol_dim[a] = has_data ? vol_dim[a] : 0;
         volume_state = resolved ? vol_view.state : SeriesState{};
         volume_count = resolved ? vol_view.count : 0;
         md_str_copy_to_char_buf(volume_label, sizeof(volume_label), md_str_from_cstr(vol_view.label));
@@ -1300,7 +1362,7 @@ struct DensityDataset : DensityLook {
             }
             if (structure_count > 0 || md_array_size(structures) > 0) clear_structures();
         } else if (dirty_rep) {
-            if (vol_data && !script::ref_empty(vis_ref)) {
+            if (has_data && !script::ref_empty(vis_ref)) {
                 dirty_rep = false;
                 bool result = false;
                 script::Drawing vis = {};
@@ -1362,6 +1424,29 @@ struct DensityDataset : DensityLook {
         update_reps(state, frame_changed);
 
         volume_bulk = from_cube ? (cube.cube.bulk > 0.0 ? cube.cube.bulk : NAN) : resolved ? vol_view.bulk : NAN;
+
+#if MD_ENABLE_GPU
+        // Its points on the GPU, uploaded again when the cloud is published again
+        if (on_field && (!points_gpu || points_version != vol_view.version)) {
+            if (points_gpu) md_point_cloud_gpu_destroy(points_gpu);
+            points_gpu = md_point_cloud_gpu_create(state->app.gpu.stream, &cloud);
+            points_version = vol_view.version;
+            deposit_key = 0;
+        } else if (!on_field && points_gpu) {
+            md_point_cloud_gpu_destroy(points_gpu);
+            points_gpu = nullptr;
+            points_version = 0;
+        }
+#endif
+        if (on_field) {
+            // What it is drawn from, and what a comparison reads of it, are the window's to make (update_field)
+#if MD_ENABLE_GPU
+            gpu_volume_destroy(&volume_gpu);
+#endif
+            dirty_vol = false;
+            return;
+        }
+        channel = -1;
 
         // What a comparison reads of it
         if (vol_data && has_extent) {
@@ -1568,6 +1653,26 @@ struct DensityDataset : DensityLook {
         if (volume_bulk > 0.0) {
             prop::row("relative to bulk", "The density divided by the same particles' density over the unit cell: 1 is bulk, 2 twice it");
             if (ImGui::Checkbox("##relative_to_bulk", &relative_to_bulk)) dirty_vol = true;
+        }
+        if (on_field) {
+            // A cloud's smoothing: the script's, or one for every group
+            prop::row("smoothing", "The width (sigma) of the Gaussian each point is spread by. The script's: its sigma=, else each group's "
+                                   "own, from its atoms' van der Waals radii (90% of an atom within its radius)");
+            bool own = sigma > 0.0f;
+            if (ImGui::Checkbox("##sigma_own", &own)) {
+                sigma = own ? (float)MD_MAX(cloud.sigma > 0.0 ? cloud.sigma : min_sigma(), 0.1) : 0.0f;
+            }
+            ImGui::SetItemTooltip("Its own, every group's, in place of the script's");
+            ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+            if (own) {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                ImGui::SliderFloat("##sigma", &sigma, 0.05f, 4.0f, "%.2f \xc3\x85", ImGuiSliderFlags_Logarithmic);
+                sigma = MD_MAX(sigma, 0.01f);
+            } else {
+                const double m = min_sigma();
+                if (cloud.num_groups > 1 && isnan(cloud.sigma)) ImGui::TextDisabled("the script's, per group (from %.2f \xc3\x85)", m);
+                else ImGui::TextDisabled("the script's (%.2f \xc3\x85)", m);
+            }
         }
         if (volume_key.path[0] != '\0' && volume_state.status != SeriesStatus_Current) {
             char tip[256];
@@ -1891,6 +1996,9 @@ struct DensityComparison : DensityLook {
     double        covered = 0;          // Of A's voxels, the fraction B reaches
     bool          auto_range = true;    // The colormap's range set from the first difference made, about 0
     char          msg[192] = "";
+    // Of two datasets in the window's field: drawn from it, A's channel less B's (mix), in A's box
+    bool          mixed = false;
+    float         mix[4] = {};
 
     DensityComparison() {
         signed_values = true;
@@ -1937,6 +2045,28 @@ struct DensityVolume : viamd::EventHandler {
 
     // Reading a workspace: the dataset its representation sections are of
     int reading = -1;
+
+    // The datasets of point clouds, deposited each into a channel of one field on the GPU: a grid of cubic voxels in the
+    // window's space over the boxes of them all, its voxel a third of the narrowest smoothing (or the clouds' own voxel
+    // without smoothing), coarser where that would be more voxels than DENSITY_FIELD_MAX_VOXELS. Its box is laid in steps
+    // of 16 voxels and is kept while what it must hold is within it (as a base is dragged), so only the deposits are made
+    // again. Deposited on the stream the views draw with, so a texture they read is never written under them. The field
+    // drawn through a volume that borrows its texture (gpu_volume.h).
+    struct {
+#if MD_ENABLE_GPU
+        md_point_cloud_field_t* field = nullptr;
+#endif
+        md_point_cloud_field_desc_t desc = {};
+        uint32_t volume_gpu = 0;
+        md_float4x4_t model = md_float4x4_ident();  // its texture space in the window's
+        uint64_t generation = 0;                    // another field: every channel to be deposited again
+        uint32_t used = 0;                          // the channels holding a deposit
+        // The field read back, for what needs its values on the host: of this version of it
+        md_array(float) host = nullptr;
+        uint64_t host_version = 0;
+        uint64_t version = 0;                       // counts its writes
+        char msg[160] = "";
+    } field;
 
     MdRenderPanels* view = nullptr;     // The view: one panel (md_render_bridge.h)
     Camera camera = {};
@@ -2008,9 +2138,42 @@ struct DensityVolume : viamd::EventHandler {
         const DensityDataset* A = find_dataset(c.a);
         const DensityDataset* B = find_dataset(c.b);
         c.msg[0] = '\0';
+        c.mixed = false;
         if (!A || !B || A == B) {
             snprintf(c.msg, sizeof(c.msg), "Pick two datasets to compare");
             c.has_extent = false;
+            return;
+        }
+        // Both in the field: drawn from it, A's channel less B's, in A's box; nothing made
+        if (A->channel >= 0 && B->channel >= 0 && field.volume_gpu && A->has_extent) {
+            const bool rel = c.relative_to_bulk && A->volume_bulk > 0.0 && B->volume_bulk > 0.0;
+            for (int k = 0; k < 4; ++k) c.mix[k] = 0.0f;
+            c.mix[A->channel] += rel ? (float)(1.0 / A->volume_bulk) : 1.0f;
+            c.mix[B->channel] -= rel ? (float)(1.0 / B->volume_bulk) : 1.0f;
+            c.mixed = true;
+            c.has_extent = true;
+            c.covered = NAN;
+#if MD_ENABLE_GPU
+            gpu_volume_destroy(&c.volume_gpu);
+#endif
+            c.volume_model = A->world_model();
+            if (c.auto_range) {
+                // Its range, about 0, from the field read back once
+                if (const float* rgba = field_host(state)) {
+                    const size_t n = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2];
+                    float max_abs = 0.0f;
+                    for (size_t i = 0; i < n; ++i) {
+                        const float* t = rgba + 4 * i;
+                        max_abs = MD_MAX(max_abs, fabsf(c.mix[0] * t[0] + c.mix[1] * t[1] + c.mix[2] * t[2] + c.mix[3] * t[3]));
+                    }
+                    c.auto_range = false;
+                    if (max_abs > 0.0f) {
+                        c.dvr.tf.min_val = -max_abs;
+                        c.dvr.tf.max_val = max_abs;
+                    }
+                }
+            }
+            if (c.relative_to_bulk && !rel) snprintf(c.msg, sizeof(c.msg), "Not both have a bulk density: compared as they are");
             return;
         }
         if (!A->host.values || !B->host.values) {
@@ -2069,6 +2232,221 @@ struct DensityVolume : viamd::EventHandler {
 #endif
         }
         if (c.relative_to_bulk && !rel) snprintf(c.msg, sizeof(c.msg), "Not both have a bulk density: compared as they are");
+    }
+
+    // ## The field of the point clouds
+
+    void field_free() {
+#if MD_ENABLE_GPU
+        if (field.volume_gpu) gpu_volume_set_borrowed(field.volume_gpu, nullptr, field.model, md_gpu_sync_none());
+        gpu_volume_destroy(&field.volume_gpu);
+        if (field.field) md_point_cloud_field_destroy(field.field);
+        field.field = nullptr;
+#endif
+        field.desc = {};
+        field.used = 0;
+        md_array_free(field.host, md_get_heap_allocator());
+        field.host = nullptr;
+        field.host_version = 0;
+    }
+
+    // The field, read back once a version: RGBA, x fastest; null when it cannot be
+    const float* field_host(ApplicationState* state) {
+#if MD_ENABLE_GPU
+        if (!field.field) return nullptr;
+        if (field.host && field.host_version == field.version) return field.host;
+        md_gpu_stream_t s = state->app.gpu.stream;
+        if (!s) return nullptr;
+        md_gpu_texture_t tex = md_point_cloud_field_texture(field.field);
+        const size_t size = md_gpu_texture_region_size(tex, nullptr);
+        md_gpu_mem_t rb = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, size);
+        if (!rb.cpu) return nullptr;
+        const bool ok = md_gpu_copy_from_texture(s, rb.gpu, tex, nullptr);
+        if (ok) {
+            md_gpu_stream_sync(s);
+            md_array_resize(field.host, size / sizeof(float), md_get_heap_allocator());
+            md_memcpy(field.host, rb.cpu, size);
+            field.host_version = field.version;
+        }
+        md_gpu_free(s, rb.gpu);
+        return ok ? field.host : nullptr;
+#else
+        (void)state;
+        return nullptr;
+#endif
+    }
+
+    // The field's grid (density_volume::Grid, values one channel's), as a comparison reads a volume
+    density_volume::Grid field_grid(const float* values) const {
+        density_volume::Grid g;
+        g.dim[0] = field.desc.dims[2];
+        g.dim[1] = field.desc.dims[1];
+        g.dim[2] = field.desc.dims[0];
+        g.origin = field.desc.origin;
+        g.basis[0] = md_float3_t{0, 0, field.desc.voxel};
+        g.basis[1] = md_float3_t{0, field.desc.voxel, 0};
+        g.basis[2] = md_float3_t{field.desc.voxel, 0, 0};
+        g.values = values;
+        return g;
+    }
+
+    // The datasets of clouds a channel each, the field laid over them, what changed deposited again; and of those a
+    // comparison with a volume outside the field reads, their channel read back onto their own grid
+    void update_field(ApplicationState* state) {
+#if MD_ENABLE_GPU
+        md_gpu_stream_t stream = state->app.gpu.stream;
+        field.msg[0] = '\0';
+        // The datasets in it, in order, and the box and voxel they want
+        md_float3_t lo = {}, hi = {};
+        double voxel = 0.0;
+        int count = 0;
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            md_float3_t a, b;
+            if (!d.on_field || !d.points_gpu || !d.world_bounds(&a, &b) || count >= 4) {
+                d.channel = -1;
+                continue;
+            }
+            d.channel = count++;
+            lo = d.channel ? md_float3_min(lo, a) : a;
+            hi = d.channel ? md_float3_max(hi, b) : b;
+            const double sg = d.min_sigma();
+            const double v = sg > 0.0 ? sg / 3.0 : MD_MIN(d.voxel_spacing.x, MD_MIN(d.voxel_spacing.y, d.voxel_spacing.z));
+            if (v > 0.0) voxel = voxel > 0.0 ? MD_MIN(voxel, v) : v;
+        }
+        if (count == 0 || !(voxel > 0.0) || !stream) {
+            if (field.field) field_free();
+            return;
+        }
+        const md_float3_t ext = hi - lo;
+        const double vol = MD_MAX((double)ext.x, 1e-3) * MD_MAX((double)ext.y, 1e-3) * MD_MAX((double)ext.z, 1e-3);
+        voxel = MD_MAX(voxel, cbrt(vol / (double)DENSITY_FIELD_MAX_VOXELS));
+        // In steps of an eighth of an octave, so that one dragged does not make another every frame
+        voxel = exp2(ceil(log2(voxel) * 8.0) / 8.0);
+        const float vx = (float)voxel, step = 16.0f * vx;
+        md_point_cloud_field_desc_t want = {};
+        want.voxel = vx;
+        want.origin = md_float3_t{floorf(lo.x / step) * step, floorf(lo.y / step) * step, floorf(lo.z / step) * step};
+        for (int k = 0; k < 3; ++k) {
+            const float top = ceilf(hi.elem[k] / step) * step;
+            want.dims[k] = (uint32_t)MD_MAX(lroundf((top - want.origin.elem[k]) / vx), 16l);
+        }
+        // Kept while it holds what it must, at the same voxel, and is not more than twice what it needs
+        const md_point_cloud_field_desc_t& cur = field.desc;
+        bool keep = field.field && cur.voxel == want.voxel;
+        const double n_cur = (double)cur.dims[0] * cur.dims[1] * cur.dims[2];
+        const double n_want = (double)want.dims[0] * want.dims[1] * want.dims[2];
+        for (int k = 0; k < 3 && keep; ++k) {
+            keep = cur.origin.elem[k] <= lo.elem[k] && cur.origin.elem[k] + cur.dims[k] * cur.voxel >= hi.elem[k];
+        }
+        keep = keep && n_cur <= 2.0 * n_want;
+        if (!keep) {
+            if (field.field) md_point_cloud_field_destroy(field.field);
+            field.field = md_point_cloud_field_create(stream, &want);
+            field.generation += 1;
+            field.used = 0;
+            if (!field.field) {
+                snprintf(field.msg, sizeof(field.msg), "The field of %u x %u x %u voxels could not be made", want.dims[0], want.dims[1], want.dims[2]);
+                field.desc = {};
+                if (field.volume_gpu) gpu_volume_set_borrowed(field.volume_gpu, nullptr, field.model, md_gpu_sync_none());
+                return;
+            }
+            field.desc = want;
+            field.model = md_float4x4_ident();
+            for (int k = 0; k < 3; ++k) field.model.col[k].elem[k] = want.dims[k] * want.voxel;
+            field.model.col[3] = md_float4_from_float3(want.origin, 1.0f);
+        }
+
+        // Each channel deposited again when anything it is made of changed
+        bool wrote = !keep;
+        uint32_t used = 0;
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            if (d.channel < 0) continue;
+            used |= 1u << d.channel;
+            uint64_t key = md_hash64(&field.generation, sizeof(field.generation), 0xf1e1d);
+            key = md_hash64(&d.points_gpu, sizeof(d.points_gpu), key);
+            key = md_hash64(&d.points_version, sizeof(d.points_version), key);
+            key = md_hash64(&d.channel, sizeof(d.channel), key);
+            key = md_hash64(&d.frame_beg, sizeof(d.frame_beg), key);
+            key = md_hash64(&d.frame_end, sizeof(d.frame_end), key);
+            key = md_hash64(&d.base, sizeof(d.base), key);
+            key = md_hash64(&d.sigma, sizeof(d.sigma), key);
+            key |= 1;
+            if (key == d.deposit_key) continue;
+            md_point_cloud_deposit_desc_t dd = {};
+            dd.points = d.points_gpu;
+            dd.channel = (uint32_t)d.channel;
+            dd.frame_beg = d.frame_beg;
+            dd.frame_end = d.frame_end;
+            dd.transform = &d.base;
+            dd.sigma_given = d.sigma > 0.0f;
+            dd.sigma = d.sigma;
+            if (!md_point_cloud_field_deposit(field.field, stream, &dd)) {
+                md_point_cloud_field_clear(field.field, stream, (uint32_t)d.channel);
+                snprintf(field.msg, sizeof(field.msg), "A cloud could not be deposited (see the log)");
+            }
+            d.deposit_key = key;
+            wrote = true;
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            if ((field.used & ~used) & (1u << c)) {
+                md_point_cloud_field_clear(field.field, stream, c);
+                wrote = true;
+            }
+        }
+        field.used = used;
+        if (wrote) {
+            field.version += 1;
+            gpu_volume_set_borrowed(gpu_volume_ensure(&field.volume_gpu), md_point_cloud_field_texture(field.field), field.model,
+                                    md_gpu_stream_record(stream));
+        }
+
+        // What a comparison with a volume outside the field reads of a dataset in it: its channel on its own grid
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            if (!d.on_field) continue;
+            bool wanted = false;
+            for (size_t k = 0; k < md_array_size(comparisons) && !wanted; ++k) {
+                const DensityComparison& c = comparisons[k];
+                if (!c.visible || (c.a != d.id && c.b != d.id)) continue;
+                const DensityDataset* o = find_dataset(c.a == d.id ? c.b : c.a);
+                wanted = o && o != &d && o->channel < 0;
+            }
+            if (!wanted || d.channel < 0 || !d.has_extent) {
+                d.host = {};
+                d.host_bulk = NAN;
+                d.host_version = 0;
+                continue;
+            }
+            if (d.host_values_key != d.deposit_key) {
+                const float* rgba = field_host(state);
+                if (!rgba) continue;
+                const size_t nf = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2];
+                const size_t nd = (size_t)d.vol_dim[0] * d.vol_dim[1] * d.vol_dim[2];
+                md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
+                float* ch = (float*)md_alloc(md_temp_allocator(temp), nf * sizeof(float));
+                for (size_t v = 0; v < nf; ++v) ch[v] = rgba[4 * v + d.channel];
+                md_array_resize(d.host_values, nd, md_get_heap_allocator());
+                // At the centres of its own voxels, in the window's space
+                const density_volume::Grid to = grid_of(d.world_model(), d.vol_dim, d.host_values);
+                density_volume::resample(d.host_values, to, field_grid(ch), density_volume::Alignment{});
+                md_temp_end(temp);
+                d.host_values_key = d.deposit_key;
+            }
+            d.host = grid_of(d.model_mat, d.vol_dim, d.host_values);
+            d.host_bulk = d.volume_bulk;
+            uint64_t h = md_hash64(&d.host_values_key, sizeof(uint64_t), 0x40c7);
+            h = md_hash64(&d.model_mat, sizeof(d.model_mat), h);
+            d.host_version = h | 1;
+        }
+#else
+        (void)state;
+#endif
+    }
+
+    uint32_t clip_planes(md_float4_t out[6], const md_float4x4_t& box_to_world, md_float3_t lo, md_float3_t hi) const {
+        return density_volume::clip_planes(out, field.model, box_to_world, lo, hi);
     }
 
     void remove_all_datasets() {
@@ -2289,12 +2667,18 @@ struct DensityVolume : viamd::EventHandler {
         frame_moved = false;
         program_moved = false;
         bool wants_view = view_pending;
+#if MD_ENABLE_GPU
+        const bool on_gpu = state->app.gpu.stream != nullptr;
+#else
+        const bool on_gpu = false;
+#endif
         for (size_t i = 0; i < md_array_size(datasets); ++i) {
             DensityDataset& d = datasets[i];
             d.app = state;
-            d.update(state, frame_changed, program_changed);
+            d.update(state, frame_changed, program_changed, on_gpu);
             wants_view |= d.wants_view;
         }
+        update_field(state);
         for (size_t i = 0; i < md_array_size(comparisons); ++i) {
             update_comparison(state, comparisons[i]);
         }
@@ -2548,6 +2932,7 @@ struct DensityVolume : viamd::EventHandler {
         if (open) {
             prop::begin("density_volume_settings");
             d.draw_section_volume(state);
+            if (d.on_field && field.msg[0]) prop::hint("%s", field.msg);
             d.draw_section_rendering();
             d.draw_section_clipping();
             prop::end();
@@ -2733,7 +3118,7 @@ struct DensityVolume : viamd::EventHandler {
             ImGui::SetItemTooltip("B less A instead, on B's voxels");
             prop::row("relative to bulk", "Each divided by its own bulk density, where both have one: how many times bulk, A's less B's");
             if (ImGui::Checkbox("##relative_to_bulk", &c.relative_to_bulk)) c.auto_range = true;
-            if (c.has_extent) prop::hint("B reaches %.0f%% of A's voxels", 100.0 * c.covered);
+            if (c.has_extent && !isnan(c.covered)) prop::hint("B reaches %.0f%% of A's voxels", 100.0 * c.covered);
             if (c.msg[0]) prop::hint("%s", c.msg);
             c.draw_section_rendering();
             c.draw_section_clipping();
@@ -2820,11 +3205,19 @@ struct DensityVolume : viamd::EventHandler {
                     }
                 }
             }
-            if (ds.show_volume && ds.volume_gpu && (ds.dvr.enabled || ds.iso.enabled) && vol_count < DENSITY_VOLUME_MAX_DATASETS) {
+            const bool in_field = ds.channel >= 0 && field.volume_gpu;
+            if (ds.show_volume && (ds.volume_gpu || in_field) && (ds.dvr.enabled || ds.iso.enabled) && vol_count < DENSITY_VOLUME_MAX_DATASETS) {
                 PanelVolume& vol = vols[vol_count++];
-                vol.volume = ds.volume_gpu;
-                vol.clip_min = ds.clip_volume.min;
-                vol.clip_max = ds.clip_volume.max;
+                if (in_field) {
+                    // Its channel of the field, cut to its clip box where that is within its box
+                    vol.volume = field.volume_gpu;
+                    vol.mix[ds.channel] = ds.relative_to_bulk && ds.volume_bulk > 0.0 ? (float)(1.0 / ds.volume_bulk) : 1.0f;
+                    vol.plane_count = clip_planes(vol.planes, ds.world_model(), ds.clip_volume.min, ds.clip_volume.max);
+                } else {
+                    vol.volume = ds.volume_gpu;
+                    vol.clip_min = ds.clip_volume.min;
+                    vol.clip_max = ds.clip_volume.max;
+                }
                 if (ds.dvr.enabled) {
                     vol.transfer = ds.dvr.tf.lut;
                     vol.transfer_range[0] = ds.dvr.tf.min_val;
@@ -2843,12 +3236,18 @@ struct DensityVolume : viamd::EventHandler {
 
         for (size_t k = 0; k < md_array_size(comparisons); ++k) {
             const DensityComparison& c = comparisons[k];
-            if (!c.visible || !c.has_extent || !c.volume_gpu || !(c.dvr.enabled || c.iso.enabled)) continue;
+            if (!c.visible || !c.has_extent || !(c.mixed ? field.volume_gpu : c.volume_gpu) || !(c.dvr.enabled || c.iso.enabled)) continue;
             if (vol_count < DENSITY_VOLUME_MAX_DATASETS) {
                 PanelVolume& vol = vols[vol_count++];
-                vol.volume = c.volume_gpu;
-                vol.clip_min = c.clip_volume.min;
-                vol.clip_max = c.clip_volume.max;
+                if (c.mixed) {
+                    vol.volume = field.volume_gpu;
+                    for (int q = 0; q < 4; ++q) vol.mix[q] = c.mix[q];
+                    vol.plane_count = clip_planes(vol.planes, c.volume_model, c.clip_volume.min, c.clip_volume.max);
+                } else {
+                    vol.volume = c.volume_gpu;
+                    vol.clip_min = c.clip_volume.min;
+                    vol.clip_max = c.clip_volume.max;
+                }
                 if (c.dvr.enabled) {
                     vol.transfer = c.dvr.tf.lut;
                     vol.transfer_range[0] = c.dvr.tf.min_val;
@@ -3202,6 +3601,7 @@ struct DensityVolume : viamd::EventHandler {
                 remove_all_comparisons();
                 md_array_free(comparisons, md_get_heap_allocator());
                 for (size_t k = 0; k < md_array_size(datasets); ++k) datasets[k].free_all();
+                field_free();
                 md_array_free(datasets, md_get_heap_allocator());
                 md_arena_allocator_destroy(arena);
                 break;

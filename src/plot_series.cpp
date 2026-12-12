@@ -1390,9 +1390,25 @@ uint32_t series_volume_count(const ApplicationState* app, const SeriesKey& key) 
 
 // A point cloud's volume: over the period's frames, or the whole run's, made from its points in a slot (on a thread,
 // as a period's volume is); where its voxels are and its bulk density from the cloud
-static bool resolve_cloud(SeriesVolumeView* out, ApplicationState* app, const SeriesKey& key, md_str_t ident, const md_point_cloud_t* pc) {
+static bool resolve_cloud(SeriesVolumeView* out, ApplicationState* app, const SeriesKey& key, md_str_t ident, const md_point_cloud_t* pc,
+                          const md_attributes_t* table, bool values) {
+    uint32_t beg = 0, end = (uint32_t)pc->num_frames;
+    if (key.period != 0 && !key_period_frames(&beg, &end, app, key)) return false;
+    end = MD_MIN(end, (uint32_t)pc->num_frames);
+    if (beg >= end) return false;
+    // Its bulk density over those frames
+    md_temp_scope_t temp = md_temp_begin();
+    MD_DEFER { md_temp_end(temp); };
+    uint8_t* frames = (uint8_t*)md_alloc(md_temp_allocator(temp), (size_t)pc->num_frames);
+    for (int64_t f = 0; f < pc->num_frames; ++f) frames[f] = (f >= beg && f < end) ? 1 : 0;
+    md_point_cloud_volume_desc_t vd = {};
+    vd.frames = frames;
     md_point_cloud_grid_t g;
-    if (!md_point_cloud_grid(&g, pc, nullptr)) return false;
+    if (!md_point_cloud_grid(&g, pc, &vd)) return false;
+    out->cloud = true;
+    out->points = *pc;
+    out->frame_beg = beg;
+    out->frame_end = end;
     for (int a = 0; a < 3; ++a) out->dim[a] = g.dims[a];
     out->count = 1;
     out->member = 0;
@@ -1400,8 +1416,13 @@ static bool resolve_cloud(SeriesVolumeView* out, ApplicationState* app, const Se
     out->origin = md_float3_t{(float)g.origin[0], (float)g.origin[1], (float)g.origin[2]};
     for (int a = 0; a < 3; ++a) out->basis[a] = md_float3_t{(float)g.basis[a][0], (float)g.basis[a][1], (float)g.basis[a][2]};
     out->bulk = g.bulk;
-    uint32_t beg = 0, end = (uint32_t)pc->num_frames;
-    if (key.period != 0 && !key_period_frames(&beg, &end, app, key)) return false;
+    if (!values) {
+        char path[SERIES_PATH_CAP + 16];
+        snprintf(path, sizeof(path), "%s/points/codes", key.path);
+        const md_attribute_t* codes = md_attributes_find(table, md_str_from_cstr(path));
+        out->version = codes ? codes->version : 0;
+        return true;
+    }
     const SlotEntry* slot = series_frames_slot(app, ident, key.period != 0 ? SCRIPT_SLOT_PERIOD(key.period) : SCRIPT_SLOT_CLOUD, beg, end);
     const size_t nv = (size_t)g.dims[0] * g.dims[1] * g.dims[2];
     if (!slot || md_array_size(slot->values) != nv) return false;
@@ -1410,7 +1431,7 @@ static bool resolve_cloud(SeriesVolumeView* out, ApplicationState* app, const Se
     return true;
 }
 
-bool series_resolve_volume(SeriesVolumeView* out, ApplicationState* app, const SeriesKey& key, uint32_t member) {
+bool series_resolve_volume(SeriesVolumeView* out, ApplicationState* app, const SeriesKey& key, uint32_t member, bool want_values) {
     MD_ASSERT(out && app);
     *out = SeriesVolumeView{};
     series_label(out->label, sizeof(out->label), app, key);
@@ -1423,7 +1444,7 @@ bool series_resolve_volume(SeriesVolumeView* out, ApplicationState* app, const S
     const md_attributes_t* table = series_table(app, key.source, md_str_from_cstr(key.path));
     const md_attribute_t* attr = table ? md_attributes_find(table, md_str_from_cstr(key.path)) : nullptr;
     md_point_cloud_t pc;
-    if (!attr && cloud_at(&pc, table, key.path)) return resolve_cloud(out, app, key, ident, &pc);
+    if (!attr && cloud_at(&pc, table, key.path)) return resolve_cloud(out, app, key, ident, &pc, table, want_values);
     if (!attr || !attr->data) return false;
     out->count = volume_shape(out->dim, attr);
     if (out->count == 0) return false;

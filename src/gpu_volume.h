@@ -46,6 +46,9 @@ void gpu_volume_set(uint32_t id, md_gpu_texture_t tex, md_gpu_texture_t normals,
                     md_gpu_sync_t ready);
 // ... by a texture of the format and dims (3D; one layer: an image) filled from the host, texels tightly packed
 bool gpu_volume_upload(uint32_t id, md_gpu_format_t format, const int dim[3], const void* data, const md_float4x4_t& texture_to_world);
+// ... by a texture another keeps (not destroyed with the volume), written up to `ready`: set again after each write
+// of it, for the version (the views' key). The keeper sets it to null before it destroys the texture.
+void gpu_volume_set_borrowed(uint32_t id, md_gpu_texture_t tex, const md_float4x4_t& texture_to_world, md_gpu_sync_t ready);
 // ... by nothing
 void gpu_volume_clear(uint32_t id);
 // Where it is alone: its texels and their version kept (what is read of them stays valid), what is drawn of it moved

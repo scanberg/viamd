@@ -15,6 +15,7 @@ namespace {
 struct Entry {
     uint32_t  id = 0;                 // 0: a free slot
     GpuVolume v = {};
+    bool      borrowed = false;       // its texture another's: not destroyed with it
 };
 
 struct {
@@ -46,11 +47,12 @@ Entry* find(uint32_t id) {
     return &g.entries[slot];
 }
 
-void release(GpuVolume* v) {
-    if (v->tex) md_gpu_texture_destroy(v->tex);
-    if (v->normals) md_gpu_texture_destroy(v->normals);
-    v->tex = nullptr;
-    v->normals = nullptr;
+void release(Entry* e) {
+    if (e->v.tex && !e->borrowed) md_gpu_texture_destroy(e->v.tex);
+    if (e->v.normals) md_gpu_texture_destroy(e->v.normals);
+    e->v.tex = nullptr;
+    e->v.normals = nullptr;
+    e->borrowed = false;
 }
 
 void copy_drop() {
@@ -93,7 +95,7 @@ void gpu_volumes_init(md_gpu_stream_t stream) {
 
 void gpu_volumes_shutdown() {
     for (size_t i = 0; i < md_array_size(g.entries); ++i) {
-        if (g.entries[i].id) release(&g.entries[i].v);
+        if (g.entries[i].id) release(&g.entries[i]);
     }
     md_array_free(g.entries, heap());
     md_array_free(g.free_slots, heap());
@@ -123,7 +125,7 @@ uint32_t gpu_volume_create() {
 void gpu_volume_destroy(uint32_t* id) {
     if (!id) return;
     if (Entry* e = find(*id)) {
-        release(&e->v);
+        release(e);
         if (g.copy_id == e->id) copy_drop();
         const size_t slot = (size_t)(e->id - GPU_VOLUME_ID_BASE - 1);
         *e = Entry{};
@@ -152,7 +154,7 @@ void gpu_volume_set(uint32_t id, md_gpu_texture_t tex, md_gpu_texture_t normals,
         if (normals) md_gpu_texture_destroy(normals);
         return;
     }
-    release(&e->v);
+    release(e);
     e->v.tex = tex;
     e->v.normals = normals;
     for (int i = 0; i < 3; ++i) e->v.dim[i] = 0;
@@ -165,6 +167,14 @@ void gpu_volume_set(uint32_t id, md_gpu_texture_t tex, md_gpu_texture_t normals,
     e->v.texture_to_world = texture_to_world;
     e->v.ready = ready;
     e->v.version = ++g.version;
+}
+
+void gpu_volume_set_borrowed(uint32_t id, md_gpu_texture_t tex, const md_float4x4_t& texture_to_world, md_gpu_sync_t ready) {
+    if (!find(id)) return;
+    // What it held released as it was held, then the texture taken without being owned
+    gpu_volume_set(id, nullptr, nullptr, texture_to_world, md_gpu_sync_none());
+    gpu_volume_set(id, tex, nullptr, texture_to_world, ready);
+    find(id)->borrowed = tex != nullptr;
 }
 
 void gpu_volume_place(uint32_t id, const md_float4x4_t& texture_to_world) {

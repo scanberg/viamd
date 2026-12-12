@@ -80,4 +80,9 @@ bool cube_system(md_system_t* sys, md_system_state_t* state, const Cube& cube);
 // not reach. Returns the fraction of to's voxels it reaches.
 double resample(float* out, const Grid& to, const Grid& from, const Alignment& al);
 
+// Half spaces of a texture space (space_to_world) keeping what of it is within the box [lo, hi] of another
+// (box_to_world): n . x + d >= 0 kept (x, y, z: n, w: d), in the first's texture space. None for a side at its box's
+// face or beyond (lo 0, hi 1): what lies past that face is kept. Returns how many, at most 6.
+uint32_t clip_planes(md_float4_t out[6], const md_float4x4_t& space_to_world, const md_float4x4_t& box_to_world, md_float3_t lo, md_float3_t hi);
+
 }  // namespace density_volume

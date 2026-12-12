@@ -20,6 +20,7 @@
 
 #include <core/md_str.h>
 #include <core/md_unit.h>
+#include <md_point_cloud.h>
 #include <script_engine.h>
 
 // The rest of the application uses ImGui's vector operators, which have to be asked for before
@@ -429,9 +430,15 @@ struct SeriesVolumeView {
     md_float3_t basis[3] = {};
     // The density of what it maps over the unit cell, in its unit (v2: script/<name>/bulk); NaN when not known
     double bulk = NAN;
+    // A point cloud's volume (v2: <name>/points/...): the cloud (its arrays good until the table changes) and the frames
+    // [frame_beg, frame_end) the volume is of. Without values asked for, data is null and version that of the points.
+    bool cloud = false;
+    md_point_cloud_t points = {};
+    uint32_t frame_beg = 0, frame_end = 0;
 };
-// member is clamped to the volumes there are (out->member is the one resolved)
-bool series_resolve_volume(SeriesVolumeView* out, ApplicationState* app, const SeriesKey& key, uint32_t member = 0);
+// member is clamped to the volumes there are (out->member is the one resolved). A point cloud's volume is made (on a
+// thread, as a period's is) only when values are asked for.
+bool series_resolve_volume(SeriesVolumeView* out, ApplicationState* app, const SeriesKey& key, uint32_t member = 0, bool values = true);
 // The volumes of the property at key without resolving it (nothing is asked of a period's slot): 1 for a volume, n for an
 // array of n, 0 when none is published
 uint32_t series_volume_count(const ApplicationState* app, const SeriesKey& key);

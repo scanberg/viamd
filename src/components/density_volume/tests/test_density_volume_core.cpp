@@ -261,3 +261,55 @@ UTEST(density_volume_core, resample) {
     }
     EXPECT_GT(inside, 500u);
 }
+
+// A box turned and moved in the world, clipped to part of itself: of points of an axis aligned space about it, those the
+// planes keep are those within the part, and none past a side at the box's face is cut
+UTEST(density_volume_core, clip_planes) {
+    // The space: a 30 Å cube at (-15, -12, -10)
+    md_float4x4_t S = md_float4x4_ident();
+    for (int k = 0; k < 3; ++k) S.col[k].elem[k] = 30.0f;
+    S.col[3] = md_float4_t{-15.0f, -12.0f, -10.0f, 1.0f};
+    // The box: 10 x 14 x 8 Å, turned about z by 30 degrees and about x by 20, its corner at (-3, 2, -1)
+    const float c1 = cosf(0.5235988f), s1 = sinf(0.5235988f), c2 = cosf(0.3490659f), s2 = sinf(0.3490659f);
+    md_float4x4_t Rz = md_float4x4_ident(), Rx = md_float4x4_ident();
+    Rz.col[0] = md_float4_t{c1, s1, 0, 0}; Rz.col[1] = md_float4_t{-s1, c1, 0, 0};
+    Rx.col[1] = md_float4_t{0, c2, s2, 0}; Rx.col[2] = md_float4_t{0, -s2, c2, 0};
+    md_float4x4_t D = md_float4x4_ident();
+    D.col[0].x = 10.0f; D.col[1].y = 14.0f; D.col[2].z = 8.0f;
+    md_float4x4_t B = Rz * Rx * D;
+    B.col[3] = md_float4_t{-3.0f, 2.0f, -1.0f, 1.0f};
+    const md_float4x4_t Binv = md_float4x4_inverse(B);
+
+    struct Case { md_float3_t lo, hi; uint32_t planes; };
+    const Case cases[] = {
+        {{0, 0, 0}, {1, 1, 1}, 0},
+        {{0.2f, 0, 0}, {1, 1, 1}, 1},
+        {{0.1f, 0.25f, 0.3f}, {0.8f, 0.9f, 0.6f}, 6},
+        {{0, 0.4f, 0}, {1, 1, 0.7f}, 2},
+    };
+    uint32_t seed = 12345;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };
+    for (const Case& c : cases) {
+        md_float4_t pl[6];
+        const uint32_t n = density_volume::clip_planes(pl, S, B, c.lo, c.hi);
+        EXPECT_EQ(c.planes, n);
+        uint32_t kept = 0, wrong = 0;
+        for (int i = 0; i < 20000; ++i) {
+            const md_float3_t x = {rnd(), rnd(), rnd()};
+            bool in = true;
+            for (uint32_t q = 0; q < n; ++q) in = in && (pl[q].x * x.x + pl[q].y * x.y + pl[q].z * x.z + pl[q].w >= 0.0f);
+            // Where it is in the box's texture space: within the part, on the sides that are cut
+            const md_float3_t w = md_float4x4_mul_float3(S, x, 1.0f);
+            const md_float3_t u = md_float4x4_mul_float3(Binv, w, 1.0f);
+            bool want = true;
+            for (int k = 0; k < 3; ++k) {
+                if (c.lo.elem[k] > 0.0f && u.elem[k] < c.lo.elem[k]) want = false;
+                if (c.hi.elem[k] < 1.0f && u.elem[k] > c.hi.elem[k]) want = false;
+            }
+            kept += in;
+            wrong += in != want;
+        }
+        EXPECT_EQ(0u, wrong);
+        if (n) EXPECT_GT(kept, 50u);
+    }
+}

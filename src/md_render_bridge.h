@@ -117,6 +117,11 @@ struct PanelVolume {
                                                     // the box thick; null: none
     float              transfer_range[2] = {0.0f, 1.0f};   // the values at its ends
     md_float3_t        clip_min = {0.0f, 0.0f, 0.0f}, clip_max = {1.0f, 1.0f, 1.0f};
+    // The value of a field of several channels (RGBA): mix . (r, g, b, a); all 0: its first channel
+    float              mix[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // Half spaces it is cut to, in its texture space: n . x + d >= 0 kept (x, y, z: n, w: d)
+    uint32_t           plane_count = 0;             // at most 6
+    md_float4_t        planes[6] = {};
 };
 
 // The sheets of a mesh shown in a panel: a range of its triangles each, in its colour (sRGB, alpha: coverage)
