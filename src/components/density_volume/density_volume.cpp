@@ -39,6 +39,9 @@ enum LegendColorMapMode_ {
 // representation, drawn under its own transform
 constexpr size_t DENSITY_VOLUME_MAX_SHOWN_STRUCTURES = 256;
 
+// The datasets shown together in the window: as many volumes as a panel composites (PanelSurfaces, md_compose)
+constexpr size_t DENSITY_VOLUME_MAX_DATASETS = 4;
+
 // A representation of the reference structures. Its settings, name, filter and colours are those of a representation of
 // the Representations window: the same Representation, edited with the same code (representation.h) and drawn as the
 // main view draws it (md_render_bridge.h's panels). Its filter is evaluated within each reference structure, which is
@@ -65,16 +68,17 @@ static bool filter_is_all(const char* text) {
     return md_str_empty(s) || md_str_eq(s, MD_STR_LIT("all")) || md_str_eq(s, MD_STR_LIT("particles"));
 }
 
-struct DensityVolume : viamd::EventHandler {
-    bool show_window = false;
-    bool enabled = false;
+// A dataset of the window: a volume of the script, how it is drawn, its reference structures and their
+// representations, and where it is placed in the window's space: its base transform, which puts its own frame (its
+// reference structure's, for an sdf) there, the identity by default, or what superimposes it on another dataset.
+struct DensityDataset {
+    uint32_t id = 0;
+    bool     visible = true;
+    md_float4x4_t base = md_float4x4_ident();
 
-    // The volume property shown, by path; empty for none. One at a time. Of an array of volumes, one of them: v[member + 1].
+    // The volume property shown, by path; empty for none. Of an array of volumes, one of them: v[member + 1].
     SeriesKey volume_key = {};
     uint32_t  volume_member = 0;
-    ApplicationState* app = nullptr;
-
-    md_allocator_i* arena = nullptr;
 
     struct {
         bool enabled = true;
@@ -95,24 +99,17 @@ struct DensityVolume : viamd::EventHandler {
         size_t count = 0;
     } iso;
 
-    // The volume on the GPU (gpu_volume.h), and where it was put when it was written
+    // The volume on the GPU (gpu_volume.h), and where it was put when it was written: base * model_mat
     uint32_t      volume_gpu = 0;
     md_float4x4_t volume_model = {};
-
 
     struct {
         md_float3_t min = {0, 0, 0};
         md_float3_t max = {1, 1, 1};
     } clip_volume;
-
-    struct {
-        bool enabled = true;
-        bool checkerboard = true;
-        int  colormap_mode = LegendColorMapMode_Split;
-    } legend;
+    md_float4_t clip_volume_color = {1,0,0,1};
 
     md_float3_t voxel_spacing = {1.0f, 1.0f, 1.0f};
-    float resolution_scale = 2.0f;
     // v2's volumes are absolute densities: shown divided by the bulk density, where the script gives one, they read
     // as how many times bulk, 1 being bulk
     bool relative_to_bulk = false;
@@ -140,27 +137,21 @@ struct DensityVolume : viamd::EventHandler {
         char    err[256] = "";
     } cmp;
 
-    md_float4_t clip_volume_color = {1,0,0,1};
-    md_float4_t bounding_box_color = {0,0,0,1};
-
-    bool show_bounding_box = true;
     bool show_reference_structures = true;
     bool show_reference_ensemble = false;
-    bool show_density_volume = false;
-    bool show_coordinate_system_widget = true;
-
-    // The settings beside the view, and how wide they are
-    bool  show_panel = true;
-    float panel_width = 320.0f;
-
     // The structures after the first of an ensemble, faded towards the background by this much: the first stands out
     float ensemble_fade = 0.5f;
 
-    bool dirty_rep = false;     // The reference structures are to be evaluated again
-    bool dirty_vol = false;
-    bool frame_moved = false;   // The frame shown changed since the last update (EventType_ViamdAnimationFrameChanged)
-    bool program_moved = true;  // And what is evaluated: another evaluation, or none (EventType_ViamdScriptEvalInit, Free)
-    bool view_pending = true;   // Another volume is shown: the view goes to it once its extent is known
+    bool dirty_rep = true;      // The reference structures are to be evaluated again
+    bool dirty_vol = true;
+    bool wants_view = false;    // Another volume is shown: the view goes to the datasets once their extent is known
+    bool has_extent = false;    // model_mat says where its voxels are
+
+    // What the last update saw, which tells another volume, other data or another member apart
+    SeriesKey seen_key = {};
+    bool      seen_any = false;
+    uint64_t  seen_data_version = 0;
+    uint32_t  seen_member = 0;
 
     // How the volume shown stands against the script (series_state), what it is called ("v", "v[2]"), and how many
     // volumes its property has, as of the last update
@@ -183,16 +174,27 @@ struct DensityVolume : viamd::EventHandler {
     // Reading a workspace: how many representations it says there are (-1 for a workspace from before it said)
     int workspace_rep_count = -1;
 
-    // Base model matrix to position the volume correctly in the world.
+    // The volume's texture space to its own frame, where its voxels are
     md_float4x4_t model_mat = md_float4x4_ident();
 
-    MdRenderPanels* view = nullptr;     // The view: one panel (md_render_bridge.h)
-    Camera camera = {};
-	ViewTransform target = {};
-    ViewTransform default_view = {};
+    ApplicationState* app = nullptr;
 
-    DensityVolume() {
-        viamd::event_system_register_handler(*this);
+    bool selected() const { return volume_key.path[0] != '\0'; }
+
+    // Its texture space in the window's space
+    md_float4x4_t world_model() const { return base * model_mat; }
+
+    // The box of its voxels in the window's space; false before it is known
+    bool world_bounds(md_float3_t* lo, md_float3_t* hi) const {
+        if (!has_extent || !selected()) return false;
+        const md_float4x4_t W = world_model();
+        for (int c = 0; c < 8; ++c) {
+            const md_float3_t t = {(c & 1) ? 1.0f : 0.0f, (c & 2) ? 1.0f : 0.0f, (c & 4) ? 1.0f : 0.0f};
+            const md_float3_t p = md_float4x4_mul_float3(W, t, 1.0f);
+            *lo = c ? md_float3_min(*lo, p) : p;
+            *hi = c ? md_float3_max(*hi, p) : p;
+        }
+        return true;
     }
 
     // ## Representations of the reference structures
@@ -427,47 +429,10 @@ struct DensityVolume : viamd::EventHandler {
 
     // ## Workspace: which volume is shown, and how
 
-    void reset_workspace_settings() {
-        volume_key = {};
-        volume_member = 0;
-        dvr.enabled = true;
-        dvr.tf.alpha_scale = 1.0f;
-        dvr.tf.colormap = DEFAULT_COLORMAP;
-        dvr.tf.min_val = 0.0f;
-        dvr.tf.max_val = 1.0f;
-        dvr.tf.dirty = true;
-        iso.enabled = false;
-        iso.count = 0;
-        md_memset(iso.values, 0, sizeof(iso.values));
-        md_memset(iso.colors, 0, sizeof(iso.colors));
-        clip_volume.min = {0, 0, 0};
-        clip_volume.max = {1, 1, 1};
-        legend.enabled = true;
-        legend.checkerboard = true;
-        legend.colormap_mode = LegendColorMapMode_Split;
-        resolution_scale = 2.0f;
-        clip_volume_color = {1,0,0,1};
-        bounding_box_color = {0,0,0,1};
-        show_bounding_box = true;
-        relative_to_bulk = false;
-        compare_clear();
-        show_reference_structures = true;
-        show_reference_ensemble = false;
-        show_coordinate_system_widget = true;
-        show_panel = true;
-        panel_width = 320.0f;
-        ensemble_fade = 0.5f;
-        // The workspace says which, or one as there always was (deserialize_end)
-        remove_all_reps();
-        workspace_rep_count = -1;
-        dirty_rep = true;
-        dirty_vol = true;
-    }
-
-    static constexpr const char* const legend_mode_names[]  = { "Opaque", "Transparent", "Split" };
     static constexpr const char* const compare_show_names[] = { "This", "Difference", "Other" };
 
-    // The settings of [DensityVolume], by path (serialization_utils.h)
+    // Its settings by path (serialization_utils.h): [DensityVolumeDataset], or [DensityVolume] of a workspace from
+    // before there were datasets, whose keys these are
     void write_settings(viamd::serialization_state_t& s) {
         viamd::PathPrefix p;
         // The volume shown, by the series it is of
@@ -478,6 +443,8 @@ struct DensityVolume : viamd::EventHandler {
             if (volume_key.period != 0) viamd::write_int(s, q("Period"), (int)volume_key.period);
             if (volume_member != 0)     viamd::write_int(s, q("Member"), (int)volume_member);
         }
+        viamd::write_bool(s, p("Visible"), visible);
+        viamd::write_flt_vec(s, p("Base"), base.elem[0], 16);
         viamd::PathPrefix d = p.sub("Dvr");
         viamd::write_bool(s, d("Enabled"), dvr.enabled);
         viamd::write_named(s, d("Colormap"), dvr.tf.colormap, color_scale_colormap_name);
@@ -498,14 +465,6 @@ struct DensityVolume : viamd::EventHandler {
         viamd::write_vec3(s, c("Max"), clip_volume.max);
         viamd::write_vec4(s, c("Color"), clip_volume_color);
 
-        viamd::PathPrefix l = p.sub("Legend");
-        viamd::write_bool(s, l("Enabled"), legend.enabled);
-        viamd::write_bool(s, l("Checkerboard"), legend.checkerboard);
-        viamd::write_enum(s, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
-
-        viamd::write_flt(s, p("ResolutionScale"), resolution_scale);
-        viamd::write_vec4(s, p("BoundingBoxColor"), bounding_box_color);
-        viamd::write_bool(s, p("ShowBoundingBox"), show_bounding_box);
         viamd::write_bool(s, p("RelativeToBulk"), relative_to_bulk);
         // The volume compared with, when there is one
         if (cmp.path[0] != '\0') {
@@ -516,9 +475,6 @@ struct DensityVolume : viamd::EventHandler {
         viamd::write_bool(s, p("ShowReferenceStructures"), show_reference_structures);
         viamd::write_bool(s, p("ShowReferenceEnsemble"), show_reference_ensemble);
         viamd::write_flt(s, p("EnsembleFade"), ensemble_fade);
-        viamd::write_bool(s, p("ShowCoordinateSystem"), show_coordinate_system_widget);
-        viamd::write_bool(s, p("ShowPanel"), show_panel);
-        viamd::write_flt(s, p("PanelWidth"), panel_width);
         // The [DensityVolumeRepresentation] sections after this one, said even when there are none
         viamd::write_int(s, p("RepresentationCount"), (int)md_array_size(reps));
     }
@@ -539,6 +495,9 @@ struct DensityVolume : viamd::EventHandler {
             volume_key = series_key(source, path, SeriesVariant_Values, period);
             volume_member = (uint32_t)MD_MAX(member, 0);
         }
+        viamd::get(e, p("Visible"), visible);
+        float b[16];
+        if (viamd::get(e, p("Base"), b, 16)) md_memcpy(base.elem, b, sizeof(b));
         viamd::PathPrefix d = p.sub("Dvr");
         viamd::get(e, d("Enabled"), dvr.enabled);
         viamd::get_named(e, d("Colormap"), dvr.tf.colormap, color_scale_colormap_index);
@@ -563,14 +522,6 @@ struct DensityVolume : viamd::EventHandler {
         viamd::get(e, c("Max"), clip_volume.max);
         viamd::get(e, c("Color"), clip_volume_color);
 
-        viamd::PathPrefix l = p.sub("Legend");
-        viamd::get(e, l("Enabled"), legend.enabled);
-        viamd::get(e, l("Checkerboard"), legend.checkerboard);
-        viamd::get_enum(e, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
-
-        viamd::get(e, p("ResolutionScale"), resolution_scale);
-        viamd::get(e, p("BoundingBoxColor"), bounding_box_color);
-        viamd::get(e, p("ShowBoundingBox"), show_bounding_box);
         viamd::get(e, p("RelativeToBulk"), relative_to_bulk);
         viamd::PathPrefix m = p.sub("Compare");
         if (viamd::get(e, m("File"), cmp.path, sizeof(cmp.path))) cmp.load = true;
@@ -578,17 +529,20 @@ struct DensityVolume : viamd::EventHandler {
         viamd::get(e, p("ShowReferenceStructures"), show_reference_structures);
         viamd::get(e, p("ShowReferenceEnsemble"), show_reference_ensemble);
         viamd::get(e, p("EnsembleFade"), ensemble_fade);
-        viamd::get(e, p("ShowCoordinateSystem"), show_coordinate_system_widget);
-        viamd::get(e, p("ShowPanel"), show_panel);
-        viamd::get(e, p("PanelWidth"), panel_width);
         int rep_count = 0;
         if (viamd::get(e, p("RepresentationCount"), rep_count)) workspace_rep_count = MD_MAX(rep_count, 0);
+
+        // Workspaces from before the two were exclusive can have both on: DVR wins, as it did by default
+        if (dvr.enabled && iso.enabled) iso.enabled = false;
+        ensemble_fade = MD_CLAMP(ensemble_fade, 0.0f, 1.0f);
+        dvr.tf.dirty = true;
+        dirty_rep = true;
+        dirty_vol = true;
     }
 
     void serialize(viamd::serialization_state_t& state) {
-        viamd::write_section_header(state, MD_STR_LIT("DensityVolume"));
+        viamd::write_section_header(state, MD_STR_LIT("DensityVolumeDataset"));
         write_settings(state);
-
         // Each representation of the reference structures in a section of its own after this one, with the entries
         // of a representation of the Representations window
         for (size_t i = 0; i < md_array_size(reps); ++i) {
@@ -620,49 +574,6 @@ struct DensityVolume : viamd::EventHandler {
         }
     }
 
-    void deserialize(viamd::deserialization_state_t& state) {
-        // Where the keys of workspaces from before the paths are now, of those that only moved
-        static const viamd::PathAlias aliases[] = {
-            { "PropertySource",     "Property.Source" },
-            { "PropertyPath",       "Property.Path" },
-            { "PropertyPeriod",     "Property.Period" },
-            { "PropertyMember",     "Property.Member" },
-            { "DvrEnabled",         "Dvr.Enabled" },
-            { "DvrColormap",        "Dvr.Colormap" },
-            { "DvrAlphaScale",      "Dvr.AlphaScale" },
-            { "DvrRange",           "Dvr.Range" },
-            { "IsoEnabled",         "Iso.Enabled" },
-            { "IsoCount",           "Iso.Level" },
-            { "IsoValue#",          "Iso.Level.#.Value" },
-            { "IsoColor#",          "Iso.Level.#.Color" },
-            { "ClipMin",            "Clip.Min" },
-            { "ClipMax",            "Clip.Max" },
-            { "ClipVolumeColor",    "Clip.Color" },
-            { "LegendEnabled",      "Legend.Enabled" },
-            { "LegendCheckerboard", "Legend.Checkerboard" },
-            { "LegendColormapMode", "Legend.ColormapMode" },
-            { "CompareFile",        "Compare.File" },
-            { "CompareShow",        "Compare.Show" },
-        };
-
-        md_temp_scope_t temp = md_temp_begin();
-        MD_DEFER { md_temp_end(temp); };
-        viamd::Entries e = viamd::read_entries(state, aliases, md_temp_allocator(temp));
-        read_settings(e);
-        read_legacy(e);
-        viamd::entries_unread(e, MD_STR_LIT("DensityVolume"));
-
-        // Workspaces from before the two were exclusive can have both on: DVR wins, as it did by default
-        if (dvr.enabled && iso.enabled) {
-            iso.enabled = false;
-        }
-        ensemble_fade = MD_CLAMP(ensemble_fade, 0.0f, 1.0f);
-        panel_width = MD_MAX(panel_width, 100.0f);
-        dvr.tf.dirty = true;
-        dirty_rep = true;
-        dirty_vol = true;
-    }
-
     void deserialize_rep(viamd::deserialization_state_t& state) {
         DensityVolumeRep* r = add_rep();
         representation_read(&r->rep, state, MD_STR_LIT("DensityVolumeRepresentation"));
@@ -679,7 +590,20 @@ struct DensityVolume : viamd::EventHandler {
         }
     }
 
-    void update(ApplicationState* state) {
+    // What it holds, let go: the GPU's volume, its structures, its representations' resources, the cube compared with
+    void free_all() {
+#if MD_ENABLE_GPU
+        gpu_volume_destroy(&volume_gpu);
+#endif
+        remove_all_reps();
+        md_array_free(reps, md_get_heap_allocator());
+        clear_structures();
+        md_array_free(structures, md_get_heap_allocator());
+        md_array_free(structure_mats, md_get_heap_allocator());
+        compare_clear();
+    }
+
+    void update(ApplicationState* state, bool frame_changed_in, bool program_changed) {
         md_allocator_i* temp_arena = state->allocator.frame;
         md_temp_scope_t temp_scope = md_temp_begin_in(temp_arena);
         MD_DEFER { md_temp_end(temp_scope); };
@@ -713,42 +637,34 @@ struct DensityVolume : viamd::EventHandler {
         const script::Ref vis_ref = vol_view.vis_ref;
         const uint64_t data_version = vol_view.version;
 
-        static SeriesKey s_volume_key = {};
-        static bool s_first = true;
-        if (s_first || !series_key_equal(s_volume_key, volume_key)) {
+        if (!seen_any || !series_key_equal(seen_key, volume_key)) {
             // Another volume, or the first: looked at whole when its extent is known, wherever the view was
-            if (selected) {
-                view_pending = true;
-            }
-            s_first = false;
-            s_volume_key = volume_key;
-            dirty_vol = true;
-            dirty_rep = true;
-        }
-        show_density_volume = selected;
-
-        if (program_moved) {
-            program_moved = false;
+            if (selected) wants_view = true;
+            seen_any = true;
+            seen_key = volume_key;
+            has_extent = false;
             dirty_vol = true;
             dirty_rep = true;
         }
 
-        static uint64_t s_data_version = 0;
-        if (s_data_version != data_version) {
-            s_data_version = data_version;
+        if (program_changed) {
+            dirty_vol = true;
+            dirty_rep = true;
+        }
+
+        if (seen_data_version != data_version) {
+            seen_data_version = data_version;
             dirty_vol = true;
         }
 
         // Another volume of the array: other data, and other reference structures
-        static uint32_t s_member = 0;
-        if (s_member != volume_member) {
-            s_member = volume_member;
+        if (seen_member != volume_member) {
+            seen_member = volume_member;
             dirty_vol = true;
             dirty_rep = true;
         }
 
-        const bool frame_changed = frame_moved;
-        frame_moved = false;
+        const bool frame_changed = frame_changed_in;
         if (frame_changed) dirty_rep = true;
 
         if (dirty_rep) {
@@ -785,21 +701,7 @@ struct DensityVolume : viamd::EventHandler {
                         model_mat.col[2] = md_float4_from_float3(a2, 0.0f);
                         model_mat.col[3] = md_float4_from_float3(vol_view.origin, 1.0f);
                         voxel_spacing = md_float3_t{md_float3_length(vol_view.basis[2]), md_float3_length(vol_view.basis[1]), md_float3_length(vol_view.basis[0])};
-                        md_float3_t lo = vol_view.origin, hi = vol_view.origin;
-                        for (int c = 1; c < 8; ++c) {
-                            md_float3_t p = vol_view.origin;
-                            if (c & 1) p = md_float3_add(p, a0);
-                            if (c & 2) p = md_float3_add(p, a1);
-                            if (c & 4) p = md_float3_add(p, a2);
-                            lo = md_float3_min(lo, p);
-                            hi = md_float3_max(hi, p);
-                        }
-                        default_view = compute_optimal_view((lo + hi) * 0.5f, (hi - lo) * 0.5f);
-                        if (view_pending) {
-                            view_pending = false;
-                            target = default_view;
-                            camera = default_view;
-                        }
+                        has_extent = true;
                     }
                 }
                 if (result) {
@@ -815,12 +717,7 @@ struct DensityVolume : viamd::EventHandler {
                         model_mat.col[2].z = ext.z;
                         model_mat.col[3] = md_float4_from_float3(min_aabb, 1.0f);
                         voxel_spacing = md_float3_t{2*s / vol_dim[0], 2*s / vol_dim[1], 2*s / vol_dim[2]};
-                        default_view = compute_optimal_view((min_aabb + max_aabb) * 0.5f, (max_aabb - min_aabb) * 0.5f);
-                        if (view_pending) {
-                            view_pending = false;
-                            target = default_view;
-                            camera = default_view;
-                        }
+                        has_extent = true;
                     }
                     const size_t count = MD_MIN(md_array_size(vis.sdf.structures), md_array_size(vis.sdf.matrices));
                     set_structures(vis.sdf.structures, vis.sdf.matrices, count);
@@ -845,8 +742,9 @@ struct DensityVolume : viamd::EventHandler {
                 dirty_vol = true;
             }
         }
-        // Put elsewhere: written again, where it is now
-        if (md_memcmp(&volume_model, &model_mat, sizeof(model_mat)) != 0) dirty_vol = true;
+        // Put elsewhere (its voxels, or its base): written again, where it is now
+        const md_float4x4_t world = world_model();
+        if (md_memcmp(&volume_model, &world, sizeof(world)) != 0) dirty_vol = true;
         if (dirty_vol) {
             if (vol_data) {
                 dirty_vol = false;
@@ -871,9 +769,9 @@ struct DensityVolume : viamd::EventHandler {
                     }
                     data = out;
                 }
-                volume_model = model_mat;
+                volume_model = world;
 #if MD_ENABLE_GPU
-                if (!gpu_volume_upload(gpu_volume_ensure(&volume_gpu), MD_GPU_FORMAT_R32_FLOAT, dim, data, model_mat)) {
+                if (!gpu_volume_upload(gpu_volume_ensure(&volume_gpu), MD_GPU_FORMAT_R32_FLOAT, dim, data, world)) {
                     MD_LOG_ERROR("Density Volume: the volume (%d x %d x %d) could not be put on the GPU", dim[0], dim[1], dim[2]);
                 }
 #endif
@@ -1213,29 +1111,6 @@ struct DensityVolume : viamd::EventHandler {
         prop::section_end();
     }
 
-    void draw_section_overlays() {
-        if (!prop::section("Overlays", false)) return;
-        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-        prop::row("bounding box", "The box of the volume, and of the part of it drawn (Clipping)");
-        ImGui::Checkbox("##bounding_box", &show_bounding_box);
-        if (show_bounding_box) {
-            ImGui::SameLine(0.0f, gap);
-            ImGui::ColorEdit4("##bounding_box_color", bounding_box_color.elem, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
-        }
-        prop::row("legend", "The colormap of the direct volume rendering, in the corner of the view");
-        ImGui::Checkbox("##legend", &legend.enabled);
-        if (legend.enabled) {
-            const char* colormap_modes[] = {"Opaque", "Transparent", "Split"};
-            prop::row("legend colors", "The colormap as it is, as it is with the opacity of the transfer function, or both");
-            ImGui::Combo("##legend_mode", &legend.colormap_mode, colormap_modes, IM_ARRAYSIZE(colormap_modes));
-            prop::row("checkerboard", "A checkerboard behind the transparent part of the legend");
-            ImGui::Checkbox("##checkerboard", &legend.checkerboard);
-        }
-        prop::row("axes", "The axes of the view, in the corner; a click on one looks along it");
-        ImGui::Checkbox("##axes", &show_coordinate_system_widget);
-        prop::section_end();
-    }
-
     // A representation of the reference structures: its row (the arrow, its name, its buttons), and below it when it
     // is open its properties, as in the Representations window
     void draw_rep(ApplicationState* state, size_t idx, size_t* remove, size_t* clone) {
@@ -1345,23 +1220,12 @@ struct DensityVolume : viamd::EventHandler {
         prop::section_end();
     }
 
-    void draw_panel(ApplicationState* state) {
-        prop::begin("density_volume");
-        draw_section_volume(state);
-        draw_section_compare(state);
-        draw_section_rendering();
-        draw_section_structures(state);
-        draw_section_clipping();
-        draw_section_overlays();
-        prop::end();
-    }
-
-    // The edges of a box of the volume's texture space, in the colour, over the view
+    // The edges of a box of the volume's texture space, in the colour, over the view, where its base puts it
     void box_edges(md_array(OverlayItem)* out, md_float3_t lo, md_float3_t hi, md_float4_t color, float half_px, md_allocator_i* alloc) const {
         md_float3_t c[8];
         for (int k = 0; k < 8; ++k) {
             const md_float3_t t = {(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z};
-            c[k] = md_float4x4_mul_float3(model_mat, t, 1.0f);
+            c[k] = md_float4x4_mul_float3(world_model(), t, 1.0f);
         }
         // the corners differing in one axis
         for (int k = 0; k < 8; ++k) {
@@ -1380,57 +1244,415 @@ struct DensityVolume : viamd::EventHandler {
         }
     }
 
-    // The view (md_render_bridge.h's panels, one): each representation once per structure shown, what its filter picks
-    // within that structure where the structure aligns with the reference (a rigid transform), the volume within its
-    // clip box, through its transfer function or as its isosurfaces, and the edges of the boxes over them
+};
+
+struct DensityVolume : viamd::EventHandler {
+    bool show_window = false;
+    bool enabled = false;
+
+    ApplicationState* app = nullptr;
+    md_allocator_i* arena = nullptr;
+
+    // The datasets, in the order they are listed, at most DENSITY_VOLUME_MAX_DATASETS; the one whose settings are shown
+    md_array(DensityDataset) datasets = nullptr;
+    uint32_t selected = 0;
+    uint32_t next_dataset_id = 1;
+
+    struct {
+        bool enabled = true;
+        bool checkerboard = true;
+        int  colormap_mode = LegendColorMapMode_Split;
+    } legend;
+
+    float resolution_scale = 2.0f;
+    md_float4_t bounding_box_color = {0,0,0,1};
+
+    bool show_bounding_box = true;
+    bool show_coordinate_system_widget = true;
+
+    // The settings beside the view, and how wide they are
+    bool  show_panel = true;
+    float panel_width = 320.0f;
+
+    bool frame_moved = false;   // The frame shown changed since the last update (EventType_ViamdAnimationFrameChanged)
+    bool program_moved = true;  // And what is evaluated: another evaluation, or none (EventType_ViamdScriptEvalInit, Free)
+    bool view_pending = true;   // The view goes to the datasets once their extent is known
+
+    // Reading a workspace: the dataset its representation sections are of
+    int reading = -1;
+
+    MdRenderPanels* view = nullptr;     // The view: one panel (md_render_bridge.h)
+    Camera camera = {};
+    ViewTransform target = {};
+    ViewTransform default_view = {};
+
+    DensityVolume() {
+        viamd::event_system_register_handler(*this);
+    }
+
+    // ## Datasets
+
+    DensityDataset* add_dataset(bool with_rep = true) {
+        if (md_array_size(datasets) >= DENSITY_VOLUME_MAX_DATASETS) return nullptr;
+        DensityDataset d = {};
+        d.id = next_dataset_id++;
+        d.app = app;
+        md_array_push(datasets, d, md_get_heap_allocator());
+        DensityDataset* p = md_array_last(datasets);
+        if (with_rep) p->add_rep();
+        return p;
+    }
+
+    void remove_dataset(size_t idx) {
+        MD_ASSERT(idx < md_array_size(datasets));
+        datasets[idx].free_all();
+        for (size_t i = idx; i + 1 < md_array_size(datasets); ++i) datasets[i] = datasets[i + 1];
+        md_array_pop(datasets);
+        if (selected >= md_array_size(datasets)) selected = md_array_size(datasets) ? (uint32_t)md_array_size(datasets) - 1 : 0;
+        view_pending = true;
+    }
+
+    void remove_all_datasets() {
+        while (md_array_size(datasets) > 0) remove_dataset(md_array_size(datasets) - 1);
+        selected = 0;
+    }
+
+    // The dataset whose settings are shown; NULL when there is none
+    DensityDataset* current() {
+        return selected < md_array_size(datasets) ? &datasets[selected] : nullptr;
+    }
+
+    bool any_selected() const {
+        for (size_t i = 0; i < md_array_size(datasets); ++i) if (datasets[i].selected()) return true;
+        return false;
+    }
+
+    // A volume dragged into the window: shown by the dataset shown when it shows nothing, else by a new one where there
+    // is room, else in place of the one shown
+    void drop_volume(const SeriesKey& key) {
+        DensityDataset* d = current();
+        if (d && d->selected()) {
+            DensityDataset* n = add_dataset();
+            if (n) {
+                selected = (uint32_t)md_array_size(datasets) - 1;
+                d = n;
+            }
+        }
+        if (!d) d = add_dataset();
+        if (!d) return;
+        d->volume_key = key;
+        d->volume_member = 0;
+    }
+
+    // ## Workspace: which datasets, and how the window shows them
+
+    static constexpr const char* const legend_mode_names[]  = { "Opaque", "Transparent", "Split" };
+
+    void reset_workspace_settings() {
+        remove_all_datasets();
+        legend.enabled = true;
+        legend.checkerboard = true;
+        legend.colormap_mode = LegendColorMapMode_Split;
+        resolution_scale = 2.0f;
+        bounding_box_color = {0,0,0,1};
+        show_bounding_box = true;
+        show_coordinate_system_widget = true;
+        show_panel = true;
+        panel_width = 320.0f;
+        reading = -1;
+        view_pending = true;
+    }
+
+    // The window's settings of [DensityVolume], by path (serialization_utils.h)
+    void write_settings(viamd::serialization_state_t& s) {
+        viamd::PathPrefix p;
+        viamd::PathPrefix l = p.sub("Legend");
+        viamd::write_bool(s, l("Enabled"), legend.enabled);
+        viamd::write_bool(s, l("Checkerboard"), legend.checkerboard);
+        viamd::write_enum(s, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
+        viamd::write_flt(s, p("ResolutionScale"), resolution_scale);
+        viamd::write_vec4(s, p("BoundingBoxColor"), bounding_box_color);
+        viamd::write_bool(s, p("ShowBoundingBox"), show_bounding_box);
+        viamd::write_bool(s, p("ShowCoordinateSystem"), show_coordinate_system_widget);
+        viamd::write_bool(s, p("ShowPanel"), show_panel);
+        viamd::write_flt(s, p("PanelWidth"), panel_width);
+        // The [DensityVolumeDataset] sections after this one
+        viamd::write_int(s, p("DatasetCount"), (int)md_array_size(datasets));
+        viamd::write_int(s, p("Selected"), (int)selected);
+    }
+
+    void read_settings(viamd::Entries& e) {
+        viamd::PathPrefix p;
+        viamd::PathPrefix l = p.sub("Legend");
+        viamd::get(e, l("Enabled"), legend.enabled);
+        viamd::get(e, l("Checkerboard"), legend.checkerboard);
+        viamd::get_enum(e, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
+        viamd::get(e, p("ResolutionScale"), resolution_scale);
+        viamd::get(e, p("BoundingBoxColor"), bounding_box_color);
+        viamd::get(e, p("ShowBoundingBox"), show_bounding_box);
+        viamd::get(e, p("ShowCoordinateSystem"), show_coordinate_system_widget);
+        viamd::get(e, p("ShowPanel"), show_panel);
+        viamd::get(e, p("PanelWidth"), panel_width);
+        int sel = 0;
+        if (viamd::get(e, p("Selected"), sel)) selected = (uint32_t)MD_MAX(sel, 0);
+        int count = 0;
+        viamd::get(e, p("DatasetCount"), count);
+        panel_width = MD_MAX(panel_width, 100.0f);
+    }
+
+    void serialize(viamd::serialization_state_t& state) {
+        viamd::write_section_header(state, MD_STR_LIT("DensityVolume"));
+        write_settings(state);
+        // Each dataset in a section of its own after this one, its representations after it
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            datasets[i].serialize(state);
+        }
+    }
+
+    void deserialize(viamd::deserialization_state_t& state) {
+        // Where the keys of workspaces from before the paths are now, of those that only moved
+        static const viamd::PathAlias aliases[] = {
+            { "PropertySource",     "Property.Source" },
+            { "PropertyPath",       "Property.Path" },
+            { "PropertyPeriod",     "Property.Period" },
+            { "PropertyMember",     "Property.Member" },
+            { "DvrEnabled",         "Dvr.Enabled" },
+            { "DvrColormap",        "Dvr.Colormap" },
+            { "DvrAlphaScale",      "Dvr.AlphaScale" },
+            { "DvrRange",           "Dvr.Range" },
+            { "IsoEnabled",         "Iso.Enabled" },
+            { "IsoCount",           "Iso.Level" },
+            { "IsoValue#",          "Iso.Level.#.Value" },
+            { "IsoColor#",          "Iso.Level.#.Color" },
+            { "ClipMin",            "Clip.Min" },
+            { "ClipMax",            "Clip.Max" },
+            { "ClipVolumeColor",    "Clip.Color" },
+            { "LegendEnabled",      "Legend.Enabled" },
+            { "LegendCheckerboard", "Legend.Checkerboard" },
+            { "LegendColormapMode", "Legend.ColormapMode" },
+            { "CompareFile",        "Compare.File" },
+            { "CompareShow",        "Compare.Show" },
+        };
+
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        viamd::Entries e = viamd::read_entries(state, aliases, md_temp_allocator(temp));
+        read_settings(e);
+        // A workspace from before there were datasets: the one volume, and its settings, in this section
+        if (!viamd::get_value(e, MD_STR_LIT("DatasetCount"))) {
+            if (DensityDataset* d = add_dataset(false)) {
+                d->read_settings(e);
+                d->read_legacy(e);
+                reading = (int)md_array_size(datasets) - 1;
+            }
+        }
+        viamd::entries_unread(e, MD_STR_LIT("DensityVolume"));
+    }
+
+    void deserialize_dataset(viamd::deserialization_state_t& state) {
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        viamd::Entries e = viamd::read_entries(state, md_temp_allocator(temp));
+        DensityDataset* d = add_dataset(false);
+        if (d) {
+            d->read_settings(e);
+            reading = (int)md_array_size(datasets) - 1;
+        } else {
+            reading = -1;
+        }
+        viamd::entries_unread(e, MD_STR_LIT("DensityVolumeDataset"));
+    }
+
+    void deserialize_rep(viamd::deserialization_state_t& state) {
+        if (reading < 0 || (size_t)reading >= md_array_size(datasets)) return;
+        datasets[reading].deserialize_rep(state);
+    }
+
+    void deserialize_end() {
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            // Over the timeline filter, from before there were periods: over the period it followed
+            if (app) d.volume_key.period = series_legacy_period(app, d.volume_key.period);
+            d.deserialize_end();
+        }
+        if (md_array_size(datasets) == 0) add_dataset();
+        if (selected >= md_array_size(datasets)) selected = 0;
+        reading = -1;
+        view_pending = true;
+    }
+
+    // ## Updating: each dataset, then the view, once they say where they are
+
+    void update(ApplicationState* state) {
+        const bool frame_changed = frame_moved;
+        const bool program_changed = program_moved;
+        frame_moved = false;
+        program_moved = false;
+        bool wants_view = view_pending;
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            d.app = state;
+            d.update(state, frame_changed, program_changed);
+            wants_view |= d.wants_view;
+        }
+        // Where the datasets shown are, all of them: the view looks at that, and goes there when it is asked to
+        md_float3_t lo = {}, hi = {};
+        bool any = false;
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            const DensityDataset& d = datasets[i];
+            md_float3_t a, b;
+            if (!d.visible || !d.world_bounds(&a, &b)) continue;
+            lo = any ? md_float3_min(lo, a) : a;
+            hi = any ? md_float3_max(hi, b) : b;
+            any = true;
+        }
+        if (any) {
+            default_view = compute_optimal_view((lo + hi) * 0.5f, (hi - lo) * 0.5f);
+            if (wants_view) {
+                target = default_view;
+                camera = default_view;
+                view_pending = false;
+                for (size_t i = 0; i < md_array_size(datasets); ++i) datasets[i].wants_view = false;
+            }
+        }
+    }
+
+    void draw_section_overlays() {
+        if (!prop::section("Overlays", false)) return;
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        prop::row("bounding box", "The box of the volume, and of the part of it drawn (Clipping)");
+        ImGui::Checkbox("##bounding_box", &show_bounding_box);
+        if (show_bounding_box) {
+            ImGui::SameLine(0.0f, gap);
+            ImGui::ColorEdit4("##bounding_box_color", bounding_box_color.elem, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
+        }
+        prop::row("legend", "The colormap of the direct volume rendering, in the corner of the view");
+        ImGui::Checkbox("##legend", &legend.enabled);
+        if (legend.enabled) {
+            const char* colormap_modes[] = {"Opaque", "Transparent", "Split"};
+            prop::row("legend colors", "The colormap as it is, as it is with the opacity of the transfer function, or both");
+            ImGui::Combo("##legend_mode", &legend.colormap_mode, colormap_modes, IM_ARRAYSIZE(colormap_modes));
+            prop::row("checkerboard", "A checkerboard behind the transparent part of the legend");
+            ImGui::Checkbox("##checkerboard", &legend.checkerboard);
+        }
+        prop::row("axes", "The axes of the view, in the corner; a click on one looks along it");
+        ImGui::Checkbox("##axes", &show_coordinate_system_widget);
+        prop::section_end();
+    }
+
+    // The datasets: one row each, its eye, its name (a click shows its settings below), and a button that removes it
+    void draw_section_datasets(ApplicationState* state) {
+        if (!prop::section("Datasets")) return;
+        const float btn = ImGui::GetFrameHeight();
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        size_t remove = SIZE_MAX;
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            ImGui::PushID((int)d.id);
+            if (ImGui::Button(d.visible ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) {
+                d.visible = !d.visible;
+            }
+            ImGui::SetItemTooltip(d.visible ? "Hide" : "Show");
+            ImGui::SameLine(0.0f, gap);
+            char label[96];
+            if (d.selected()) series_label(label, sizeof(label), state, d.volume_key);
+            else snprintf(label, sizeof(label), "(no volume)");
+            const float right_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+            if (ImGui::Selectable(label, selected == i, ImGuiSelectableFlags_AllowOverlap, ImVec2(MD_MAX(right_x - ImGui::GetCursorPosX() - btn - gap, 1.0f), btn))) {
+                selected = (uint32_t)i;
+            }
+            ImGui::SameLine(right_x - btn, 0.0f);
+            if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) remove = i;
+            ImGui::SetItemTooltip("Remove the dataset");
+            ImGui::PopID();
+        }
+        if (remove != SIZE_MAX) remove_dataset(remove);
+        ImGui::BeginDisabled(md_array_size(datasets) >= DENSITY_VOLUME_MAX_DATASETS);
+        if (ImGui::Button(ICON_FA_PLUS " dataset")) {
+            if (add_dataset()) selected = (uint32_t)md_array_size(datasets) - 1;
+        }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Another volume shown with the others, with its own reference structures (at most %d)", (int)DENSITY_VOLUME_MAX_DATASETS);
+        prop::section_end();
+    }
+
+    void draw_panel(ApplicationState* state) {
+        prop::begin("density_volume");
+        draw_section_datasets(state);
+        if (DensityDataset* d = current()) {
+            ImGui::PushID((int)d->id);
+            d->draw_section_volume(state);
+            d->draw_section_compare(state);
+            d->draw_section_rendering();
+            d->draw_section_structures(state);
+            d->draw_section_clipping();
+            ImGui::PopID();
+        }
+        draw_section_overlays();
+        prop::end();
+    }
+
+    // The view (md_render_bridge.h's panels, one): of each dataset shown, each representation once per structure shown,
+    // what its filter picks within that structure where the structure aligns with the reference (a rigid transform)
+    // under the dataset's base transform; its volume within its clip box, through its transfer function or as its
+    // isosurfaces; and the edges of its boxes over them
     void draw_view(ApplicationState* state, const md_float4x4_t& world_to_view, const md_float4x4_t& view_to_clip, uint32_t width, uint32_t height) {
         md_allocator_i* temp = state->allocator.frame;
         const size_t num_atoms = md_system_atom_count(&state->mold.sys);
-        const bool selected_property = volume_key.path[0] != '\0';
 
         md_array(const uint32_t*) colors = nullptr;
         md_array(PanelRep) panel_reps = nullptr;
-        if (selected_property && show_reference_structures) {
-            for (size_t i = 0; i < md_array_size(reps); ++i) {
-                const DensityVolumeRep& r = reps[i];
-                if (!r.rep.enabled || !r.rep.type_is_valid || r.dirty || md_array_size(r.colors) != num_atoms) continue;
-                const uint32_t first = (uint32_t)md_array_size(colors);
-                md_array_push(colors, r.colors, temp);
-                const bool faded = md_array_size(r.faded) == num_atoms;
-                if (faded) md_array_push(colors, r.faded, temp);
-                const size_t n = MD_MIN(md_array_size(r.picked), md_array_size(structure_mats));
-                for (size_t j = 0; j < n; ++j) {
-                    const PanelRep pr = {&r.rep, (j > 0 && faded) ? first + 1 : first, &r.picked[j], &structure_mats[j]};
-                    md_array_push(panel_reps, pr, temp);
+        PanelVolume vols[DENSITY_VOLUME_MAX_DATASETS] = {};
+        uint32_t vol_count = 0;
+        md_array(OverlayItem) overlay = nullptr;
+        const float half_px = 0.5f * ImGui::GetIO().DisplayFramebufferScale.x;
+
+        for (size_t k = 0; k < md_array_size(datasets); ++k) {
+            const DensityDataset& ds = datasets[k];
+            if (!ds.visible || !ds.selected()) continue;
+            if (ds.show_reference_structures) {
+                // Each structure where it aligns with the reference, then where the dataset's base puts it
+                const size_t ns = md_array_size(ds.structure_mats);
+                md_float4x4_t* mats = ns ? (md_float4x4_t*)md_alloc(temp, ns * sizeof(md_float4x4_t)) : nullptr;
+                for (size_t j = 0; j < ns; ++j) mats[j] = ds.base * ds.structure_mats[j];
+                for (size_t i = 0; i < md_array_size(ds.reps); ++i) {
+                    const DensityVolumeRep& r = ds.reps[i];
+                    if (!r.rep.enabled || !r.rep.type_is_valid || r.dirty || md_array_size(r.colors) != num_atoms) continue;
+                    const uint32_t first = (uint32_t)md_array_size(colors);
+                    md_array_push(colors, r.colors, temp);
+                    const bool faded = md_array_size(r.faded) == num_atoms;
+                    if (faded) md_array_push(colors, r.faded, temp);
+                    const size_t n = MD_MIN(md_array_size(r.picked), ns);
+                    for (size_t j = 0; j < n; ++j) {
+                        const PanelRep pr = {&r.rep, (j > 0 && faded) ? first + 1 : first, &r.picked[j], &mats[j]};
+                        md_array_push(panel_reps, pr, temp);
+                    }
                 }
             }
-        }
-
-        PanelVolume vol = {};
-        PanelSurfaces surfaces = {};
-        if (show_density_volume && volume_gpu && (dvr.enabled || iso.enabled)) {
-            vol.volume = volume_gpu;
-            vol.clip_min = clip_volume.min;
-            vol.clip_max = clip_volume.max;
-            if (dvr.enabled) {
-                vol.transfer = dvr.tf.lut;
-                vol.transfer_range[0] = dvr.tf.min_val;
-                vol.transfer_range[1] = dvr.tf.max_val;
-            } else {
-                vol.iso_count = (uint32_t)iso.count;
-                vol.iso_values = iso.values;
-                vol.iso_colors = iso.colors;
+            if (ds.volume_gpu && (ds.dvr.enabled || ds.iso.enabled) && vol_count < DENSITY_VOLUME_MAX_DATASETS) {
+                PanelVolume& vol = vols[vol_count++];
+                vol.volume = ds.volume_gpu;
+                vol.clip_min = ds.clip_volume.min;
+                vol.clip_max = ds.clip_volume.max;
+                if (ds.dvr.enabled) {
+                    vol.transfer = ds.dvr.tf.lut;
+                    vol.transfer_range[0] = ds.dvr.tf.min_val;
+                    vol.transfer_range[1] = ds.dvr.tf.max_val;
+                } else {
+                    vol.iso_count = (uint32_t)ds.iso.count;
+                    vol.iso_values = ds.iso.values;
+                    vol.iso_colors = ds.iso.colors;
+                }
             }
-            surfaces.volumes = &vol;
-            surfaces.volume_count = 1;
+            if (show_bounding_box) {
+                ds.box_edges(&overlay, {0, 0, 0}, {1, 1, 1}, bounding_box_color, half_px, temp);
+                ds.box_edges(&overlay, ds.clip_volume.min, ds.clip_volume.max, ds.clip_volume_color, half_px, temp);
+            }
         }
 
-        md_array(OverlayItem) overlay = nullptr;
-        if (show_bounding_box && selected_property) {
-            const float half_px = 0.5f * ImGui::GetIO().DisplayFramebufferScale.x;
-            box_edges(&overlay, {0, 0, 0}, {1, 1, 1}, bounding_box_color, half_px, temp);
-            box_edges(&overlay, clip_volume.min, clip_volume.max, clip_volume_color, half_px, temp);
-        }
+        PanelSurfaces surfaces = {};
+        surfaces.volumes = vols;
+        surfaces.volume_count = vol_count;
 
         postprocess_pipeline::Settings settings;
         panel_view_settings(&settings, *state, state->visuals.background.color);
@@ -1465,10 +1687,13 @@ struct DensityVolume : viamd::EventHandler {
 
             if (ImGui::BeginMenuBar()) {
                 if (ImGui::BeginMenu("Property")) {
-                    draw_volume_choices(state);
-                    if (volume_count > 1) {
-                        ImGui::SeparatorText("Volume of the array");
-                        draw_member_slider(state, 160.0f);
+                    // Of the dataset shown in the settings
+                    if (DensityDataset* d = current()) {
+                        d->draw_volume_choices(state);
+                        if (d->volume_count > 1) {
+                            ImGui::SeparatorText("Volume of the array");
+                            d->draw_member_slider(state, 160.0f);
+                        }
                     }
                     ImGui::EndMenu();
                 }
@@ -1545,11 +1770,10 @@ struct DensityVolume : viamd::EventHandler {
             const ImRect canvas_rect = ImRect(canvas_p0, canvas_p1);
             PickingHit hit = {};
 
-            // A volume dragged here (from its mark in the script editor) is the one shown
+            // A volume dragged here (from its mark in the script editor) is shown, by a dataset of its own where there is room
             if (ImGui::BeginDragDropTarget()) {
                 if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(VOLUME_SERIES_DND)) {
-                    volume_key = ((const SeriesDragPayload*)payload->Data)->key;
-                    volume_member = 0;
+                    drop_volume(((const SeriesDragPayload*)payload->Data)->key);
                 }
                 ImGui::EndDragDropTarget();
             }
@@ -1602,42 +1826,52 @@ struct DensityVolume : viamd::EventHandler {
             }
             draw_list->AddRect(canvas_p0, canvas_p1, IM_COL32(50, 50, 50, 255));
 
-            if (volume_key.path[0] == '\0') {
+            if (!any_selected()) {
                 // Nothing shown: where to get something to show
                 const char* text = "Pick a volume property of the script (Property),\nor drag one here from the script editor";
                 const ImVec2 sz = ImGui::CalcTextSize(text);
                 draw_list->AddText(canvas_rect.GetCenter() - sz * 0.5f, ImGui::GetColorU32(ImGuiCol_TextDisabled), text);
             }
 
-            if (volume_state.status != SeriesStatus_Current || volume_count > 1) {
-                // What is shown is not all of what the script says: how it stands, in the corner. Of an array of
-                // volumes, which one it is ("v[2]") as well.
-                char suffix[32], text[128], tip[256];
-                series_state_suffix(suffix, sizeof(suffix), volume_state);
-                snprintf(text, sizeof(text), "%s%s", volume_label, suffix);
+            // What is shown is not all of what the script says: how each dataset stands, a line each in the corner. Of an
+            // array of volumes, which one it is ("v[2]") as well.
+            {
                 const ImVec2 pad = ImGui::GetStyle().FramePadding;
-                const ImVec2 p0 = canvas_p0 + pad;
-                const ImVec2 p1 = p0 + ImGui::CalcTextSize(text) + pad * 2.0f;
-                const bool outdated = volume_state.status >= SeriesStatus_Outdated;
-                draw_list->AddRectFilled(p0, p1, outdated ? IM_COL32(120, 80, 20, 220) : IM_COL32(40, 40, 40, 200), ImGui::GetStyle().FrameRounding);
-                draw_list->AddText(p0 + pad, IM_COL32(255, 255, 255, 255), text);
-                if (ImGui::IsMouseHoveringRect(p0, p1)) {
-                    series_state_describe(tip, sizeof(tip), volume_state);
-                    if (volume_count > 1) {
-                        const size_t len = strnlen(tip, sizeof(tip));
-                        snprintf(tip + len, sizeof(tip) - len, "%sVolume %u of the %u in the array: another is picked under Volume",
-                                 len ? "\n" : "", volume_member + 1, volume_count);
+                float y = canvas_p0.y + pad.y;
+                for (size_t k = 0; k < md_array_size(datasets); ++k) {
+                    const DensityDataset& ds = datasets[k];
+                    if (!ds.selected() || (ds.volume_state.status == SeriesStatus_Current && ds.volume_count <= 1)) continue;
+                    char suffix[32], text[128], tip[256];
+                    series_state_suffix(suffix, sizeof(suffix), ds.volume_state);
+                    snprintf(text, sizeof(text), "%s%s", ds.volume_label, suffix);
+                    const ImVec2 p0 = ImVec2(canvas_p0.x + pad.x, y);
+                    const ImVec2 p1 = p0 + ImGui::CalcTextSize(text) + pad * 2.0f;
+                    const bool outdated = ds.volume_state.status >= SeriesStatus_Outdated;
+                    draw_list->AddRectFilled(p0, p1, outdated ? IM_COL32(120, 80, 20, 220) : IM_COL32(40, 40, 40, 200), ImGui::GetStyle().FrameRounding);
+                    draw_list->AddText(p0 + pad, IM_COL32(255, 255, 255, 255), text);
+                    if (ImGui::IsMouseHoveringRect(p0, p1)) {
+                        series_state_describe(tip, sizeof(tip), ds.volume_state);
+                        if (ds.volume_count > 1) {
+                            const size_t len = strnlen(tip, sizeof(tip));
+                            snprintf(tip + len, sizeof(tip) - len, "%sVolume %u of the %u in the array: another is picked under Volume",
+                                     len ? "\n" : "", ds.volume_member + 1, ds.volume_count);
+                        }
+                        ImGui::SetTooltip("%s", tip);
                     }
-                    ImGui::SetTooltip("%s", tip);
+                    y = p1.y + pad.y;
                 }
             }
 
-            if (dvr.enabled && legend.enabled) {
+            int legend_row = 0;
+            for (size_t k = 0; legend.enabled && k < md_array_size(datasets); ++k) {
+                const DensityDataset& ds = datasets[k];
+                if (!ds.visible || !ds.selected() || !ds.dvr.enabled) continue;
                 ImVec2 canvas_ext = canvas_p1 - canvas_p0;
                 ImVec2 cmap_ext = {MD_MIN(canvas_ext.x * 0.5f, 250.0f), MD_MIN(canvas_ext.y * 0.25f, 30.0f)};
                 ImVec2 cmap_pad = {10, 10};
-                ImVec2 cmap_pos = canvas_p1 - ImVec2(cmap_ext.x, cmap_ext.y) - cmap_pad;
-                ImPlotColormap cmap = dvr.tf.colormap;
+                ImVec2 cmap_pos = canvas_p1 - ImVec2(cmap_ext.x, cmap_ext.y) - cmap_pad - ImVec2(0.0f, (float)legend_row * (cmap_ext.y + cmap_pad.y));
+                legend_row += 1;
+                ImPlotColormap cmap = ds.dvr.tf.colormap;
                 ImPlotContext& gp = *ImPlot::GetCurrentContext();
                 ImU32 checker_bg = IM_COL32(255, 255, 255, 255);
                 ImU32 checker_fg = IM_COL32(128, 128, 128, 255);
@@ -1670,7 +1904,7 @@ struct DensityVolume : viamd::EventHandler {
                     // Transparent: the transfer function's colours and opacities, each texel to the next
                     const float x0 = transp_rect.Min.x, dx = transp_rect.GetWidth() / (float)(PANEL_TRANSFER_RES - 1);
                     for (int i = 0; i + 1 < PANEL_TRANSFER_RES; ++i) {
-                        const ImU32 a = dvr.tf.lut[i], b = dvr.tf.lut[i + 1];
+                        const ImU32 a = ds.dvr.tf.lut[i], b = ds.dvr.tf.lut[i + 1];
                         draw_list->AddRectFilledMultiColor(ImVec2(x0 + dx * (float)i, transp_rect.Min.y), ImVec2(x0 + dx * (float)(i + 1), transp_rect.Max.y), a, b, b, a);
                     }
                 }
@@ -1710,7 +1944,7 @@ struct DensityVolume : viamd::EventHandler {
                 app = state;
                 arena = md_arena_allocator_create(state->allocator.persistent, MD_MEGABYTES(1));
                 workspace_register_window("DensityVolume", &show_window);
-                add_rep();
+                add_dataset();
                 break;
             }
             case viamd::EventType_ViamdSerialize:
@@ -1724,40 +1958,41 @@ struct DensityVolume : viamd::EventHandler {
                 const md_str_t section = viamd::section_header(state);
                 if (md_str_eq(section, MD_STR_LIT("DensityVolume"))) {
                     deserialize(state);
+                } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeDataset"))) {
+                    deserialize_dataset(state);
                 } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeRepresentation"))) {
                     deserialize_rep(state);
                 }
                 break;
             }
             case viamd::EventType_ViamdDeserializeEnd:
-                // Over the timeline filter, from before there were periods: over the period it followed
-                if (app) volume_key.period = series_legacy_period(app, volume_key.period);
                 deserialize_end();
                 break;
             case viamd::EventType_ViamdShutdown: {
                 // Cleanup component
                 if (app) md_render_bridge_panels_destroy(app, &view);
-#if MD_ENABLE_GPU
-                gpu_volume_destroy(&volume_gpu);
-#endif
-                release_all_rep_resources();
-                clear_structures();
-                compare_clear();
+                for (size_t k = 0; k < md_array_size(datasets); ++k) datasets[k].free_all();
+                md_array_free(datasets, md_get_heap_allocator());
                 md_arena_allocator_destroy(arena);
                 break;
             }
             case viamd::EventType_ViamdSystemInit: {
                 // Also when the system is refreshed after its structure was inferred (system_inferred_refresh), when
                 // there is no ViamdSystemFree first: what the representations hold is of a molecule that is gone
-                release_all_rep_resources();
-                dirty_rep = true;
+                for (size_t k = 0; k < md_array_size(datasets); ++k) {
+                    datasets[k].release_all_rep_resources();
+                    datasets[k].dirty_rep = true;
+                }
                 break;
             }
             case viamd::EventType_ViamdSystemFree: {
                 // What the representations hold is of the molecule that goes; their settings stay
-                release_all_rep_resources();
-                clear_structures();
-                model_mat = {0};
+                for (size_t k = 0; k < md_array_size(datasets); ++k) {
+                    datasets[k].release_all_rep_resources();
+                    datasets[k].clear_structures();
+                    datasets[k].model_mat = {0};
+                    datasets[k].has_extent = false;
+                }
                 break;
             }
             case viamd::EventType_ViamdFrameTick: {
