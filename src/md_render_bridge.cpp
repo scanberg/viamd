@@ -2,6 +2,8 @@
 #include <core/md_sort.h>
 #include <vector>
 #include <map>
+#include <deque>
+#include <unordered_map>
 #include <algorithm>
 #include <chrono>
 
@@ -136,6 +138,11 @@ struct MdRenderBridge {
     md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write)
     md_render_pager_t*   marks_pager = nullptr; // replicas: instead, in pages (marks_paged)
     md_render_paged_t    marks_paged = {};
+    // (replicas: the selection and highlight the pages were last written from, and the groups' key: a change of
+    // either rewrites the pages it touches alone, not all the system's)
+    md_bitset_t          marks_sel = {}, marks_hl = {};
+    uint64_t             marks_groups = 0;
+    bool                 marks_whole = false;
     uint32_t             atom_count = 0;
     uint32_t             pending = 0;          // MolBit_ flags not yet taken up
     bool                 updated = false;      // the per-frame block holds the positions
@@ -179,12 +186,15 @@ struct MdRenderBridge {
             float                radius = 0.0f;   // of its atoms about their centre
             uint64_t             topo_bytes = 0;
             std::vector<uint8_t> resident;        // per molecule: drawn as itself (Resident), not a copy
+            std::vector<uint8_t> mark;            // per molecule: asked for (replica_residency's, cleared after)
             // Its batch's instances, one per molecule (k): the transform (the fit; a resident's none, its
             // coordinates the system's) and the coordinate set (0 its own, the template's; a resident's 1 + its
             // place in set_base), md_render_batch_t's coord_set and coord_set_base
             uint32_t              draw_first = 0;
             std::vector<uint32_t> set_of;
             std::vector<md_gpu_addr_t> set_base;
+            std::deque<uint32_t> set_free;        // set_base's places freed (first in, first out: reused as late as can
+                                                  // be); a resident keeps its place (md_render's bounds by it)
         };
         // A molecule drawn as itself: its template's topology over a per-frame block of its own (a coordinate set
         // of the template's batch), from its own coordinates, no transform
@@ -192,6 +202,7 @@ struct MdRenderBridge {
             uint32_t      t = 0, k = 0;
             uint64_t      version = 0;            // of the positions it was updated from (pos_version)
             md_gpu_addr_t dynamic = 0;
+            uint64_t      made = 0;               // the frame it was made in (frame): kept RESIDENT_KEEP frames at least
         };
         std::vector<Resident>    res;
         // What spans units, or differs between the units of a template, is in no template: the interactions
@@ -232,8 +243,9 @@ struct MdRenderBridge {
         size_t                   xf_gpu_bytes = 0;
         uint64_t pos_version = 0;
         uint64_t atom_budget = 0;
-        md_float3_t chosen_at = {1e30f, 1e30f, 1e30f};   // the camera where the residents were last chosen
-        float move = 25.0f;                       // chosen again past this, in A
+        std::vector<md_render_resident_t> asked;  // the view's choice as read (md_render_view_residents)
+        uint64_t frame = 0;                       // replica_residency's calls
+        std::unordered_map<uint64_t, uint32_t> key_tmpl;   // a template's batches' keys (as emitted): its index
         std::vector<Tmpl> t;
         std::vector<float> xf;                    // column-major 4x4 per molecule, by template
         bool transpose = false, fitted = false;
@@ -440,6 +452,9 @@ static void free_system(MdRenderBridge* b) {
     if (b->marks) md_gpu_free(b->stream, b->marks);
     if (b->marks_pager) md_render_pager_destroy(b->marks_pager, b->stream);
     b->marks_pager = nullptr; b->marks_paged = {};
+    md_bitset_free(&b->marks_sel, md_get_heap_allocator());
+    md_bitset_free(&b->marks_hl, md_get_heap_allocator());
+    b->marks_whole = false;
     if (b->secondary) md_gpu_free(b->stream, b->secondary);
     if (b->bonds_block) md_gpu_free(b->stream, b->bonds_block);
     b->bonds_block = 0;
@@ -662,7 +677,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
     for (auto& T : R.t) { T.first = first; first += (uint32_t)T.base.size(); }
     R.xf.assign((size_t)first * 16, 0.0f);
     R.center.assign(first, md_float3_t{0, 0, 0});
-    for (auto& T : R.t) T.resident.assign(T.base.size(), 0);
+    for (auto& T : R.t) { T.resident.assign(T.base.size(), 0); T.mark.assign(T.base.size(), 0); }
     const char* budget = getenv("VIAMD_RESIDENT_ATOMS");
     R.atom_budget = budget ? (uint64_t)atoll(budget) : 250000;
     if (const char* ps = getenv("VIAMD_PAGE_SHIFT")) R.pg.shift = (uint32_t)MD_CLAMP(atoi(ps), 6, 20);
@@ -670,7 +685,6 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
     R.pg.table = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, R.pg.slot.size() * 4).gpu;
     if (!R.pg.table) return false;
     R.pg.table_dirty = true;
-    if (const char* mv = getenv("VIAMD_RESIDENT_MOVE")) R.move = (float)atof(mv);
     uint64_t topo_bytes = 0, dyn_bytes = 0;
     for (auto& T : R.t) {
         if (!tmpl_make(b, sys, st, T, temp)) return false;
@@ -901,82 +915,86 @@ static void update_frame_bonds(MdRenderBridge* b, ApplicationState* state) {
 }
 
 // What changed since the scene was last made: positions, the marks, the bonds of the frame
-// PROTOTYPE: the molecules drawn as themselves, the largest on screen (radius over distance from the camera) within
-// the atom budget (VIAMD_RESIDENT_ATOMS), those already resident favoured (by 1.25) so that they do not flicker
-// between the two; each updated from its positions when they or it are new; the copies' transforms and attribute
-// offsets without them
+// PROTOTYPE: the molecules drawn as themselves: the view's choice (the consumer's: md_render_view_residents, the
+// largest it saw on screen within the atom budget, VIAMD_RESIDENT_ATOMS; those already resident favoured by 1.25),
+// supplied by this (the supplier's): their blocks and pages, each updated from its positions when they or it are new;
+// the copies' transforms and sets where they changed
+static constexpr uint32_t RESIDENT_MAKE = 1024;        // new residents a frame at most (the supplier's rate)
+static constexpr uint32_t RESIDENT_KEEP = 30;          // frames a resident stays at least, asked for or not (no flicker)
 static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     MdRenderBridge::Replica& R = b->rep;
     if (!R.on) return;
-    const md_float3_t eye = state->view.camera.position;
-    const float mx = eye.x - R.chosen_at.x, my = eye.y - R.chosen_at.y, mz = eye.z - R.chosen_at.z;
-    const bool choose = mx * mx + my * my + mz * mz > R.move * R.move;
-    if (choose) R.chosen_at = eye;
-    struct S { float s; uint32_t t, k; };
-    std::vector<S> sc;
-    if (choose) sc.reserve(R.center.size());
-    if (choose)
-    for (uint32_t t = 0; t < R.t.size(); ++t) {
-        const MdRenderBridge::Replica::Tmpl& T = R.t[t];
-        for (uint32_t k = 0; k < T.base.size(); ++k) {
-            const md_float3_t c = R.center[T.first + k];
-            const float dx = c.x - eye.x, dy = c.y - eye.y, dz = c.z - eye.z;
-            const float d = MD_MAX(sqrtf(dx * dx + dy * dy + dz * dz) - T.radius, 1.0f);
-            sc.push_back({T.radius / d * (T.resident[k] ? 1.25f : 1.0f), t, k});
+    // The residents: the view's choice (md_render_view_residents: the consumer's, of what it drew, the largest on
+    // screen within the budget), supplied as it asks, a frame or two late: at most RESIDENT_MAKE new a frame (their
+    // blocks and pages written; the rest asked again next frame). None asked anew: as they are
+    if (b->view) md_render_view_set_resident_budget(b->view, R.atom_budget);
+    R.asked.resize(MD_RENDER_RESIDENT_CAP);
+    uint32_t n_asked = 0, raster = 0;
+    const bool fresh = b->view && md_render_view_residents(b->view, R.asked.data(), MD_RENDER_RESIDENT_CAP, &n_asked, &raster);
+    std::vector<std::pair<uint32_t, uint32_t>> want;      // (template, unit), each once (mark)
+    if (fresh) {
+        uint32_t newly = 0;
+        for (uint32_t j = 0; j < n_asked; ++j) {
+            const auto it = R.key_tmpl.find(R.asked[j].key);
+            if (it == R.key_tmpl.end() || it->second >= R.t.size()) continue;
+            const uint64_t t1 = (uint64_t)it->second + 1;
+            MdRenderBridge::Replica::Tmpl& T = R.t[t1 - 1];
+            const uint32_t k = R.asked[j].instance;
+            if (k >= T.base.size() || T.mark[k]) continue;
+            if (!T.resident[k] && newly >= RESIDENT_MAKE) continue;
+            newly += !T.resident[k];
+            T.mark[k] = 1;
+            want.push_back({(uint32_t)(t1 - 1), k});
         }
+    } else {
+        for (const auto& r : R.res) { R.t[r.t].mark[r.k] = 1; want.push_back({r.t, r.k}); }
     }
-    std::sort(sc.begin(), sc.end(), [](const S& a, const S& e) { return a.s > e.s; });
-    std::vector<std::vector<uint8_t>> want(R.t.size());
-    for (uint32_t t = 0; t < R.t.size(); ++t) want[t] = choose ? std::vector<uint8_t>(R.t[t].base.size(), 0) : R.t[t].resident;
-    // The budget in pages: a unit costs the pages it adds to those wanted (its neighbours' shared)
+    // (those made under RESIDENT_KEEP frames ago stay, asked for or not: a choice that wavers at its edge, or a raster
+    // late, does not take them out and back)
+    R.frame++;
+    for (const auto& r : R.res) {
+        if (R.t[r.t].mark[r.k] || R.frame - r.made >= RESIDENT_KEEP) continue;
+        R.t[r.t].mark[r.k] = 1;
+        want.push_back({r.t, r.k});
+    }
+    // their pages
     MdRenderBridge::Replica::Pages& PG = R.pg;
     const uint32_t sh = PG.shift;
     std::vector<uint8_t> need(PG.slot.size(), 0);
     uint64_t atoms = 0, pages = 0;
-    const uint64_t page_budget = (R.atom_budget + (1ull << sh) - 1) >> sh;
-    auto add_pages = [&](uint32_t t, uint32_t k, bool commit) {
-        const uint32_t lo = R.t[t].base[k], hi = lo + R.t[t].atoms - 1;
-        uint64_t added = 0;
-        for (uint32_t p = lo >> sh; p <= (hi >> sh); ++p) { added += !need[p]; if (commit) need[p] = 1; }
-        return added;
-    };
-    if (choose) {
-        for (const S& x : sc) {      // the largest first, up to the first that does not fit
-            const uint64_t add = add_pages(x.t, x.k, false);
-            if (pages + add > page_budget) break;
-            pages += add_pages(x.t, x.k, true);
-            atoms += R.t[x.t].atoms;
-            want[x.t][x.k] = 1;
-        }
-    } else {
-        for (uint32_t t = 0; t < R.t.size(); ++t)
-            for (uint32_t k = 0; k < want[t].size(); ++k) if (want[t][k]) { pages += add_pages(t, k, true); atoms += R.t[t].atoms; }
+    for (const auto& w : want) {
+        const uint32_t lo = R.t[w.first].base[w.second], hi = lo + R.t[w.first].atoms - 1;
+        for (uint32_t p = lo >> sh; p <= (hi >> sh); ++p) { pages += !need[p]; need[p] = 1; }
+        atoms += R.t[w.first].atoms;
     }
     // Out: their blocks freed; in: blocks of their own
     bool changed = false;
+    std::vector<std::pair<uint32_t, uint32_t>> gone, came;     // (template, unit): their transforms and sets after
     std::vector<MdRenderBridge::Replica::Resident> keep;
     for (auto& r : R.res) {
-        if (want[r.t][r.k]) { keep.push_back(std::move(r)); continue; }
+        if (R.t[r.t].mark[r.k]) { keep.push_back(std::move(r)); continue; }
         if (r.dynamic) md_gpu_free(b->stream, r.dynamic);
         R.t[r.t].resident[r.k] = 0;
+        gone.push_back({r.t, r.k});
         changed = true;
     }
     R.res.swap(keep);
     uint32_t made = 0;
     const auto t_make = std::chrono::steady_clock::now();
-    for (uint32_t t = 0; t < R.t.size(); ++t) {
-        MdRenderBridge::Replica::Tmpl& T = R.t[t];
-        for (uint32_t k = 0; k < T.base.size(); ++k) {
-            if (!want[t][k] || T.resident[k]) continue;
-            MdRenderBridge::Replica::Resident r;
-            r.t = t; r.k = k;
-            r.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
-            if (!r.dynamic) continue;
-            T.resident[k] = 1;
-            R.res.push_back(std::move(r));
-            made++;
-            changed = true;
-        }
+    for (const auto& w : want) {
+        MdRenderBridge::Replica::Tmpl& T = R.t[w.first];
+        T.mark[w.second] = 0;
+        if (T.resident[w.second]) continue;
+        MdRenderBridge::Replica::Resident r;
+        r.t = w.first; r.k = w.second;
+        r.made = R.frame;
+        r.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
+        if (!r.dynamic) continue;
+        T.resident[w.second] = 1;
+        R.res.push_back(std::move(r));
+        came.push_back(w);
+        made++;
+        changed = true;
     }
     if (made) {
         if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %u made resident in %.1f ms\n", made, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_make).count());
@@ -1041,6 +1059,25 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             a.page_table = PG.table;
             a.page_shift = sh;
             a.page_base  = T.base[r.k];
+            // in its template's frame (its instance keeps its transform, the fit: a residency a change of its coordinate
+            // set alone): the inverse of its transform, x = M p + t, p = M^-1 (x - t)
+            {
+                const float* o = &R.xf[(size_t)(T.first + r.k) * 16];      // column-major
+                const float m00 = o[0], m01 = o[4], m02 = o[8], m10 = o[1], m11 = o[5], m12 = o[9], m20 = o[2], m21 = o[6], m22 = o[10];
+                const float c00 = m11 * m22 - m12 * m21, c01 = m02 * m21 - m01 * m22, c02 = m01 * m12 - m02 * m11;
+                const float c10 = m12 * m20 - m10 * m22, c11 = m00 * m22 - m02 * m20, c12 = m02 * m10 - m00 * m12;
+                const float c20 = m10 * m21 - m11 * m20, c21 = m01 * m20 - m00 * m21, c22 = m00 * m11 - m01 * m10;
+                const float det = m00 * c00 + m01 * c10 + m02 * c20, id = det != 0.0f ? 1.0f / det : 0.0f;
+                const float inv[9] = { c00 * id, c01 * id, c02 * id, c10 * id, c11 * id, c12 * id, c20 * id, c21 * id, c22 * id };
+                const float tx = o[12], ty = o[13], tz = o[14];
+                for (int i = 0; i < 3; ++i) {
+                    a.to_local[4 * i + 0] = inv[3 * i + 0];
+                    a.to_local[4 * i + 1] = inv[3 * i + 1];
+                    a.to_local[4 * i + 2] = inv[3 * i + 2];
+                    a.to_local[4 * i + 3] = -(inv[3 * i + 0] * tx + inv[3 * i + 1] * ty + inv[3 * i + 2] * tz);
+                }
+                md_memset(a.cell, 0, sizeof(a.cell));       // (a unit whole: no images; the cell not the template's frame)
+            }
             const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
             // A new resident's block is new to md_render by its set table: the content as it was (no state
             // lists or joints redone); an existing one's positions moved: the content changed
@@ -1097,32 +1134,108 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         }
     }
     // The instances: every molecule's transform (the residents' none) and coordinate set
-    static uint64_t drawn_version = UINT64_MAX;
-    if (!changed && drawn_version == R.pos_version && !R.xf_draw.empty()) return;
-    drawn_version = R.pos_version;
-    R.xf_draw = R.xf;
-    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    for (auto& T : R.t) {
-        T.draw_first = T.first;
-        T.set_of.assign(T.base.size(), 0u);
-        T.set_base.assign(1, T.dynamic);
+    // (every molecule's transform the fit, a resident's too (its block in its template's frame): uploaded once; a
+    // residency a change of the sets alone, their places kept: md_render's bounds by them, its refit of the sets)
+    const size_t xf_bytes = R.xf.size() * sizeof(float);
+    const bool all = R.xf_draw.empty() || !R.xf_gpu || xf_bytes > R.xf_gpu_bytes;
+    if (!changed && !all) return;
+    if (all) {
+        R.xf_draw = R.xf;
+        for (auto& T : R.t) {
+            T.draw_first = T.first;
+            T.set_of.assign(T.base.size(), 0u);
+        }
+        if (xf_bytes > R.xf_gpu_bytes) {
+            if (R.xf_gpu) md_gpu_free(b->stream, R.xf_gpu);
+            R.xf_gpu = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, xf_bytes).gpu;
+            R.xf_gpu_bytes = R.xf_gpu ? xf_bytes : 0;
+        }
+        if (R.xf_gpu && xf_bytes) md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
     }
-    for (const auto& r : R.res) {
-        MdRenderBridge::Replica::Tmpl& T = R.t[r.t];
-        T.set_of[r.k] = (uint32_t)T.set_base.size();
-        T.set_base.push_back(r.dynamic);
-        md_memcpy(&R.xf_draw[(size_t)(T.first + r.k) * 16], identity, sizeof(identity));
+    // (their sets' places kept: a resident's never renumbered, its bounds md_render's by it; those freed taken last)
+    if (all) {
+        for (auto& T : R.t) { T.set_base.assign(1, T.dynamic); T.set_free.clear(); }
+        for (const auto& r : R.res) {
+            MdRenderBridge::Replica::Tmpl& T = R.t[r.t];
+            T.set_of[r.k] = (uint32_t)T.set_base.size();
+            T.set_base.push_back(r.dynamic);
+        }
+    } else {
+        for (const auto& g : gone) {
+            MdRenderBridge::Replica::Tmpl& T = R.t[g.first];
+            const uint32_t at = T.set_of[g.second];
+            if (at) { T.set_base[at] = T.dynamic; T.set_free.push_back(at); }
+            T.set_of[g.second] = 0u;
+        }
+        for (const auto& r : R.res) {
+            MdRenderBridge::Replica::Tmpl& T = R.t[r.t];
+            if (T.set_of[r.k]) continue;
+            uint32_t at;
+            if (T.set_free.size() > 64) { at = T.set_free.front(); T.set_free.pop_front(); }
+            else { at = (uint32_t)T.set_base.size(); T.set_base.push_back(0); }
+            T.set_base[at] = r.dynamic;
+            T.set_of[r.k] = at;
+        }
     }
-    // on the device, so that a frame hands md_render an address, not millions of matrices to compare and copy
-    const size_t xf_bytes = R.xf_draw.size() * sizeof(float);
-    if (xf_bytes > R.xf_gpu_bytes) {
-        if (R.xf_gpu) md_gpu_free(b->stream, R.xf_gpu);
-        R.xf_gpu = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, xf_bytes).gpu;
-        R.xf_gpu_bytes = R.xf_gpu ? xf_bytes : 0;
-    }
-    if (R.xf_gpu && xf_bytes) md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
-    b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
+    if (all) b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
     if (changed && getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %zu resident units, %llu atoms, %llu pages\n", R.res.size(), (unsigned long long)atoms, (unsigned long long)pages);
+}
+
+// The marks of atoms [first, first + n) (first a multiple of 64) as md_render_marks_write and md_render_marks_tag
+// write them, into dst[0, n)
+static void marks_range(uint8_t* dst, uint32_t first, uint32_t n, md_bitset_t sel, md_bitset_t hl, const md_bitset_t* groups, size_t ng) {
+    const uint8_t keep = (uint8_t)~MD_RENDER_MARK_TAG(7u);
+    for (uint32_t o = 0; o < n; o += 64) {
+        const uint64_t w0 = md_bitset_word(sel, first + o), w1 = md_bitset_word(hl, first + o);
+        const uint32_t m = MD_MIN(64u, n - o);
+        for (uint32_t i = 0; i < m; ++i) dst[o + i] = (uint8_t)(((w0 >> i) & 1u) | (((w1 >> i) & 1u) << 1));
+        for (size_t g = 0; g < ng; ++g) {
+            uint64_t w = md_bitset_word(groups[g], first + o);
+            if (m < 64) w &= (1ull << m) - 1u;
+            const uint8_t t = MD_RENDER_MARK_TAG((uint32_t)(g % HIGHLIGHT_GROUP_COLORS));
+            while (w) { const uint32_t i = (uint32_t)md_ctz64(w); dst[o + i] = (uint8_t)((dst[o + i] & keep) | t); w &= w - 1u; }
+        }
+    }
+}
+
+// Replicas: the marks' pages that the selection's and the highlight's changes touch, anew (the members of either's
+// change, few as the cursor moves); false when it is not that (the groups changed, a change too large: all anew)
+static bool marks_pages_update(MdRenderBridge* b, ApplicationState* state, uint32_t shift) {
+    const md_bitset_t sel = md_bitmask_view(&state->selection.selection_mask), hl = md_bitmask_view(&state->selection.highlight_mask);
+    const auto& groups = state->selection.highlight_groups;
+    const uint64_t gkey = groups.key ^ ((uint64_t)groups.count << 48);
+    if (!b->marks_pager || !b->marks_whole || gkey != b->marks_groups) return false;
+    md_allocator_i* alloc = state->allocator.frame;
+    md_temp_scope_t temp = md_temp_begin_in(alloc);
+    const md_bitset_t ds = md_bitset_xor(b->marks_sel, sel, alloc), dh = md_bitset_xor(b->marks_hl, hl, alloc);
+    const uint64_t page_atoms = 1ull << shift, pages_all = (b->atom_count + page_atoms - 1) >> shift;
+    if ((md_bitset_count(ds) + md_bitset_count(dh)) > pages_all) { md_temp_end(temp); return false; }
+    // the pages, ascending, once each: the two changes' merged
+    std::vector<uint32_t> pages;
+    for (md_bitset_t d : { ds, dh }) {
+        md_bitset_iter_t it = md_bitset_iter(d);
+        uint32_t last = UINT32_MAX;
+        while (md_bitset_iter_next(&it)) {
+            const uint32_t q = it.idx >> shift;
+            if (q != last) { pages.push_back(q); last = q; }
+        }
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    bool ok = true;
+    if (!pages.empty()) {
+        uint8_t* data = (uint8_t*)md_vm_arena_push(alloc, pages.size() * page_atoms);
+        for (size_t k = 0; k < pages.size(); ++k) {
+            const uint32_t first = pages[k] << shift, n = (uint32_t)MD_MIN(page_atoms, (uint64_t)b->atom_count - first);
+            marks_range(data + k * page_atoms, first, n, sel, hl, groups.sets, groups.count);
+        }
+        ok = md_render_pager_write_pages(b->marks_pager, b->stream, pages.data(), (uint32_t)pages.size(), data, &b->marks_paged);
+    }
+    md_temp_end(temp);
+    if (!ok) return false;
+    md_bitset_assign(&b->marks_sel, sel, md_get_heap_allocator());
+    md_bitset_assign(&b->marks_hl, hl, md_get_heap_allocator());
+    return true;
 }
 
 static bool take_up(MdRenderBridge* b, ApplicationState* state) {
@@ -1130,7 +1243,12 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
     b->pending = 0;
     // The frame's bonds' sides are the update's: one follows
     if (dirty & MolBit_DirtyBonds) update_frame_bonds(b, state);
-    if (dirty & MolBit_DirtyFlags) {
+    const uint32_t marks_shift = MD_MAX(b->rep.pg.shift, 6u);
+    const auto t_marks = std::chrono::steady_clock::now();
+    if ((dirty & MolBit_DirtyFlags) && b->rep.on && marks_pages_update(b, state, marks_shift)) {
+        if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: marks pages, %u written, %.2f ms\n", md_render_pager_stats(b->marks_pager).written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_marks).count());
+        b->content[MD_RENDER_CONTENT_STATE] += 1;
+    } else if (dirty & MolBit_DirtyFlags) {
         // The selection and the highlight, and the group of the highlight each atom is in (of the last group it is in,
         // as update_md_buffers has it): the colour it is marked in
         md_allocator_i* alloc = state->allocator.frame;
@@ -1145,8 +1263,10 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
             const uint8_t none = 0;
             if (!b->marks_pager) b->marks_pager = md_render_pager_create(nullptr);
             const auto t0 = std::chrono::steady_clock::now();
-            md_render_pager_write(b->marks_pager, b->stream, marks, b->atom_count, 8, MD_MAX(b->rep.pg.shift, 5u), &none, 1, &b->marks_paged);
-            if (md_render_pager_stats(b->marks_pager).all_const == 0) b->marks_paged = {};     // none marked: none read
+            b->marks_whole = md_render_pager_write(b->marks_pager, b->stream, marks, b->atom_count, 8, marks_shift, &none, 1, &b->marks_paged);
+            md_bitset_assign(&b->marks_sel, md_bitmask_view(&state->selection.selection_mask), md_get_heap_allocator());
+            md_bitset_assign(&b->marks_hl, md_bitmask_view(&state->selection.highlight_mask), md_get_heap_allocator());
+            b->marks_groups = state->selection.highlight_groups.key ^ ((uint64_t)groups.count << 48);
             if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(b->marks_pager); fprintf(stderr, "replica: marks in %u slots of %u pages, %u written, %.2f ms\n", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
         } else {
             md_gpu_upload(b->stream, b->marks, marks, b->atom_count);
@@ -1536,6 +1656,7 @@ static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const
 
 // The replicas' templates' groups of 64 molecules drawn as their aggregates below this size on screen (pixels)
 static constexpr float REPLICA_AGGREGATE_PX = 16.0f;
+static constexpr float REPLICA_RESIDENT_PX  = 4.0f;     // a molecule so many pixels across a residency candidate (md_render's)
 
 static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol_atoms_t& atoms, const md_render_mol_rep_t& mr_in, md_allocator_i* alloc,
                  BridgeRep* r = nullptr) {
@@ -1596,8 +1717,12 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             if (!put(T, m, T.dynamic, T.attr_off)) continue;
             any = true;
             // a group of 64 of its molecules under so many pixels across drawn as one flat ellipsoid of their
-            // statistics (md_render's aggregates; picked as nothing, md_render_bridge_hit)
+            // statistics (md_render's aggregates: splats, of no ids; a pick finds what is behind them)
             for (size_t k = at; k < md_array_size(o); ++k) o[k].aggregate_px = REPLICA_AGGREGATE_PX;
+            // and one at least so many across a candidate to be drawn as itself, the view choosing (replica_residency)
+            for (size_t k = at; k < md_array_size(o); ++k) { o[k].resident_px = REPLICA_RESIDENT_PX; R.key_tmpl[o[k].key] = t; }
+            // an instance's atoms, past its offset: the template's (the view's state lists: those marked by their pages)
+            for (size_t k = at; k < md_array_size(o); ++k) { o[k].attr_first = 0; o[k].attr_span = T.atoms; }
             if (T.set_base.size() < 2) continue;
             for (size_t k = at; k < md_array_size(o); ++k) {
                 o[k].coord_set       = T.set_of.data();
@@ -3156,7 +3281,6 @@ bool md_render_bridge_hit(ApplicationState* state, PickingHit* hit) {
     hit->surface_coord = {(float)found->x + 0.5f, (float)b->height - (float)found->y - 0.5f};
     hit->depth         = found->key ? 1.0f - found->depth : 1.0f;
     if (!found->key) return true;
-    if (found->key >> 63) return true;      // an aggregate of a group of molecules (aggregate_px): its depth, no atom
     // A dipole's arrow picks as md_gl's (its group's range, keyed by its vector attribute); the cells' edges as none
     if (found && is_shape_key(found->key)) {
         const uint32_t what = (uint32_t)((found->key >> 8) & 0xFF);

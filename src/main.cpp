@@ -446,6 +446,7 @@ struct Bench {
     bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     float       zoom = 1.0f;               // the view this much nearer its pivot, once loaded
+    float       hover = 0.0f;              // > 0: a cursor over the view, swept this many pixels a frame (picking, the highlight)
     double      play = 0.0;                // trajectory frames a drawn frame while warming up and measuring, looped (0: still)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
     int         shadows = -1;              // -1: viamd's default; 0 off, 1 on: likewise the rest
@@ -938,6 +939,13 @@ int main(int argc, char** argv) {
         // The bench's view is not the mouse's: a highlight under wherever the cursor rests would change the state, and
         // what is drawn, as the view turns
         if (bench.on) surface_state.hovered = false;
+        // (--hover: a cursor swept to and fro across the middle of the view, as the mouse over it)
+        if (bench.on && bench.hover > 0.0f && (bench.phase == 1 || bench.phase == 2) && surface_state.surface_size.x > 0.0f) {
+            static uint32_t hover_frame = 0;
+            const float w = surface_state.surface_size.x * 0.5f, t = fmodf(bench.hover * (float)hover_frame++, 2.0f * w);
+            surface_state.hovered     = true;
+            surface_state.mouse_local = {surface_state.surface_size.x * 0.25f + (t < w ? t : 2.0f * w - t), surface_state.surface_size.y * 0.5f};
+        }
 
         const md_float4x4_t clip_to_world = camera_view_to_world_matrix(state.view.camera) * state.view.param.matrix.inv.proj;
         const md_float4x4_t world_to_clip = state.view.param.matrix.curr.proj * state.view.param.matrix.curr.view;
@@ -5599,6 +5607,7 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
         else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
         else if (strcmp(a, "--zoom") == 0)           { ok = ok && sscanf(v, "%f", &b->zoom) == 1 && b->zoom > 0.0f; }
+        else if (strcmp(a, "--hover") == 0)          { ok = ok && sscanf(v, "%f", &b->hover) == 1 && b->hover >= 0.0f; }
         else if (strcmp(a, "--play") == 0)           { ok = ok && sscanf(v, "%lf", &b->play) == 1 && b->play >= 0.0; }
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
