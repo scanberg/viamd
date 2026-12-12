@@ -77,7 +77,26 @@ struct BridgeRep {
     md_gpu_addr_t profile = 0;          // Cartoon: md_render_mol_cartoon_profile's, of profile_key
     uint64_t      profile_key = 0;
     PairSet       pairs;                // Bonds: its pairs, each one's id its index in the representation's bond_pairs
+    // Spacefill's level of detail's colours, each point its atoms' mean (md_render_mol_lod_colors), per topology: [0]
+    // the system's; replicas: per template, where all its molecules are coloured alike (else none: each point its
+    // first atom's, the molecule's own). Made when drawn, again after the colours change (dirty)
+    // (plain memory: the representations are an md_array's, moved as bytes)
+    struct LodColor { md_gpu_addr_t addr; size_t bytes; md_gpu_addr_t topo; bool alike, dirty; };
+    LodColor*     lod = nullptr;
+    uint32_t      lod_count = 0;
 };
+
+// r->lod as n entries, those past its count none
+static bool lod_resize(BridgeRep* r, uint32_t n) {
+    if (n == r->lod_count) return true;
+    if (n < r->lod_count) return true;     // (entries past n: alike false, unread)
+    BridgeRep::LodColor* l = (BridgeRep::LodColor*)realloc(r->lod, sizeof(*l) * n);
+    if (!l) return false;
+    memset(l + r->lod_count, 0, sizeof(*l) * (n - r->lod_count));
+    r->lod = l;
+    r->lod_count = n;
+    return true;
+}
 
 static void free_rep(md_gpu_stream_t s, BridgeRep* r) {
     if (r->color)   md_gpu_free(s, r->color);
@@ -88,6 +107,10 @@ static void free_rep(md_gpu_stream_t s, BridgeRep* r) {
     r->cpg = nullptr; r->col = {};
     if (r->profile) md_gpu_free(s, r->profile);
     free_pairs(s, &r->pairs);
+    for (uint32_t i = 0; i < r->lod_count; ++i) if (r->lod[i].addr) md_gpu_free(s, r->lod[i].addr);
+    free(r->lod);
+    r->lod = nullptr;
+    r->lod_count = 0;
 }
 
 // The driver's statistics of md_compose's and md_post's kernels: theirs, kept out of their headers (md_render_bench's too)
@@ -1325,6 +1348,20 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
         md_gpu_upload(b->stream, r->color, colors, count * sizeof(uint32_t));
     }
     b->content[MD_RENDER_CONTENT_APPEARANCE] += 1;
+    // the level of detail's colours again (lod_colors); a template's where its molecules are all coloured alike
+    for (uint32_t i = 0; i < r->lod_count; ++i) r->lod[i].alike = false;
+    if (b->rep.on && lod_resize(r, (uint32_t)b->rep.t.size())) {
+        for (size_t t = 0; t < b->rep.t.size(); ++t) {
+            const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t];
+            bool alike = !T.base.empty() && T.atoms > 0;
+            for (size_t k = 1; alike && k < T.base.size(); ++k)
+                alike = (size_t)T.base[k] + T.atoms <= count && memcmp(colors + T.base[k], colors + T.base[0], T.atoms * 4u) == 0;
+            r->lod[t].alike = alike;
+        }
+    } else if (!b->rep.on && lod_resize(r, 1)) {
+        r->lod[0].alike = true;
+    }
+    for (uint32_t i = 0; i < r->lod_count; ++i) r->lod[i].dirty = true;
     // What it shows is geometry: rasterised again only when it changed
     const uint64_t hash = md_bitset_hash64(rep.atom_mask, count) | 1;
     if (hash != r->visible_hash && b->rep.on) {     // in pages: all shown one slot, all hidden another
@@ -1475,8 +1512,32 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
 }
 
 // A representation's batches, after those in *out
-static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol_atoms_t& atoms, const md_render_mol_rep_t& mr, md_allocator_i* alloc) {
+// Spacefill's level of detail's colours of representation r over topology i of its (BridgeRep::lod), made or made
+// again as needed; 0: none (its points their first atoms' colours)
+static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const md_render_mol_topo_t& topo, const md_render_mol_rep_t& mr,
+                                uint32_t atom_base) {
+    if (!r || i >= r->lod_count || !r->lod[i].alike || !topo.lod_point_count || !mr.atom_color.data) return 0;
+    if (mr.type != MD_RENDER_MOL_REP_SPACEFILL || mr.params.spacefill.lod[0] <= 0.0f) return 0;
+    BridgeRep::LodColor& l = r->lod[i];
+    const size_t bytes = (size_t)topo.lod_point_count * 4u;
+    if (l.topo != topo.base || l.bytes != bytes) {
+        l.addr  = realloc_gpu(b, l.addr, bytes);
+        l.bytes = l.addr ? bytes : 0;
+        l.topo  = topo.base;
+        l.dirty = true;
+    }
+    if (!l.addr) return 0;
+    if (l.dirty) {
+        if (!md_render_mol_lod_colors(b->mol, b->stream, &topo, &mr.atom_color, atom_base, l.addr)) return 0;
+        l.dirty = false;
+    }
+    return l.addr;
+}
+
+static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol_atoms_t& atoms, const md_render_mol_rep_t& mr_in, md_allocator_i* alloc,
+                 BridgeRep* r = nullptr) {
     md_render_batch_t*& o = *out;
+    md_render_mol_rep_t mr = mr_in;
     if (b->rep.on) {
         // PROTOTYPE: each template's, drawn once per molecule of its type but the residents, with its atoms'
         // attributes; then each resident, its template's over its own block, keyed by its molecule (replica_hit)
@@ -1527,6 +1588,7 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             if (R.xf_gpu) m.transform_gpu = R.xf_gpu + (md_gpu_addr_t)T.draw_first * 64u;    // no motion of the instances (prev 0)
             else          m.transform = &R.xf_draw[(size_t)T.draw_first * 16];
             m.transform_count = (uint32_t)T.base.size();
+            m.lod_color = lod_colors(b, r, t, T.topo, m, T.base[0]);     // a molecule's attributes: base[k] past the template's
             const size_t at = md_array_size(o);
             if (!put(T, m, T.dynamic, T.attr_off)) continue;
             any = true;
@@ -1567,6 +1629,7 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
         }
         return any;
     }
+    mr.lod_color = lod_colors(b, r, 0, b->topo, mr, 0);
     const size_t at = md_array_size(o);
     uint32_t cap = (uint32_t)(md_array_capacity(o) - at);
     md_array_resize(o, at + cap, alloc);
@@ -1663,7 +1726,7 @@ static void update_parts(MdRenderBridge* b, ApplicationState* state) {
 // representation, in each copy): with an assembly shown once per part, of its atoms in its copies (the part in the low
 // bits of the key); else in its periodic images
 static void emit_placed(MdRenderBridge* b, const ApplicationState* state, const md_render_mol_atoms_t& atoms, md_render_mol_rep_t mr,
-                        const Representation& rep, md_allocator_i* alloc) {
+                        const Representation& rep, md_allocator_i* alloc, BridgeRep* r) {
     const size_t num_parts = md_array_size(b->parts);
     if (num_parts > 0) {
         for (size_t p = 0; p < num_parts; ++p) {
@@ -1675,7 +1738,7 @@ static void emit_placed(MdRenderBridge* b, const ApplicationState* state, const 
             pr.key = mr.key | (uint64_t)(p + 1);
             pr.copy = &state->view.assembly_transforms[part.c0].elem[0][0];
             pr.copy_count = part.c1 - part.c0;
-            emit(b, &b->batches, pa, pr, alloc);
+            emit(b, &b->batches, pa, pr, alloc, r);
         }
         return;
     }
@@ -1684,7 +1747,7 @@ static void emit_placed(MdRenderBridge* b, const ApplicationState* state, const 
         mr.copy = &state->view.periodic_transforms[0].elem[0][0];
         mr.copy_count = (uint32_t)copies;
     }
-    emit(b, &b->batches, atoms, mr, alloc);
+    emit(b, &b->batches, atoms, mr, alloc, r);
 }
 
 // The transform of copy `instance` (a hit's: of a replica, replica_hit made it its copy's), of the representation of key
@@ -2520,7 +2583,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
         } else if (!mol_rep_params(&mr, styles, b, rep, &r->profile, &r->profile_key, secondary)) {
             continue;
         }
-        emit_placed(b, state, atoms, mr, rep, alloc);
+        emit_placed(b, state, atoms, mr, rep, alloc, r);
     }
     for (size_t i = 0; i < md_array_size(b->reps);) {
         if (!b->reps[i].seen) {
