@@ -88,8 +88,9 @@ md_float3x3_t rotation(float ax, float ay, float az) {
 }
 }  // namespace
 
-// The other structure is this one turned and moved, with an atom less (a mutation of sorts): placed back exactly
-UTEST(density_volume_core, align) {
+// A cube's structure is this one turned and moved, with an atom less (a mutation of sorts): as a system of its own,
+// superposed back exactly by what the two have in common
+UTEST(density_volume_core, cube_system) {
     const Peptide* p = peptide();
     ASSERT_TRUE(p != nullptr);
     md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
@@ -103,7 +104,7 @@ UTEST(density_volume_core, align) {
     const md_float3_t* xyz = (const md_float3_t*)p->state.xyz;
     const md_float3x3_t R0 = rotation(0.3f, -1.1f, 2.0f);
     const md_float3_t t0 = {5.0f, -3.0f, 12.0f};
-    // The other: R0 x + t0, without the last heavy atom
+    // The cube's: R0 x + t0, without the last heavy atom
     size_t drop = atoms.size();
     for (size_t i = atoms.size(); i-- > 0;) if (md_atom_atomic_number(&p->sys.atom, atoms[i]) > 1) { drop = i; break; }
     std::vector<int> z;
@@ -115,32 +116,47 @@ UTEST(density_volume_core, align) {
         ox.push_back(md_float3_add(md_float3x3_mul_float3(R0, xyz[atoms[i]]), t0));
         kept.push_back(atoms[i]);
     }
-    Cube other;
-    other.num_atoms = z.size();
-    other.atomic_numbers = z.data();
-    other.xyz = ox.data();
+    Cube cube;
+    cube.num_atoms = z.size();
+    cube.atomic_numbers = z.data();
+    cube.xyz = ox.data();
+    md_system_t csys = {.alloc = alloc};
+    md_system_state_t cstate = {.alloc = alloc};
+    ASSERT_TRUE(cube_system(&csys, &cstate, cube));
+    ASSERT_EQ(z.size(), md_system_atom_count(&csys));
+    std::vector<int32_t> catoms(z.size());
+    for (size_t i = 0; i < catoms.size(); ++i) catoms[i] = (int32_t)i;
+
     Alignment al;
     char err[128] = "";
-    ASSERT_TRUE(align(&al, &p->sys, atoms.data(), atoms.size(), xyz, other, alloc, err, sizeof(err)));
+    ASSERT_TRUE(superpose(&al, Structure{&p->sys, atoms.data(), atoms.size(), xyz},
+                          Structure{&csys, catoms.data(), catoms.size(), (const md_float3_t*)cstate.xyz}, err, sizeof(err)));
     EXPECT_FALSE(al.incomplete);
     EXPECT_EQ(al.this_heavy - 1, al.matched);
     EXPECT_EQ(al.other_heavy, al.matched);
     EXPECT_LT(al.rmsd, 1e-3);
-    // Every atom of the other lands on its own
+    // Every atom of the cube lands on its own
     for (size_t i = 0; i < kept.size(); ++i) {
         const md_float3_t back = md_float3_add(md_float3x3_mul_float3(al.R, ox[i]), al.t);
         EXPECT_LT(md_float3_length(md_float3_sub(back, xyz[kept[i]])), 2e-3f);
     }
-    // No atoms, or a structure with nothing in common: nothing placed
+    // No atoms: no system. Nothing in common: nothing superposed.
     Cube none;
-    EXPECT_FALSE(align(&al, &p->sys, atoms.data(), atoms.size(), xyz, none, alloc, err, sizeof(err)));
+    md_system_t nsys = {.alloc = alloc};
+    md_system_state_t nstate = {.alloc = alloc};
+    EXPECT_FALSE(cube_system(&nsys, &nstate, none));
     int lone_z[2] = {26, 26};
     md_float3_t lone_x[2] = {{0, 0, 0}, {10, 0, 0}};
     Cube lone;
     lone.num_atoms = 2;
     lone.atomic_numbers = lone_z;
     lone.xyz = lone_x;
-    EXPECT_FALSE(align(&al, &p->sys, atoms.data(), atoms.size(), xyz, lone, alloc, err, sizeof(err)));
+    md_system_t lsys = {.alloc = alloc};
+    md_system_state_t lstate = {.alloc = alloc};
+    ASSERT_TRUE(cube_system(&lsys, &lstate, lone));
+    const int32_t lone_atoms[2] = {0, 1};
+    EXPECT_FALSE(superpose(&al, Structure{&p->sys, atoms.data(), atoms.size(), xyz},
+                           Structure{&lsys, lone_atoms, 2, (const md_float3_t*)lstate.xyz}, err, sizeof(err)));
     EXPECT_TRUE(strstr(err, "common") != nullptr);
     md_arena_allocator_destroy(alloc);
 }

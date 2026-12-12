@@ -2,11 +2,11 @@
 
 // Comparing a volume with another made elsewhere: another run, another system (a mutant against its wild type).
 //
-// The other volume comes as a Gaussian cube file, as viamd exports one (or any cube with atoms): its grid, its values,
-// and the reference structure it was made around, placed in its frame. The two reference structures need not be the
-// same: which atoms of the other play the part of which of this one is found by their maximum common substructure
-// (md_mcs, by element: a cube has no names), and the other is superposed on this one over those atoms (Kabsch, by
-// mass). The other volume is then sampled at this one's voxels, so the two can be shown side by side or subtracted.
+// A volume may come as a Gaussian cube file, as viamd exports one (or any cube with atoms): its grid, its values, and
+// the reference structure it was made around, placed in its frame. Two reference structures need not be the same:
+// which atoms of one play the part of which of the other is found by their maximum common substructure (md_mcs, by
+// element: a cube has no names), and one is superposed on the other over those atoms (Kabsch, by mass). A volume is
+// sampled at another's voxels, so the two can be subtracted.
 //
 // Free of ImGui, OpenGL and ApplicationState: tested in tests/.
 
@@ -18,6 +18,7 @@
 
 struct md_allocator_i;
 struct md_system_t;
+struct md_system_state_t;
 
 namespace density_volume {
 
@@ -71,10 +72,9 @@ struct Structure {
 // a reason when fewer than three heavy atoms pair.
 bool superpose(Alignment* out, const Structure& a, const Structure& b, char* err = nullptr, size_t err_cap = 0);
 
-// This structure, atoms of sys, at xyz: the positions of every atom of sys, in this volume's frame. False when the
-// cube has no atoms or fewer than three heavy atoms are common, which places nothing.
-bool align(Alignment* out, const md_system_t* sys, const int32_t* atoms, size_t count, const md_float3_t* xyz, const Cube& other,
-           md_allocator_i* alloc, char* err = nullptr, size_t err_cap = 0);
+// A cube's atoms as a system of their own, in sys (its allocator set by the caller), at their positions in the cube's
+// frame (state): their elements and the bonds their distances give. False when it has none or they cannot be read.
+bool cube_system(md_system_t* sys, md_system_state_t* state, const Cube& cube);
 
 // from's values at the centres of to's voxels, through al (to's frame is this one's), trilinearly; 0 where from does
 // not reach. Returns the fraction of to's voxels it reaches.

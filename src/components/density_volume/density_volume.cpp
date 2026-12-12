@@ -102,18 +102,10 @@ static bool filter_is_all(const char* text) {
     return md_str_empty(s) || md_str_eq(s, MD_STR_LIT("all")) || md_str_eq(s, MD_STR_LIT("particles"));
 }
 
-// A dataset of the window: a volume of the script, how it is drawn, its reference structures and their
-// representations, and where it is placed in the window's space: its base transform, which puts its own frame (its
-// reference structure's, for an sdf) there, the identity by default, or what superimposes it on another dataset.
-struct DensityDataset {
-    uint32_t id = 0;
-    bool     visible = true;
-    md_float4x4_t base = md_float4x4_ident();
-
-    // The volume property shown, by path; empty for none. Of an array of volumes, one of them: v[member + 1].
-    SeriesKey volume_key = {};
-    uint32_t  volume_member = 0;
-
+// How a volume is drawn: through a transfer function (direct volume rendering) or as isosurfaces, within a clip box.
+// Of a dataset, and of a comparison of two. Signed values (a difference) are drawn through a diverging colormap whose
+// middle is to be 0: transparent there, opaque away from it either way.
+struct DensityLook {
     struct {
         bool enabled = true;
         struct {
@@ -133,16 +125,265 @@ struct DensityDataset {
         size_t count = 0;
     } iso;
 
-    // The volume on the GPU (gpu_volume.h), and where it was put when it was written: base * model_mat
-    uint32_t      volume_gpu = 0;
-    md_float4x4_t volume_model = {};
-    md_float4x4_t volume_model_own = {};    // ... and its model_mat then, which the texels were written for
-
     struct {
         md_float3_t min = {0, 0, 0};
         md_float3_t max = {1, 1, 1};
     } clip_volume;
     md_float4_t clip_volume_color = {1,0,0,1};
+
+    bool signed_values = false;
+
+    // The colour map's colours, and an opacity rising with the value (with its distance from the middle, signed) to a
+    // third (that of a slab 1/150 of the box thick), scaled
+    void update_transfer() {
+        if (!dvr.tf.dirty) return;
+        dvr.tf.dirty = false;
+        for (int i = 0; i < PANEL_TRANSFER_RES; ++i) {
+            const float t = (float)i / (float)(PANEL_TRANSFER_RES - 1);
+            const float u = signed_values ? fabsf(2.0f * t - 1.0f) : t;
+            ImVec4 c = ImPlot::SampleColormap(t, dvr.tf.colormap);
+            c.w = MD_CLAMP(MD_MIN(160.0f * u * u, 0.341176f) * dvr.tf.alpha_scale, 0.0f, 1.0f);
+            dvr.tf.lut[i] = ImGui::ColorConvertFloat4ToU32(c);
+        }
+    }
+
+    // A value of the volume: logarithmic from 0 for densities, linear either way of 0 for signed values
+    bool value_slider(const char* id, float* v, float lo, float hi) {
+        if (signed_values) {
+            const float speed = MD_MAX(fabsf(hi - lo) * 0.002f, 1e-5f);
+            return ImGui::DragFloat(id, v, speed, lo, hi, "%.4g");
+        }
+        return ImGui::SliderFloat(id, v, lo, hi, "%.3f", ImGuiSliderFlags_Logarithmic);
+    }
+
+    void draw_section_rendering() {
+        if (!prop::section("Rendering")) return;
+        // One or the other (or neither): the two are separate renderers and never mixed
+        const char* modes[] = {"Off", "Direct volume rendering", "Isosurfaces"};
+        int mode = dvr.enabled ? 1 : iso.enabled ? 2 : 0;
+        prop::row("mode");
+        if (ImGui::Combo("##mode", &mode, modes, IM_ARRAYSIZE(modes))) {
+            dvr.enabled = mode == 1;
+            iso.enabled = mode == 2;
+        }
+        // The span of the sliders: densities from 0, signed values about 0
+        const float span = signed_values ? MD_MAX(MD_MAX(fabsf(dvr.tf.min_val), fabsf(dvr.tf.max_val)) * 4.0f, 1e-3f) : 1000.0f;
+        if (dvr.enabled) {
+            prop::row("colormap");
+            const ImVec2 size = {prop::control_width(), ImGui::GetFrameHeight()};
+            if (ImPlot::ColormapButton(ImPlot::GetColormapName(dvr.tf.colormap), size, dvr.tf.colormap)) {
+                ImGui::OpenPopup("Colormap Selector");
+            }
+            if (ImGui::BeginPopup("Colormap Selector")) {
+                for (int map = 4; map < ImPlot::GetColormapCount(); ++map) {
+                    if (ImPlot::ColormapButton(ImPlot::GetColormapName(map), size, map)) {
+                        dvr.tf.colormap = map;
+                        dvr.tf.dirty = true;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::EndPopup();
+            }
+            prop::row("opacity", signed_values ? "Scale of the opacity of the transfer function, which rises away from the middle of the colormap either way"
+                                               : "Scale of the opacity of the transfer function");
+            if (ImGui::SliderFloat("##alpha_scale", &dvr.tf.alpha_scale, 0.001f, 10.f, "%.3f", ImGuiSliderFlags_Logarithmic)) {
+                dvr.tf.dirty = true;
+            }
+            prop::row("min value", "The value at the start of the colormap");
+            value_slider("##tf_min", &dvr.tf.min_val, signed_values ? -span : 0.0f, dvr.tf.max_val);
+            prop::row("max value", "The value at the end of the colormap");
+            value_slider("##tf_max", &dvr.tf.max_val, dvr.tf.min_val, span);
+            if (signed_values) {
+                prop::row("");
+                if (ImGui::Button("symmetric about 0")) {
+                    const float m = MD_MAX(fabsf(dvr.tf.min_val), fabsf(dvr.tf.max_val));
+                    dvr.tf.min_val = -m;
+                    dvr.tf.max_val = m;
+                }
+                ImGui::SetItemTooltip("The middle of the colormap, where it is transparent, at 0");
+            }
+        }
+        if (iso.enabled) {
+            // Each isosurface: its value and colour
+            const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+            const float btn = ImGui::GetFrameHeight();
+            int remove = -1;
+            for (int i = 0; i < (int)iso.count; ++i) {
+                ImGui::PushID(i);
+                prop::row(i == 0 ? "isovalues" : "");
+                ImGui::SetNextItemWidth(MD_MAX(prop::control_width() - 2.0f * (btn + gap), 1.0f));
+                value_slider("##isovalue", &iso.values[i], signed_values ? -span : 0.0f, signed_values ? span : 10.0f);
+                ImGui::SameLine(0.0f, gap);
+                ImGui::ColorEdit4Minimal("##color", iso.colors[i].elem);
+                ImGui::SameLine(0.0f, gap);
+                if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) {
+                    remove = i;
+                }
+                ImGui::SetItemTooltip("Remove the isosurface");
+                ImGui::PopID();
+            }
+            if (remove >= 0) {
+                for (int j = remove; j < (int)iso.count - 1; ++j) {
+                    iso.colors[j] = iso.colors[j+1];
+                    iso.values[j] = iso.values[j+1];
+                }
+                iso.count -= 1;
+            }
+            prop::row(iso.count == 0 ? "isovalues" : "");
+            ImGui::BeginDisabled(iso.count >= MD_COUNTOF(iso.values));
+            if (ImGui::Button(ICON_FA_PLUS " add")) {
+                size_t idx = iso.count++;
+                iso.values[idx] = signed_values ? dvr.tf.max_val * 0.5f : 0.1f;
+                iso.colors[idx] = { 0.2f, 0.1f, 0.9f, 1.0f };
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(iso.count == 0);
+            if (ImGui::Button("clear")) {
+                iso.count = 0;
+            }
+            ImGui::EndDisabled();
+        }
+        prop::section_end();
+    }
+
+    void draw_section_clipping() {
+        if (!prop::section("Clipping", false)) return;
+        // The part of the volume drawn, as fractions of its box along each axis
+        const char* axes[3] = {"x", "y", "z"};
+        for (int k = 0; k < 3; ++k) {
+            ImGui::PushID(k);
+            prop::row(axes[k]);
+            ImGui::RangeSliderFloat("##range", &clip_volume.min.elem[k], &clip_volume.max.elem[k], 0.0f, 1.0f, "(%.2f, %.2f)");
+            ImGui::PopID();
+        }
+        prop::row("");
+        const bool clipped = clip_volume.min.x > 0 || clip_volume.min.y > 0 || clip_volume.min.z > 0 ||
+                             clip_volume.max.x < 1 || clip_volume.max.y < 1 || clip_volume.max.z < 1;
+        ImGui::BeginDisabled(!clipped);
+        if (ImGui::Button("reset")) {
+            clip_volume.min = {0, 0, 0};
+            clip_volume.max = {1, 1, 1};
+        }
+        ImGui::EndDisabled();
+        prop::section_end();
+    }
+
+    // Its keys (Dvr.*, Iso.*, Clip.*) under the prefix
+    void write_look(viamd::serialization_state_t& s, viamd::PathPrefix p) const {
+        viamd::PathPrefix d = p.sub("Dvr");
+        viamd::write_bool(s, d("Enabled"), dvr.enabled);
+        viamd::write_named(s, d("Colormap"), dvr.tf.colormap, color_scale_colormap_name);
+        viamd::write_flt(s, d("AlphaScale"), dvr.tf.alpha_scale);
+        const float range[2] = { dvr.tf.min_val, dvr.tf.max_val };
+        viamd::write_flt_vec(s, d("Range"), range, 2);
+        viamd::PathPrefix i = p.sub("Iso");
+        viamd::write_bool(s, i("Enabled"), iso.enabled);
+        viamd::write_int(s, i("Level"), (int)iso.count);
+        for (size_t k = 0; k < iso.count; ++k) {
+            viamd::PathPrefix q = i.sub("Level", (int)k);
+            viamd::write_flt(s, q("Value"), iso.values[k]);
+            viamd::write_vec4(s, q("Color"), iso.colors[k]);
+        }
+        viamd::PathPrefix c = p.sub("Clip");
+        viamd::write_vec3(s, c("Min"), clip_volume.min);
+        viamd::write_vec3(s, c("Max"), clip_volume.max);
+        viamd::write_vec4(s, c("Color"), clip_volume_color);
+    }
+
+    void read_look(viamd::Entries& e, viamd::PathPrefix p) {
+        viamd::PathPrefix d = p.sub("Dvr");
+        viamd::get(e, d("Enabled"), dvr.enabled);
+        viamd::get_named(e, d("Colormap"), dvr.tf.colormap, color_scale_colormap_index);
+        viamd::get(e, d("AlphaScale"), dvr.tf.alpha_scale);
+        float range[2];
+        if (viamd::get(e, d("Range"), range, 2)) {
+            dvr.tf.min_val = range[0];
+            dvr.tf.max_val = range[1];
+        }
+        viamd::PathPrefix i = p.sub("Iso");
+        viamd::get(e, i("Enabled"), iso.enabled);
+        int count = (int)iso.count;
+        viamd::get_count(e, i("Level"), count, (int)MD_COUNTOF(iso.values));
+        iso.count = (size_t)count;
+        for (size_t k = 0; k < iso.count; ++k) {
+            viamd::PathPrefix l = i.sub("Level", (int)k);
+            viamd::get(e, l("Value"), iso.values[k]);
+            viamd::get(e, l("Color"), iso.colors[k]);
+        }
+        viamd::PathPrefix c = p.sub("Clip");
+        viamd::get(e, c("Min"), clip_volume.min);
+        viamd::get(e, c("Max"), clip_volume.max);
+        viamd::get(e, c("Color"), clip_volume_color);
+        // Workspaces from before the two were exclusive can have both on: DVR wins, as it did by default
+        if (dvr.enabled && iso.enabled) iso.enabled = false;
+        dvr.tf.dirty = true;
+    }
+};
+
+// The edges of a box of a volume's texture space ([lo, hi] of [0, 1]^3), placed by W, in the colour, over the view
+static void box_edges(md_array(OverlayItem)* out, const md_float4x4_t& W, md_float3_t lo, md_float3_t hi, md_float4_t color, float half_px, md_allocator_i* alloc) {
+    md_float3_t c[8];
+    for (int k = 0; k < 8; ++k) {
+        const md_float3_t t = {(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z};
+        c[k] = md_float4x4_mul_float3(W, t, 1.0f);
+    }
+    // the corners differing in one axis
+    for (int k = 0; k < 8; ++k) {
+        for (int a = 1; a < 8; a <<= 1) {
+            if (k & a) continue;
+            OverlayItem it = {};
+            it.shape  = OverlayShape::Segment;
+            it.p[0]   = c[k];
+            it.p[1]   = c[k | a];
+            it.size   = half_px;
+            it.color  = convert_color(color);
+            it.pixels = true;
+            it.depth  = true;
+            md_array_push(*out, it, alloc);
+        }
+    }
+}
+
+// The grid of a volume whose texture space model puts where it is, of these dims (outermost first, as VIAL publishes
+// them): the texture's u runs along the innermost axis
+static density_volume::Grid grid_of(const md_float4x4_t& model, const uint32_t dim[3], const float* values) {
+    density_volume::Grid g;
+    md_memcpy(g.dim, dim, sizeof(g.dim));
+    g.origin = md_float3_t{model.col[3].x, model.col[3].y, model.col[3].z};
+    g.basis[0] = md_float3_mul1(md_float3_t{model.col[2].x, model.col[2].y, model.col[2].z}, 1.0f / (float)MD_MAX(dim[0], 1u));
+    g.basis[1] = md_float3_mul1(md_float3_t{model.col[1].x, model.col[1].y, model.col[1].z}, 1.0f / (float)MD_MAX(dim[1], 1u));
+    g.basis[2] = md_float3_mul1(md_float3_t{model.col[0].x, model.col[0].y, model.col[0].z}, 1.0f / (float)MD_MAX(dim[2], 1u));
+    g.values = values;
+    return g;
+}
+
+// The texture space of a grid: the inverse of grid_of
+static md_float4x4_t model_of(const density_volume::Grid& g) {
+    md_float4x4_t M = md_float4x4_ident();
+    M.col[0] = md_float4_from_float3(md_float3_mul1(g.basis[2], (float)g.dim[2]), 0.0f);
+    M.col[1] = md_float4_from_float3(md_float3_mul1(g.basis[1], (float)g.dim[1]), 0.0f);
+    M.col[2] = md_float4_from_float3(md_float3_mul1(g.basis[0], (float)g.dim[0]), 0.0f);
+    M.col[3] = md_float4_from_float3(g.origin, 1.0f);
+    return M;
+}
+
+// A dataset of the window: a volume of the script, how it is drawn, its reference structures and their
+// representations, and where it is placed in the window's space: its base transform, which puts its own frame (its
+// reference structure's, for an sdf) there, the identity by default, or what superimposes it on another dataset.
+struct DensityDataset : DensityLook {
+    uint32_t id = 0;
+    bool     visible = true;
+    md_float4x4_t base = md_float4x4_ident();
+
+    // The volume property shown, by path; empty for none. Of an array of volumes, one of them: v[member + 1].
+    SeriesKey volume_key = {};
+    uint32_t  volume_member = 0;
+
+    // The volume on the GPU (gpu_volume.h), and where it was put when it was written: base * model_mat
+    uint32_t      volume_gpu = 0;
+    md_float4x4_t volume_model = {};
+    md_float4x4_t volume_model_own = {};    // ... and its model_mat then, which the texels were written for
 
     md_float3_t voxel_spacing = {1.0f, 1.0f, 1.0f};
     // v2's volumes are absolute densities: shown divided by the bulk density, where the script gives one, they read
@@ -150,27 +391,31 @@ struct DensityDataset {
     bool relative_to_bulk = false;
     double volume_bulk = NAN;
 
-    // Compared with a volume from a cube file: another run's, or another system's, such as a mutant's against its wild
-    // type's (density_volume_core.h). Its reference structure is placed on this one's by what the two have in common,
-    // and it is sampled at this volume's voxels.
-    enum CompareShow { CompareShow_This = 0, CompareShow_Difference, CompareShow_Other };
+    // Where its volume comes from: a volume property of the script, or a cube file (as viamd exports one, or any cube),
+    // another run's or another system's. A cube's atoms are a system of their own, which it is superimposed by; they
+    // are not drawn (the view draws the loaded system's molecule alone).
+    enum Source { Source_Script = 0, Source_Cube };
+    int source = Source_Script;
     struct {
         char    path[1024] = "";
         bool    load = false;                 // path to be read
         density_volume::Cube cube = {};
         bool    loaded = false;
-        uint64_t generation = 0;              // of the cube: another read
-        int     show = CompareShow_This;
-        // Placed and sampled for what is shown, keyed by it (compare_key)
-        uint64_t key = 0;
-        bool    placed = false;
-        bool    same_frame = false;           // Placed as it is: neither has a structure to place it by
-        density_volume::Alignment al = {};
-        double  covered = 0;
-        float*  sampled = nullptr;            // the other at this volume's voxels
-        size_t  sampled_count = 0;
+        uint64_t generation = 0;              // of what was read: another read
+        md_allocator_i* arena = nullptr;      // of its atoms' system
+        md_system_t sys = {};
+        md_system_state_t state = {};
+        bool    has_sys = false;
         char    err[256] = "";
-    } cmp;
+    } cube;
+    uint64_t seen_generation = 0;
+    int      seen_source = -1;
+
+    // The volume as resolved in the last update, for a comparison to read in the same one: its grid in its own frame
+    // (no values: none), its bulk density (NaN: none) and a version that changes with any of it
+    density_volume::Grid host = {};
+    double   host_bulk = NAN;
+    uint64_t host_version = 0;
 
     bool show_reference_structures = true;
     bool show_reference_ensemble = false;
@@ -225,7 +470,7 @@ struct DensityDataset {
 
     ApplicationState* app = nullptr;
 
-    bool selected() const { return volume_key.path[0] != '\0'; }
+    bool selected() const { return source == Source_Cube ? cube.path[0] != '\0' : volume_key.path[0] != '\0'; }
 
     // Its texture space in the window's space
     md_float4x4_t world_model() const { return base * model_mat; }
@@ -796,8 +1041,6 @@ struct DensityDataset {
 
     // ## Workspace: which volume is shown, and how
 
-    static constexpr const char* const compare_show_names[] = { "This", "Difference", "Other" };
-
     // Its settings by path (serialization_utils.h): [DensityVolumeDataset], or [DensityVolume] of a workspace from
     // before there were datasets, whose keys these are
     void write_settings(viamd::serialization_state_t& s) {
@@ -812,33 +1055,9 @@ struct DensityDataset {
         }
         viamd::write_bool(s, p("Visible"), visible);
         viamd::write_flt_vec(s, p("Base"), base.elem[0], 16);
-        viamd::PathPrefix d = p.sub("Dvr");
-        viamd::write_bool(s, d("Enabled"), dvr.enabled);
-        viamd::write_named(s, d("Colormap"), dvr.tf.colormap, color_scale_colormap_name);
-        viamd::write_flt(s, d("AlphaScale"), dvr.tf.alpha_scale);
-        const float range[2] = { dvr.tf.min_val, dvr.tf.max_val };
-        viamd::write_flt_vec(s, d("Range"), range, 2);
-
-        viamd::PathPrefix i = p.sub("Iso");
-        viamd::write_bool(s, i("Enabled"), iso.enabled);
-        viamd::write_int(s, i("Level"), (int)iso.count);
-        for (size_t k = 0; k < iso.count; ++k) {
-            viamd::PathPrefix q = i.sub("Level", (int)k);
-            viamd::write_flt(s, q("Value"), iso.values[k]);
-            viamd::write_vec4(s, q("Color"), iso.colors[k]);
-        }
-        viamd::PathPrefix c = p.sub("Clip");
-        viamd::write_vec3(s, c("Min"), clip_volume.min);
-        viamd::write_vec3(s, c("Max"), clip_volume.max);
-        viamd::write_vec4(s, c("Color"), clip_volume_color);
-
+        write_look(s, p);
         viamd::write_bool(s, p("RelativeToBulk"), relative_to_bulk);
-        // The volume compared with, when there is one
-        if (cmp.path[0] != '\0') {
-            viamd::PathPrefix q = p.sub("Compare");
-            viamd::write_str(s, q("File"), md_str_from_cstr(cmp.path));
-            viamd::write_enum(s, q("Show"), cmp.show, viamd::enum_names(compare_show_names));
-        }
+        if (source == Source_Cube) viamd::write_str(s, p("CubeFile"), md_str_from_cstr(cube.path));
         viamd::write_bool(s, p("ShowVolume"), show_volume);
         viamd::write_bool(s, p("ShowReferenceStructures"), show_reference_structures);
         viamd::write_bool(s, p("ShowReferenceEnsemble"), show_reference_ensemble);
@@ -866,34 +1085,12 @@ struct DensityDataset {
         viamd::get(e, p("Visible"), visible);
         float b[16];
         if (viamd::get(e, p("Base"), b, 16)) md_memcpy(base.elem, b, sizeof(b));
-        viamd::PathPrefix d = p.sub("Dvr");
-        viamd::get(e, d("Enabled"), dvr.enabled);
-        viamd::get_named(e, d("Colormap"), dvr.tf.colormap, color_scale_colormap_index);
-        viamd::get(e, d("AlphaScale"), dvr.tf.alpha_scale);
-        float range[2];
-        if (viamd::get(e, d("Range"), range, 2)) {
-            dvr.tf.min_val = range[0];
-            dvr.tf.max_val = range[1];
-        }
-        viamd::PathPrefix i = p.sub("Iso");
-        viamd::get(e, i("Enabled"), iso.enabled);
-        int count = (int)iso.count;
-        viamd::get_count(e, i("Level"), count, (int)MD_COUNTOF(iso.values));
-        iso.count = (size_t)count;
-        for (size_t k = 0; k < iso.count; ++k) {
-            viamd::PathPrefix l = i.sub("Level", (int)k);
-            viamd::get(e, l("Value"), iso.values[k]);
-            viamd::get(e, l("Color"), iso.colors[k]);
-        }
-        viamd::PathPrefix c = p.sub("Clip");
-        viamd::get(e, c("Min"), clip_volume.min);
-        viamd::get(e, c("Max"), clip_volume.max);
-        viamd::get(e, c("Color"), clip_volume_color);
-
+        read_look(e, p);
         viamd::get(e, p("RelativeToBulk"), relative_to_bulk);
-        viamd::PathPrefix m = p.sub("Compare");
-        if (viamd::get(e, m("File"), cmp.path, sizeof(cmp.path))) cmp.load = true;
-        viamd::get_enum(e, m("Show"), cmp.show, viamd::enum_names(compare_show_names));
+        if (viamd::get(e, p("CubeFile"), cube.path, sizeof(cube.path))) {
+            source = Source_Cube;
+            cube.load = true;
+        }
         viamd::get(e, p("ShowVolume"), show_volume);
         viamd::get(e, p("ShowReferenceStructures"), show_reference_structures);
         viamd::get(e, p("ShowReferenceEnsemble"), show_reference_ensemble);
@@ -901,10 +1098,7 @@ struct DensityDataset {
         int rep_count = 0;
         if (viamd::get(e, p("RepresentationCount"), rep_count)) workspace_rep_count = MD_MAX(rep_count, 0);
 
-        // Workspaces from before the two were exclusive can have both on: DVR wins, as it did by default
-        if (dvr.enabled && iso.enabled) iso.enabled = false;
         ensemble_fade = MD_CLAMP(ensemble_fade, 0.0f, 1.0f);
-        dvr.tf.dirty = true;
         dirty_rep = true;
         dirty_vol = true;
     }
@@ -1025,7 +1219,7 @@ struct DensityDataset {
         clear_structures();
         md_array_free(structures, md_get_heap_allocator());
         md_array_free(structure_mats, md_get_heap_allocator());
-        compare_clear();
+        cube_clear();
     }
 
     void update(ApplicationState* state, bool frame_changed_in, bool program_changed) {
@@ -1033,20 +1227,16 @@ struct DensityDataset {
         md_temp_scope_t temp_scope = md_temp_begin_in(temp_arena);
         MD_DEFER { md_temp_end(temp_scope); };
 
-        if (dvr.tf.dirty) {
-            dvr.tf.dirty = false;
-            // The colour map's colours, and an opacity rising with the value to a third (that of a slab 1/150 of the
-            // box thick), scaled
-            for (int i = 0; i < PANEL_TRANSFER_RES; ++i) {
-                const float t = (float)i / (float)(PANEL_TRANSFER_RES - 1);
-                ImVec4 c = ImPlot::SampleColormap(t, dvr.tf.colormap);
-                c.w = MD_CLAMP(MD_MIN(160.0f * t * t, 0.341176f) * dvr.tf.alpha_scale, 0.0f, 1.0f);
-                dvr.tf.lut[i] = ImGui::ColorConvertFloat4ToU32(c);
-            }
+        update_transfer();
+
+        if (cube.load) {
+            cube.load = false;
+            cube_read();
         }
+        const bool from_cube = source == Source_Cube;
 
         // Resolved by path every frame: the evaluation's table is rebuilt when the script recompiles
-        const bool selected = volume_key.path[0] != '\0';
+        const bool selected = !from_cube && volume_key.path[0] != '\0';
         SeriesVolumeView vol_view = {};
         const bool resolved = selected && series_resolve_volume(&vol_view, state, volume_key, volume_member);
         if (resolved) {
@@ -1054,17 +1244,24 @@ struct DensityDataset {
             volume_member = vol_view.member;
         }
 
-        const float* vol_data = resolved ? vol_view.data : NULL;
-        const uint32_t* vol_dim = vol_view.dim;
+        const float* vol_data = from_cube ? (cube.loaded ? cube.cube.values : NULL) : resolved ? vol_view.data : NULL;
+        const uint32_t* vol_dim = from_cube ? cube.cube.grid.dim : vol_view.dim;
         volume_state = resolved ? vol_view.state : SeriesState{};
         volume_count = resolved ? vol_view.count : 0;
         md_str_copy_to_char_buf(volume_label, sizeof(volume_label), md_str_from_cstr(vol_view.label));
         const script::Ref vis_ref = vol_view.vis_ref;
-        const uint64_t data_version = vol_view.version;
+        const uint64_t data_version = from_cube ? cube.generation : vol_view.version;
+
+        // Another source, or another cube read: another volume
+        if (seen_source != source || (from_cube && seen_generation != cube.generation)) {
+            seen_source = source;
+            seen_generation = cube.generation;
+            seen_any = false;
+        }
 
         if (!seen_any || !series_key_equal(seen_key, volume_key)) {
             // Another volume, or the first: looked at whole when its extent is known, wherever the view was
-            if (selected) wants_view = true;
+            if (selected || (from_cube && cube.loaded)) wants_view = true;
             seen_any = true;
             seen_key = volume_key;
             has_extent = false;
@@ -1092,7 +1289,17 @@ struct DensityDataset {
         const bool frame_changed = frame_changed_in;
         if (frame_changed) dirty_rep = true;
 
-        if (dirty_rep) {
+        if (from_cube) {
+            // Its voxels where its file has them; no structures of the system
+            dirty_rep = false;
+            if (vol_data) {
+                model_mat = model_of(cube.cube.grid);
+                const md_float3_t* b = cube.cube.grid.basis;
+                voxel_spacing = md_float3_t{md_float3_length(b[2]), md_float3_length(b[1]), md_float3_length(b[0])};
+                has_extent = true;
+            }
+            if (structure_count > 0 || md_array_size(structures) > 0) clear_structures();
+        } else if (dirty_rep) {
             if (vol_data && !script::ref_empty(vis_ref)) {
                 dirty_rep = false;
                 bool result = false;
@@ -1154,19 +1361,24 @@ struct DensityDataset {
 
         update_reps(state, frame_changed);
 
-        volume_bulk = resolved ? vol_view.bulk : NAN;
-        if (cmp.load) {
-            cmp.load = false;
-            compare_read();
+        volume_bulk = from_cube ? (cube.cube.bulk > 0.0 ? cube.cube.bulk : NAN) : resolved ? vol_view.bulk : NAN;
+
+        // What a comparison reads of it
+        if (vol_data && has_extent) {
+            host = grid_of(model_mat, vol_dim, vol_data);
+            host_bulk = volume_bulk;
+            uint64_t h = md_hash64(&data_version, sizeof(data_version), (uint64_t)source + 1);
+            h = md_hash64(&volume_key, sizeof(volume_key), h);
+            h = md_hash64(&volume_member, sizeof(volume_member), h);
+            h = md_hash64(&model_mat, sizeof(model_mat), h);
+            h = md_hash64(vol_dim, 3 * sizeof(uint32_t), h);
+            host_version = h ? h : 1;
+        } else {
+            host = {};
+            host_bulk = NAN;
+            host_version = 0;
         }
-        if (cmp.loaded && vol_data) {
-            const uint64_t key = compare_key(state, vol_view);
-            if (key != cmp.key) {
-                cmp.key = key;
-                compare_place(state, vol_view, temp_arena);
-                dirty_vol = true;
-            }
-        }
+
         // Put elsewhere: its texels written again when its voxels moved within its own frame (model_mat), only moved
         // when its base moved it (as the base changes while it is dragged)
         const md_float4x4_t world = world_model();
@@ -1183,22 +1395,12 @@ struct DensityDataset {
                 // Its innermost axis is the texture's width
                 const int dim[3] = { (int)vol_dim[2], (int)vol_dim[1], (int)vol_dim[0] };
                 const size_t n = (size_t)dim[0] * dim[1] * dim[2];
-                const bool compared = cmp.placed && cmp.show != CompareShow_This && cmp.sampled_count == n;
-                // Relative to bulk: each by its own bulk density; the other's from its file, which has it when viamd
-                // wrote it. Without it, both as they are.
-                const bool rel = relative_to_bulk && volume_bulk > 0.0 && (!compared || cmp.cube.bulk > 0.0);
-                const float s_this  = rel ? (float)(1.0 / volume_bulk) : 1.0f;
-                const float s_other = rel && compared ? (float)(1.0 / cmp.cube.bulk) : 1.0f;
+                // Relative to bulk: divided by its bulk density
+                const float s_this = relative_to_bulk && volume_bulk > 0.0 ? (float)(1.0 / volume_bulk) : 1.0f;
                 const float* data = vol_data;
-                if (compared || s_this != 1.0f) {
+                if (s_this != 1.0f) {
                     float* out = (float*)md_alloc(temp_arena, n * sizeof(float));
-                    if (!compared) {
-                        for (size_t i = 0; i < n; ++i) out[i] = vol_data[i] * s_this;
-                    } else if (cmp.show == CompareShow_Difference) {
-                        for (size_t i = 0; i < n; ++i) out[i] = vol_data[i] * s_this - cmp.sampled[i] * s_other;
-                    } else {
-                        for (size_t i = 0; i < n; ++i) out[i] = cmp.sampled[i] * s_other;
-                    }
+                    for (size_t i = 0; i < n; ++i) out[i] = vol_data[i] * s_this;
                     data = out;
                 }
                 volume_model = world;
@@ -1212,149 +1414,70 @@ struct DensityDataset {
         }
     }
 
-    // ## Comparing
+    // ## A cube file as the source
 
-    void compare_clear() {
-        density_volume::cube_free(&cmp.cube);
-        if (cmp.sampled) md_free(md_get_heap_allocator(), cmp.sampled, cmp.sampled_count * sizeof(float));
-        const int show = cmp.show;
-        cmp = {};
-        cmp.show = show;
+    void cube_clear() {
+        density_volume::cube_free(&cube.cube);
+        if (cube.arena) md_arena_allocator_destroy(cube.arena);
+        cube.arena = nullptr;
+        cube.sys = {};
+        cube.state = {};
+        cube.has_sys = false;
+        cube.loaded = false;
+        cube.err[0] = '\0';
         dirty_vol = true;
     }
 
-    void compare_read() {
-        char path[sizeof(cmp.path)];
-        md_memcpy(path, cmp.path, sizeof(path));
-        compare_clear();
-        md_memcpy(cmp.path, path, sizeof(path));
-        if (!path[0]) return;
-        cmp.loaded = density_volume::cube_read(&cmp.cube, md_str_from_cstr(path), md_get_heap_allocator(), cmp.err, sizeof(cmp.err));
-        cmp.generation += 1;
-        cmp.key = 0;
+    void cube_read() {
+        cube_clear();
+        cube.generation += 1;
+        if (!cube.path[0]) return;
+        cube.loaded = density_volume::cube_read(&cube.cube, md_str_from_cstr(cube.path), md_get_heap_allocator(), cube.err, sizeof(cube.err));
+        if (cube.loaded && cube.cube.num_atoms > 0) {
+            cube.arena = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+            cube.sys = {.alloc = cube.arena};
+            cube.state = {.alloc = cube.arena};
+            cube.has_sys = density_volume::cube_system(&cube.sys, &cube.state, cube.cube);
+        }
     }
 
-    // What placing and sampling the other depends on: this volume (which, its data, its grid) and the cube
-    uint64_t compare_key(const ApplicationState* state, const SeriesVolumeView& v) {
-        uint64_t h = md_hash64(&volume_key, sizeof(volume_key), cmp.generation + 1);
-        h = md_hash64(&v.member, sizeof(v.member), h);
-        h = md_hash64(&v.version, sizeof(v.version), h);
-        h = md_hash64(v.dim, sizeof(v.dim), h);
-        h = md_hash64(&v.origin, sizeof(v.origin), h);
-        h = md_hash64(v.basis, sizeof(v.basis), h);
-        const uint64_t fp = script::fingerprint(state->script.eval_ir);
-        h = md_hash64(&fp, sizeof(fp), h);
-        return h ? h : 1;
-    }
-
-    // The other placed on this volume by the two reference structures, this one's at frame 0 as the volume is made,
-    // and sampled at this volume's voxels
-    void compare_place(ApplicationState* state, const SeriesVolumeView& v, md_allocator_i* temp) {
-        cmp.placed = false;
-        cmp.same_frame = false;
-        cmp.err[0] = 0;
-        if (!v.placed) {
-            snprintf(cmp.err, sizeof(cmp.err), "only VIAL's volumes say where their voxels are");
-            return;
-        }
-        // This volume's first structure where the volume is made: frame 0, in the volume's frame
-        md_system_state_t st0 = {.alloc = temp};
-        md_system_state_init(&st0, state->mold.sys.atom.count);
-        md_array(int32_t) atoms = nullptr;
-        md_float3_t* xyz = nullptr;
-        if (script::valid(state->script.eval_ir) && extract_frame(state, 0, &st0)) {
-            script::Drawing vis = {};
-            script::drawing_init(&vis, temp);
-            script::DrawCtx ctx = {
-                .prog = state->script.eval_ir,
-                .sys = &state->mold.sys,
-                .state = &st0,
-                .eval = state->script.eval,
-                .run = md_str_from_cstr(state->mold.run),
-            };
-            if (script::draw_ref(&vis, v.vis_ref, (int)v.member, ctx, script::DRAW_SDF) && md_array_size(vis.sdf.structures) > 0 &&
-                md_array_size(vis.sdf.matrices) > 0) {
-                const md_float4x4_t M = vis.sdf.matrices[0];
-                xyz = (md_float3_t*)md_alloc(temp, st0.num_atoms * sizeof(md_float3_t));
-                md_memcpy(xyz, st0.xyz, st0.num_atoms * sizeof(md_float3_t));
-                md_bitset_iter_t it = md_bitset_iter(vis.sdf.structures[0]);
-                while (md_bitset_iter_next(&it)) {
-                    md_array_push(atoms, (int32_t)it.idx, temp);
-                    xyz[it.idx] = md_float4x4_mul_float3(M, xyz[it.idx], 1.0f);
-                }
-            }
-        }
-        if (md_array_size(atoms) == 0 && cmp.cube.num_atoms == 0) {
-            // Two densities of the run's frame (density()): as they are
-            cmp.al = density_volume::Alignment{};
-            cmp.same_frame = true;
-        } else if (!density_volume::align(&cmp.al, &state->mold.sys, atoms, md_array_size(atoms), xyz, cmp.cube, temp, cmp.err, sizeof(cmp.err))) {
-            return;
-        }
-        const size_t n = (size_t)v.dim[0] * v.dim[1] * v.dim[2];
-        if (cmp.sampled_count != n) {
-            if (cmp.sampled) md_free(md_get_heap_allocator(), cmp.sampled, cmp.sampled_count * sizeof(float));
-            cmp.sampled = (float*)md_alloc(md_get_heap_allocator(), n * sizeof(float));
-            cmp.sampled_count = n;
-        }
-        density_volume::Grid to;
-        md_memcpy(to.dim, v.dim, sizeof(to.dim));
-        to.origin = v.origin;
-        md_memcpy(to.basis, v.basis, sizeof(to.basis));
-        cmp.covered = density_volume::resample(cmp.sampled, to, cmp.cube.grid, cmp.al);
-        cmp.placed = true;
-    }
-
-    void draw_section_compare(ApplicationState* state) {
-        if (!prop::section("Compare")) return;
-        prop::row("with", "A volume exported from another run or system (File > Export > Gaussian Cube): placed on this one by what their reference structures have in common");
-        {
-            const md_str_t name = cmp.path[0] ? md_str_from_cstr(cmp.path) : md_str_t{};
-            const char* base = cmp.path;
-            for (const char* c = cmp.path; *c; ++c) if (*c == '/' || *c == '\\') base = c + 1;
-            const float w = prop::control_width();
-            const float bw = ImGui::GetFrameHeight();
-            if (ImGui::Button(name.len ? base : "Open a cube file...", ImVec2(cmp.path[0] ? w - bw - ImGui::GetStyle().ItemSpacing.x : w, 0))) {
-                char buf[sizeof(cmp.path)] = "";
-                if (application::file_dialog(buf, sizeof(buf), application::FileDialogFlag_Open, MD_STR_LIT("cube"))) {
-                    md_memcpy(cmp.path, buf, sizeof(buf));
-                    cmp.load = true;
-                }
-            }
-            if (cmp.path[0]) {
-                ImGui::SetItemTooltip("%s", cmp.path);
-                ImGui::SameLine();
-                if (ImGui::Button("x##compare_clear", ImVec2(bw, 0))) {
-                    compare_clear();
-                }
-                ImGui::SetItemTooltip("Compare with nothing");
-            }
-        }
-        if (cmp.loaded) {
-            const char* modes[] = {"this", "this \xE2\x88\x92 other", "other"};
-            prop::row("show", "This volume, the difference, or the other sampled at this one's voxels; set a colormap and range around 0 for the difference");
-            if (ImGui::Combo("##compare_show", &cmp.show, modes, IM_ARRAYSIZE(modes))) dirty_vol = true;
-            if (cmp.placed) {
-                if (cmp.same_frame) {
-                    prop::hint("Neither has a structure: placed as it is, in the same frame");
-                } else {
-                    prop::hint("Placed by %zu of %zu heavy atoms (the other has %zu), %.2f \xC3\x85 apart%s; covers %.0f%% of this volume",
-                               cmp.al.matched, cmp.al.this_heavy, cmp.al.other_heavy, cmp.al.rmsd,
-                               cmp.al.incomplete ? ", the search gave up" : "", 100.0 * cmp.covered);
-                }
-                if (relative_to_bulk && volume_bulk > 0.0 && cmp.show != CompareShow_This && !(cmp.cube.bulk > 0.0)) {
-                    prop::hint("The other's file has no bulk density: both are shown as they are");
-                }
-            }
-        }
-        if (cmp.err[0]) {
-            prop::hint("%s", cmp.err);
-        }
-        (void)state;
-        prop::section_end();
+    // The file's name, without its directory
+    const char* cube_name() const {
+        const char* base = cube.path;
+        for (const char* c = cube.path; *c; ++c) if (*c == '/' || *c == '\\') base = c + 1;
+        return base;
     }
 
     // ## Settings
+
+    void draw_cube_source() {
+        prop::row("file");
+        const float w = prop::control_width();
+        const float bw = ImGui::GetFrameHeight();
+        if (ImGui::Button(cube.path[0] ? cube_name() : "Open a cube file...", ImVec2(cube.path[0] ? w - bw - ImGui::GetStyle().ItemSpacing.x : w, 0))) {
+            char buf[sizeof(cube.path)] = "";
+            if (application::file_dialog(buf, sizeof(buf), application::FileDialogFlag_Open, MD_STR_LIT("cube"))) {
+                md_memcpy(cube.path, buf, sizeof(buf));
+                cube.load = true;
+            }
+        }
+        if (cube.path[0]) {
+            ImGui::SetItemTooltip("%s", cube.path);
+            ImGui::SameLine();
+            if (ImGui::Button(ICON_FA_ROTATE_RIGHT "##reload", ImVec2(bw, 0))) cube.load = true;
+            ImGui::SetItemTooltip("Read the file again");
+        }
+        if (cube.loaded) {
+            const uint32_t* d = cube.cube.grid.dim;
+            prop::hint("%u x %u x %u voxels, %zu atoms%s", d[0], d[1], d[2], cube.cube.num_atoms,
+                       cube.cube.num_atoms ? " (not drawn: superimposed by)" : "");
+        }
+        if (volume_bulk > 0.0) {
+            prop::row("relative to bulk", "The density divided by its bulk density, as its file gives it: 1 is bulk");
+            if (ImGui::Checkbox("##relative_to_bulk", &relative_to_bulk)) dirty_vol = true;
+        }
+        if (cube.err[0]) prop::hint("%s", cube.err);
+    }
 
     // The volume properties of the script, one to pick: picking one replaces the other, picking it again hides it
     void draw_volume_choices(ApplicationState* state) {
@@ -1370,12 +1493,14 @@ struct DensityDataset {
                     const size_t len = strnlen(label, sizeof(label));
                     snprintf(label + len, sizeof(label) - len, " \xC2\xB7 %u volumes", count);
                 }
-                const bool is_selected = series_key_equal(key, volume_key);
+                const bool is_selected = source == Source_Script && series_key_equal(key, volume_key);
                 ImGui::PushID((int)period);
                 ImPlot::ItemIcon(series_default_color(state, key)); ImGui::SameLine();
                 if (ImGui::Selectable(label, is_selected)) {
+                    // Of the script: the source it is now
                     volume_key = is_selected ? SeriesKey{} : key;
                     volume_member = 0;
+                    source = Source_Script;
                 }
                 if (ImGui::IsItemHovered()) {
                     const md_str_t ident = series_script_ident(key);
@@ -1416,6 +1541,17 @@ struct DensityDataset {
 
     void draw_section_volume(ApplicationState* state) {
         if (!prop::section("Source")) return;
+        const char* sources[] = {"Script property", "Cube file"};
+        prop::row("from", "A volume property of the script, or a cube file: another run's or another system's (File > Export > Gaussian Cube)");
+        if (ImGui::Combo("##source", &source, sources, IM_ARRAYSIZE(sources))) {
+            dirty_vol = true;
+            dirty_rep = true;
+        }
+        if (source == Source_Cube) {
+            draw_cube_source();
+            prop::section_end();
+            return;
+        }
         char preview[96] = "none";
         if (volume_key.path[0] != '\0') {
             series_label(preview, sizeof(preview), state, volume_key);
@@ -1438,109 +1574,6 @@ struct DensityDataset {
             series_state_describe(tip, sizeof(tip), volume_state);
             if (tip[0]) prop::hint("%s", tip);
         }
-        prop::section_end();
-    }
-
-    void draw_section_rendering() {
-        if (!prop::section("Rendering")) return;
-        // One or the other (or neither): the two are separate renderers and never mixed
-        const char* modes[] = {"Off", "Direct volume rendering", "Isosurfaces"};
-        int mode = dvr.enabled ? 1 : iso.enabled ? 2 : 0;
-        prop::row("mode");
-        if (ImGui::Combo("##mode", &mode, modes, IM_ARRAYSIZE(modes))) {
-            dvr.enabled = mode == 1;
-            iso.enabled = mode == 2;
-        }
-        if (dvr.enabled) {
-            prop::row("colormap");
-            const ImVec2 size = {prop::control_width(), ImGui::GetFrameHeight()};
-            if (ImPlot::ColormapButton(ImPlot::GetColormapName(dvr.tf.colormap), size, dvr.tf.colormap)) {
-                ImGui::OpenPopup("Colormap Selector");
-            }
-            if (ImGui::BeginPopup("Colormap Selector")) {
-                for (int map = 4; map < ImPlot::GetColormapCount(); ++map) {
-                    if (ImPlot::ColormapButton(ImPlot::GetColormapName(map), size, map)) {
-                        dvr.tf.colormap = map;
-                        dvr.tf.dirty = true;
-                        ImGui::CloseCurrentPopup();
-                    }
-                }
-                ImGui::EndPopup();
-            }
-            prop::row("opacity", "Scale of the opacity of the transfer function");
-            if (ImGui::SliderFloat("##alpha_scale", &dvr.tf.alpha_scale, 0.001f, 10.f, "%.3f", ImGuiSliderFlags_Logarithmic)) {
-                dvr.tf.dirty = true;
-            }
-            const float tf_min = 0.0f;
-            const float tf_max = 1000.0f;
-            prop::row("min value", "The value at the start of the colormap");
-            ImGui::SliderFloat("##tf_min", &dvr.tf.min_val, tf_min, dvr.tf.max_val, "%.3f", ImGuiSliderFlags_Logarithmic);
-            prop::row("max value", "The value at the end of the colormap");
-            ImGui::SliderFloat("##tf_max", &dvr.tf.max_val, dvr.tf.min_val, tf_max, "%.3f", ImGuiSliderFlags_Logarithmic);
-        }
-        if (iso.enabled) {
-            // Each isosurface: its value and colour
-            const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-            const float btn = ImGui::GetFrameHeight();
-            int remove = -1;
-            for (int i = 0; i < (int)iso.count; ++i) {
-                ImGui::PushID(i);
-                prop::row(i == 0 ? "isovalues" : "");
-                ImGui::SetNextItemWidth(MD_MAX(prop::control_width() - 2.0f * (btn + gap), 1.0f));
-                ImGui::SliderFloat("##isovalue", &iso.values[i], 0.0f, 10.f, "%.3f", ImGuiSliderFlags_Logarithmic);
-                ImGui::SameLine(0.0f, gap);
-                ImGui::ColorEdit4Minimal("##color", iso.colors[i].elem);
-                ImGui::SameLine(0.0f, gap);
-                if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) {
-                    remove = i;
-                }
-                ImGui::SetItemTooltip("Remove the isosurface");
-                ImGui::PopID();
-            }
-            if (remove >= 0) {
-                for (int j = remove; j < (int)iso.count - 1; ++j) {
-                    iso.colors[j] = iso.colors[j+1];
-                    iso.values[j] = iso.values[j+1];
-                }
-                iso.count -= 1;
-            }
-            prop::row(iso.count == 0 ? "isovalues" : "");
-            ImGui::BeginDisabled(iso.count >= MD_COUNTOF(iso.values));
-            if (ImGui::Button(ICON_FA_PLUS " add")) {
-                size_t idx = iso.count++;
-                iso.values[idx] = 0.1f;
-                iso.colors[idx] = { 0.2f, 0.1f, 0.9f, 1.0f };
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            ImGui::BeginDisabled(iso.count == 0);
-            if (ImGui::Button("clear")) {
-                iso.count = 0;
-            }
-            ImGui::EndDisabled();
-        }
-        prop::section_end();
-    }
-
-    void draw_section_clipping() {
-        if (!prop::section("Clipping", false)) return;
-        // The part of the volume drawn, as fractions of its box along each axis
-        const char* axes[3] = {"x", "y", "z"};
-        for (int k = 0; k < 3; ++k) {
-            ImGui::PushID(k);
-            prop::row(axes[k]);
-            ImGui::RangeSliderFloat("##range", &clip_volume.min.elem[k], &clip_volume.max.elem[k], 0.0f, 1.0f, "(%.2f, %.2f)");
-            ImGui::PopID();
-        }
-        prop::row("");
-        const bool clipped = clip_volume.min.x > 0 || clip_volume.min.y > 0 || clip_volume.min.z > 0 ||
-                             clip_volume.max.x < 1 || clip_volume.max.y < 1 || clip_volume.max.z < 1;
-        ImGui::BeginDisabled(!clipped);
-        if (ImGui::Button("reset")) {
-            clip_volume.min = {0, 0, 0};
-            clip_volume.max = {1, 1, 1};
-        }
-        ImGui::EndDisabled();
         prop::section_end();
     }
 
@@ -1836,28 +1869,35 @@ struct DensityDataset {
 
     // The edges of a box of the volume's texture space, in the colour, over the view, where its base puts it
     void box_edges(md_array(OverlayItem)* out, md_float3_t lo, md_float3_t hi, md_float4_t color, float half_px, md_allocator_i* alloc) const {
-        md_float3_t c[8];
-        for (int k = 0; k < 8; ++k) {
-            const md_float3_t t = {(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z};
-            c[k] = md_float4x4_mul_float3(world_model(), t, 1.0f);
-        }
-        // the corners differing in one axis
-        for (int k = 0; k < 8; ++k) {
-            for (int a = 1; a < 8; a <<= 1) {
-                if (k & a) continue;
-                OverlayItem it = {};
-                it.shape  = OverlayShape::Segment;
-                it.p[0]   = c[k];
-                it.p[1]   = c[k | a];
-                it.size   = half_px;
-                it.color  = convert_color(color);
-                it.pixels = true;
-                it.depth  = true;
-                md_array_push(*out, it, alloc);
-            }
-        }
+        ::box_edges(out, world_model(), lo, hi, color, half_px, alloc);
     }
 
+};
+
+// A comparison of two datasets: A - B on A's grid, where A is. B is sampled at A's voxels where the two datasets'
+// placements put it (superimposing B onto A first is what makes the two comparable), 0 where it does not reach.
+struct DensityComparison : DensityLook {
+    uint32_t id = 0;
+    bool     visible = true;
+    uint32_t a = 0, b = 0;              // The datasets, by id
+    // Each divided by its own bulk density, where both have one: how many times bulk, A's less B's
+    bool     relative_to_bulk = false;
+
+    // The difference on the GPU, where it was put (A's base * A's model), and what it was made of
+    uint32_t      volume_gpu = 0;
+    md_float4x4_t volume_model = {};
+    uint64_t      key = 0;
+    bool          has_extent = false;
+    double        covered = 0;          // Of A's voxels, the fraction B reaches
+    bool          auto_range = true;    // The colormap's range set from the first difference made, about 0
+    char          msg[192] = "";
+
+    DensityComparison() {
+        signed_values = true;
+        dvr.tf.colormap = ImPlotColormap_RdBu;
+        dvr.tf.min_val = -1.0f;
+        dvr.tf.max_val = 1.0f;
+    }
 };
 
 struct DensityVolume : viamd::EventHandler {
@@ -1869,6 +1909,9 @@ struct DensityVolume : viamd::EventHandler {
 
     // The datasets, in the order they are listed, at most DENSITY_VOLUME_MAX_DATASETS; the one whose settings are shown
     md_array(DensityDataset) datasets = nullptr;
+    // The comparisons of two of them, listed after them
+    md_array(DensityComparison) comparisons = nullptr;
+    uint32_t next_comparison_id = 1;
     uint32_t selected = 0;
     uint32_t next_dataset_id = 1;
 
@@ -1919,6 +1962,10 @@ struct DensityVolume : viamd::EventHandler {
 
     void remove_dataset(size_t idx) {
         MD_ASSERT(idx < md_array_size(datasets));
+        for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+            if (comparisons[i].a == datasets[idx].id) comparisons[i].a = 0;
+            if (comparisons[i].b == datasets[idx].id) comparisons[i].b = 0;
+        }
         datasets[idx].free_all();
         for (size_t i = idx; i + 1 < md_array_size(datasets); ++i) datasets[i] = datasets[i + 1];
         md_array_pop(datasets);
@@ -1926,7 +1973,106 @@ struct DensityVolume : viamd::EventHandler {
         view_pending = true;
     }
 
+    DensityDataset* find_dataset(uint32_t did) {
+        for (size_t i = 0; i < md_array_size(datasets); ++i) if (datasets[i].id == did) return &datasets[i];
+        return nullptr;
+    }
+
+    // Of the first two datasets, or of none yet
+    DensityComparison* add_comparison() {
+        if (md_array_size(comparisons) >= DENSITY_VOLUME_MAX_DATASETS) return nullptr;
+        DensityComparison c;
+        c.id = next_comparison_id++;
+        if (md_array_size(datasets) > 0) c.a = datasets[0].id;
+        if (md_array_size(datasets) > 1) c.b = datasets[1].id;
+        md_array_push(comparisons, c, md_get_heap_allocator());
+        return md_array_last(comparisons);
+    }
+
+    void remove_comparison(size_t idx) {
+        MD_ASSERT(idx < md_array_size(comparisons));
+#if MD_ENABLE_GPU
+        gpu_volume_destroy(&comparisons[idx].volume_gpu);
+#endif
+        for (size_t i = idx; i + 1 < md_array_size(comparisons); ++i) comparisons[i] = comparisons[i + 1];
+        md_array_pop(comparisons);
+    }
+
+    void remove_all_comparisons() {
+        while (md_array_size(comparisons) > 0) remove_comparison(md_array_size(comparisons) - 1);
+    }
+
+    // The difference made again when what it is made of changed, moved when only where A is did
+    void update_comparison(ApplicationState* state, DensityComparison& c) {
+        c.update_transfer();
+        const DensityDataset* A = find_dataset(c.a);
+        const DensityDataset* B = find_dataset(c.b);
+        c.msg[0] = '\0';
+        if (!A || !B || A == B) {
+            snprintf(c.msg, sizeof(c.msg), "Pick two datasets to compare");
+            c.has_extent = false;
+            return;
+        }
+        if (!A->host.values || !B->host.values) {
+            char label[96];
+            dataset_label(label, sizeof(label), state, A->host.values ? *B : *A);
+            snprintf(c.msg, sizeof(c.msg), "%s has no volume yet", label);
+            c.has_extent = false;
+            return;
+        }
+        // B's frame onto A's: where the two placements put them
+        const md_float4x4_t T = md_float4x4_inverse(A->base) * B->base;
+        density_volume::Alignment al;
+        for (int k = 0; k < 3; ++k) al.R.col[k] = md_float3_t{T.col[k].x, T.col[k].y, T.col[k].z};
+        al.t = md_float3_t{T.col[3].x, T.col[3].y, T.col[3].z};
+        const bool rel = c.relative_to_bulk && A->host_bulk > 0.0 && B->host_bulk > 0.0;
+        const float sa = rel ? (float)(1.0 / A->host_bulk) : 1.0f;
+        const float sb = rel ? (float)(1.0 / B->host_bulk) : 1.0f;
+
+        uint64_t key = md_hash64(&A->host_version, sizeof(uint64_t), 17);
+        key = md_hash64(&B->host_version, sizeof(uint64_t), key);
+        key = md_hash64(&T, sizeof(T), key);
+        key = md_hash64(&sa, sizeof(sa), key);
+        key = md_hash64(&sb, sizeof(sb), key);
+        key = key ? key : 1;
+        const md_float4x4_t world = A->world_model();
+        c.has_extent = true;
+        if (key != c.key) {
+            c.key = key;
+            const density_volume::Grid& g = A->host;
+            const size_t n = (size_t)g.dim[0] * g.dim[1] * g.dim[2];
+            md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
+            float* out = (float*)md_alloc(md_temp_allocator(temp), n * sizeof(float));
+            c.covered = density_volume::resample(out, g, B->host, al);
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                out[i] = g.values[i] * sa - out[i] * sb;
+                max_abs = MD_MAX(max_abs, fabsf(out[i]));
+            }
+            if (c.auto_range && max_abs > 0.0f) {
+                c.auto_range = false;
+                c.dvr.tf.min_val = -max_abs;
+                c.dvr.tf.max_val = max_abs;
+            }
+            c.volume_model = world;
+#if MD_ENABLE_GPU
+            const int dim[3] = { (int)g.dim[2], (int)g.dim[1], (int)g.dim[0] };
+            if (!gpu_volume_upload(gpu_volume_ensure(&c.volume_gpu), MD_GPU_FORMAT_R32_FLOAT, dim, out, world)) {
+                MD_LOG_ERROR("Density Volume: the comparison (%d x %d x %d) could not be put on the GPU", dim[0], dim[1], dim[2]);
+            }
+#endif
+            md_temp_end(temp);
+        } else if (md_memcmp(&c.volume_model, &world, sizeof(world)) != 0) {
+            c.volume_model = world;
+#if MD_ENABLE_GPU
+            if (c.volume_gpu) gpu_volume_place(c.volume_gpu, world);
+#endif
+        }
+        if (c.relative_to_bulk && !rel) snprintf(c.msg, sizeof(c.msg), "Not both have a bulk density: compared as they are");
+    }
+
     void remove_all_datasets() {
+        remove_all_comparisons();
         while (md_array_size(datasets) > 0) remove_dataset(md_array_size(datasets) - 1);
         selected = 0;
     }
@@ -1956,6 +2102,7 @@ struct DensityVolume : viamd::EventHandler {
         if (!d) return;
         d->volume_key = key;
         d->volume_member = 0;
+        d->source = DensityDataset::Source_Script;
     }
 
     // ## Workspace: which datasets, and how the window shows them
@@ -2014,6 +2161,11 @@ struct DensityVolume : viamd::EventHandler {
         panel_width = MD_MAX(panel_width, 100.0f);
     }
 
+    int dataset_index(uint32_t did) const {
+        for (size_t i = 0; i < md_array_size(datasets); ++i) if (datasets[i].id == did) return (int)i;
+        return -1;
+    }
+
     void serialize(viamd::serialization_state_t& state) {
         viamd::write_section_header(state, MD_STR_LIT("DensityVolume"));
         write_settings(state);
@@ -2021,6 +2173,37 @@ struct DensityVolume : viamd::EventHandler {
         for (size_t i = 0; i < md_array_size(datasets); ++i) {
             datasets[i].serialize(state);
         }
+        // Then each comparison, naming the two by where they are among them
+        for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+            const DensityComparison& c = comparisons[i];
+            viamd::write_section_header(state, MD_STR_LIT("DensityVolumeComparison"));
+            viamd::PathPrefix p;
+            viamd::write_int(state, p("A"), dataset_index(c.a));
+            viamd::write_int(state, p("B"), dataset_index(c.b));
+            viamd::write_bool(state, p("Visible"), c.visible);
+            viamd::write_bool(state, p("RelativeToBulk"), c.relative_to_bulk);
+            c.write_look(state, p);
+        }
+    }
+
+    void deserialize_comparison(viamd::deserialization_state_t& state) {
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        viamd::Entries e = viamd::read_entries(state, md_temp_allocator(temp));
+        DensityComparison* c = add_comparison();
+        if (c) {
+            viamd::PathPrefix p;
+            int ia = -1, ib = -1;
+            viamd::get(e, p("A"), ia);
+            viamd::get(e, p("B"), ib);
+            c->a = ia >= 0 && (size_t)ia < md_array_size(datasets) ? datasets[ia].id : 0;
+            c->b = ib >= 0 && (size_t)ib < md_array_size(datasets) ? datasets[ib].id : 0;
+            viamd::get(e, p("Visible"), c->visible);
+            viamd::get(e, p("RelativeToBulk"), c->relative_to_bulk);
+            c->read_look(e, p);
+            c->auto_range = false;
+        }
+        viamd::entries_unread(e, MD_STR_LIT("DensityVolumeComparison"));
     }
 
     void deserialize(viamd::deserialization_state_t& state) {
@@ -2044,8 +2227,6 @@ struct DensityVolume : viamd::EventHandler {
             { "LegendEnabled",      "Legend.Enabled" },
             { "LegendCheckerboard", "Legend.Checkerboard" },
             { "LegendColormapMode", "Legend.ColormapMode" },
-            { "CompareFile",        "Compare.File" },
-            { "CompareShow",        "Compare.Show" },
         };
 
         md_temp_scope_t temp = md_temp_begin();
@@ -2114,6 +2295,9 @@ struct DensityVolume : viamd::EventHandler {
             d.update(state, frame_changed, program_changed);
             wants_view |= d.wants_view;
         }
+        for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+            update_comparison(state, comparisons[i]);
+        }
         // Where the datasets shown are, all of them: the view looks at that, and goes there when it is asked to
         md_float3_t lo = {}, hi = {};
         bool any = false;
@@ -2163,7 +2347,8 @@ struct DensityVolume : viamd::EventHandler {
 
     // What a dataset is called: the volume it shows
     static void dataset_label(char* buf, size_t cap, ApplicationState* state, const DensityDataset& d) {
-        if (d.selected()) series_label(buf, cap, state, d.volume_key);
+        if (d.source == DensityDataset::Source_Cube) snprintf(buf, cap, "%s", d.cube.path[0] ? d.cube_name() : "(no cube file)");
+        else if (d.selected()) series_label(buf, cap, state, d.volume_key);
         else snprintf(buf, cap, "(no volume)");
     }
 
@@ -2201,6 +2386,23 @@ struct DensityVolume : viamd::EventHandler {
     // of it when it is empty), and the positions of every atom of the system, those of the structure moved by M
     bool fit_structure(ApplicationState* state, const DensityDataset& d, AtomFilter& filter, const md_float4x4_t& M,
                        density_volume::Structure* out, md_allocator_i* alloc, char* err, size_t cap) {
+        if (d.source == DensityDataset::Source_Cube) {
+            // Its atoms, all of them: a system of their own, which no filter of the script is evaluated in
+            if (!d.cube.has_sys) {
+                snprintf(err, cap, "%s has no atoms to fit by", d.cube.path[0] ? d.cube_name() : "The cube dataset");
+                return false;
+            }
+            const size_t n = md_system_atom_count(&d.cube.sys);
+            const md_float3_t* src = (const md_float3_t*)d.cube.state.xyz;
+            md_float3_t* xyz = (md_float3_t*)md_alloc(alloc, n * sizeof(md_float3_t));
+            int32_t* atoms = (int32_t*)md_alloc(alloc, n * sizeof(int32_t));
+            for (size_t i = 0; i < n; ++i) {
+                atoms[i] = (int32_t)i;
+                xyz[i] = md_float4x4_mul_float3(M, src[i], 1.0f);
+            }
+            *out = density_volume::Structure{&d.cube.sys, atoms, n, xyz};
+            return true;
+        }
         if (md_array_size(d.structures) == 0 || md_array_size(d.structure_mats) == 0) {
             char label[96];
             dataset_label(label, sizeof(label), state, d);
@@ -2295,7 +2497,8 @@ struct DensityVolume : viamd::EventHandler {
             if (count < 2) ImGui::TextDisabled("Add another dataset to superimpose onto");
             ImGui::EndCombo();
         }
-        prop::row("by", "The atoms of each first reference structure it is fitted by, within the structure: all of it when empty");
+        prop::row("by", "The atoms of each first reference structure it is fitted by, within the structure: all of it when empty.\n"
+                        "Of a cube's dataset, all of its atoms, paired with the other's by what they have in common.");
         script::FilterCtx ctx = filter_context(state);
         if (md_array_size(d.structures) > 0) ctx.atoms = &d.structures[0];
         filter_input("##fit_by", &d.fit_filter, state->script.language, ctx, 0, nullptr, "all: the whole structure");
@@ -2347,13 +2550,28 @@ struct DensityVolume : viamd::EventHandler {
             d.draw_section_volume(state);
             d.draw_section_rendering();
             d.draw_section_clipping();
-            d.draw_section_compare(state);
+            prop::end();
+            ImGui::TreePop();
+        }
+    }
+
+    // Of a cube's dataset: where it is, its atoms not drawn (the view draws the loaded system's molecule alone)
+    void draw_cube_placement_node(ApplicationState* state, DensityDataset& d) {
+        const bool open = scene_row("##placement", ICON_FA_CROSSHAIRS "  Placement", false, 0, false);
+        ImGui::SetItemTooltip("Where the cube's volume is: moved by hand, or superimposed by its atoms onto another dataset's structure");
+        if (open) {
+            prop::begin("density_reference");
+            draw_placement(state, d);
             prop::end();
             ImGui::TreePop();
         }
     }
 
     void draw_reference_node(ApplicationState* state, DensityDataset& d) {
+        if (d.source == DensityDataset::Source_Cube) {
+            draw_cube_placement_node(state, d);
+            return;
+        }
         const float btn = ImGui::GetFrameHeight();
         const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
         DensityTreeActions act;
@@ -2421,6 +2639,7 @@ struct DensityVolume : viamd::EventHandler {
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(VOLUME_SERIES_DND)) {
                 d.volume_key = ((const SeriesDragPayload*)payload->Data)->key;
                 d.volume_member = 0;
+                d.source = DensityDataset::Source_Script;
                 selected = (uint32_t)k;
             }
             ImGui::EndDragDropTarget();
@@ -2458,6 +2677,73 @@ struct DensityVolume : viamd::EventHandler {
         ImGui::PopID();
     }
 
+    // A dataset picked by id, of those there are
+    bool dataset_combo(ApplicationState* state, const char* id, uint32_t* did) {
+        char preview[112] = "none";
+        if (const DensityDataset* d = find_dataset(*did)) dataset_label(preview, sizeof(preview), state, *d);
+        bool changed = false;
+        if (ImGui::BeginCombo(id, preview)) {
+            for (size_t i = 0; i < md_array_size(datasets); ++i) {
+                char label[112];
+                dataset_label(label, sizeof(label), state, datasets[i]);
+                ImGui::PushID((int)datasets[i].id);
+                if (ImGui::Selectable(label, datasets[i].id == *did)) {
+                    *did = datasets[i].id;
+                    changed = true;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        return changed;
+    }
+
+    void draw_comparison(ApplicationState* state, size_t k, size_t* remove) {
+        DensityComparison& c = comparisons[k];
+        const float btn = ImGui::GetFrameHeight();
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        ImGui::PushID("comparison");
+        ImGui::PushID((int)c.id);
+        char la[96] = "?", lb[96] = "?", text[224];
+        if (const DensityDataset* A = find_dataset(c.a)) dataset_label(la, sizeof(la), state, *A);
+        if (const DensityDataset* B = find_dataset(c.b)) dataset_label(lb, sizeof(lb), state, *B);
+        snprintf(text, sizeof(text), ICON_FA_CODE_COMPARE "  %s \xE2\x88\x92 %s", la, lb);
+        const bool open = scene_row("##comparison", text, false, 2);
+        ImGui::SetItemTooltip("A comparison: the first dataset less the second, on the first's voxels, the second where the two\n"
+                              "placements put it (superimpose it onto the first to compare like with like)");
+        scene_row_buttons_at(2);
+        if (ImGui::Button(c.visible ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) c.visible = !c.visible;
+        ImGui::SetItemTooltip("Show/Hide the comparison");
+        ImGui::SameLine(0, gap);
+        if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) *remove = k;
+        ImGui::SetItemTooltip("Remove the comparison");
+        if (open) {
+            prop::begin("density_comparison");
+            prop::row("A", "The dataset compared, whose voxels and placement the comparison has");
+            if (dataset_combo(state, "##a", &c.a)) c.auto_range = true;
+            prop::row("less B", "The dataset subtracted, sampled at A's voxels");
+            if (dataset_combo(state, "##b", &c.b)) c.auto_range = true;
+            prop::row("");
+            if (ImGui::Button(ICON_FA_RIGHT_LEFT " swap")) {
+                const uint32_t t = c.a;
+                c.a = c.b;
+                c.b = t;
+                c.auto_range = true;
+            }
+            ImGui::SetItemTooltip("B less A instead, on B's voxels");
+            prop::row("relative to bulk", "Each divided by its own bulk density, where both have one: how many times bulk, A's less B's");
+            if (ImGui::Checkbox("##relative_to_bulk", &c.relative_to_bulk)) c.auto_range = true;
+            if (c.has_extent) prop::hint("B reaches %.0f%% of A's voxels", 100.0 * c.covered);
+            if (c.msg[0]) prop::hint("%s", c.msg);
+            c.draw_section_rendering();
+            c.draw_section_clipping();
+            prop::end();
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+
     void draw_panel(ApplicationState* state) {
         ImGui::BeginDisabled(md_array_size(datasets) >= DENSITY_VOLUME_MAX_DATASETS);
         if (ImGui::Button(ICON_FA_PLUS " Dataset")) {
@@ -2466,10 +2752,31 @@ struct DensityVolume : viamd::EventHandler {
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Another volume shown with the others, with its own reference structures and placement (at most %d)",
                               (int)DENSITY_VOLUME_MAX_DATASETS);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(md_array_size(datasets) < 2 || md_array_size(comparisons) >= DENSITY_VOLUME_MAX_DATASETS);
+        if (ImGui::Button(ICON_FA_PLUS " Comparison")) add_comparison();
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("The difference of two datasets, A less B, drawn as a volume of its own");
         ImGui::Separator();
         size_t remove = SIZE_MAX;
         for (size_t k = 0; k < md_array_size(datasets); ++k) draw_dataset(state, k, &remove);
         if (remove != SIZE_MAX) remove_dataset(remove);
+        remove = SIZE_MAX;
+        for (size_t k = 0; k < md_array_size(comparisons); ++k) draw_comparison(state, k, &remove);
+        if (remove != SIZE_MAX) remove_comparison(remove);
+        // More shown than are drawn at once: the first of them
+        size_t shown = 0;
+        for (size_t k = 0; k < md_array_size(datasets); ++k) {
+            const DensityDataset& d = datasets[k];
+            shown += d.visible && d.show_volume && d.volume_gpu && (d.dvr.enabled || d.iso.enabled);
+        }
+        for (size_t k = 0; k < md_array_size(comparisons); ++k) {
+            const DensityComparison& c = comparisons[k];
+            shown += c.visible && c.volume_gpu && c.has_extent && (c.dvr.enabled || c.iso.enabled);
+        }
+        if (shown > DENSITY_VOLUME_MAX_DATASETS) {
+            ImGui::TextDisabled(ICON_FA_TRIANGLE_EXCLAMATION " %zu volumes shown: the first %d are drawn", shown, (int)DENSITY_VOLUME_MAX_DATASETS);
+        }
         ImGui::Spacing();
         prop::begin("density_volume");
         draw_section_overlays();
@@ -2531,6 +2838,30 @@ struct DensityVolume : viamd::EventHandler {
             if (show_bounding_box) {
                 ds.box_edges(&overlay, {0, 0, 0}, {1, 1, 1}, bounding_box_color, half_px, temp);
                 ds.box_edges(&overlay, ds.clip_volume.min, ds.clip_volume.max, ds.clip_volume_color, half_px, temp);
+            }
+        }
+
+        for (size_t k = 0; k < md_array_size(comparisons); ++k) {
+            const DensityComparison& c = comparisons[k];
+            if (!c.visible || !c.has_extent || !c.volume_gpu || !(c.dvr.enabled || c.iso.enabled)) continue;
+            if (vol_count < DENSITY_VOLUME_MAX_DATASETS) {
+                PanelVolume& vol = vols[vol_count++];
+                vol.volume = c.volume_gpu;
+                vol.clip_min = c.clip_volume.min;
+                vol.clip_max = c.clip_volume.max;
+                if (c.dvr.enabled) {
+                    vol.transfer = c.dvr.tf.lut;
+                    vol.transfer_range[0] = c.dvr.tf.min_val;
+                    vol.transfer_range[1] = c.dvr.tf.max_val;
+                } else {
+                    vol.iso_count = (uint32_t)c.iso.count;
+                    vol.iso_values = c.iso.values;
+                    vol.iso_colors = c.iso.colors;
+                }
+            }
+            if (show_bounding_box) {
+                box_edges(&overlay, c.volume_model, {0, 0, 0}, {1, 1, 1}, bounding_box_color, half_px, temp);
+                box_edges(&overlay, c.volume_model, c.clip_volume.min, c.clip_volume.max, c.clip_volume_color, half_px, temp);
             }
         }
 
@@ -2746,10 +3077,19 @@ struct DensityVolume : viamd::EventHandler {
                 }
             }
 
+            const DensityLook* looks[2 * DENSITY_VOLUME_MAX_DATASETS];
+            size_t num_looks = 0;
+            for (size_t k = 0; k < md_array_size(datasets); ++k) {
+                const DensityDataset& d = datasets[k];
+                if (d.visible && d.show_volume && d.selected() && d.dvr.enabled && num_looks < MD_COUNTOF(looks)) looks[num_looks++] = &d;
+            }
+            for (size_t k = 0; k < md_array_size(comparisons); ++k) {
+                const DensityComparison& c = comparisons[k];
+                if (c.visible && c.has_extent && c.dvr.enabled && num_looks < MD_COUNTOF(looks)) looks[num_looks++] = &c;
+            }
             int legend_row = 0;
-            for (size_t k = 0; legend.enabled && k < md_array_size(datasets); ++k) {
-                const DensityDataset& ds = datasets[k];
-                if (!ds.visible || !ds.show_volume || !ds.selected() || !ds.dvr.enabled) continue;
+            for (size_t k = 0; legend.enabled && k < num_looks; ++k) {
+                const DensityLook& ds = *looks[k];
                 ImVec2 canvas_ext = canvas_p1 - canvas_p0;
                 ImVec2 cmap_ext = {MD_MIN(canvas_ext.x * 0.5f, 250.0f), MD_MIN(canvas_ext.y * 0.25f, 30.0f)};
                 ImVec2 cmap_pad = {10, 10};
@@ -2846,6 +3186,8 @@ struct DensityVolume : viamd::EventHandler {
                     deserialize_dataset(state);
                 } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeGroup"))) {
                     deserialize_group(state);
+                } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeComparison"))) {
+                    deserialize_comparison(state);
                 } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeRepresentation"))) {
                     deserialize_rep(state);
                 }
@@ -2857,6 +3199,8 @@ struct DensityVolume : viamd::EventHandler {
             case viamd::EventType_ViamdShutdown: {
                 // Cleanup component
                 if (app) md_render_bridge_panels_destroy(app, &view);
+                remove_all_comparisons();
+                md_array_free(comparisons, md_get_heap_allocator());
                 for (size_t k = 0; k < md_array_size(datasets); ++k) datasets[k].free_all();
                 md_array_free(datasets, md_get_heap_allocator());
                 md_arena_allocator_destroy(arena);
