@@ -204,6 +204,8 @@ struct MdRenderBridge {
         } pg;
         std::vector<md_float3_t> center;          // each molecule's centre, by template (first + k)
         std::vector<float>       xf_draw;         // the instances' transforms, by template (first + k): the residents' identity
+        md_gpu_addr_t            xf_gpu = 0;      // xf_draw on the device, read there by md_render (transform_gpu)
+        size_t                   xf_gpu_bytes = 0;
         uint64_t pos_version = 0;
         uint64_t atom_budget = 0;
         md_float3_t chosen_at = {1e30f, 1e30f, 1e30f};   // the camera where the residents were last chosen
@@ -1072,6 +1074,15 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         T.set_base.push_back(r.dynamic);
         md_memcpy(&R.xf_draw[(size_t)(T.first + r.k) * 16], identity, sizeof(identity));
     }
+    // on the device, so that a frame hands md_render an address, not millions of matrices to compare and copy
+    const size_t xf_bytes = R.xf_draw.size() * sizeof(float);
+    if (xf_bytes > R.xf_gpu_bytes) {
+        if (R.xf_gpu) md_gpu_free(b->stream, R.xf_gpu);
+        R.xf_gpu = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, xf_bytes).gpu;
+        R.xf_gpu_bytes = R.xf_gpu ? xf_bytes : 0;
+    }
+    if (R.xf_gpu && xf_bytes) md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
+    b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
     if (changed && getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %zu resident units, %llu atoms, %llu pages\n", R.res.size(), (unsigned long long)atoms, (unsigned long long)pages);
 }
 
@@ -1497,7 +1508,8 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             md_render_mol_rep_t m = mr;
             if (m.bond_kinds) m.bond_kinds &= ~interactions;
             m.key = (mr.key & ~0xFFFFull) | (uint64_t)(t + 1);
-            m.transform = &R.xf_draw[(size_t)T.draw_first * 16];
+            if (R.xf_gpu) m.transform_gpu = R.xf_gpu + (md_gpu_addr_t)T.draw_first * 64u;    // no motion of the instances (prev 0)
+            else          m.transform = &R.xf_draw[(size_t)T.draw_first * 16];
             m.transform_count = (uint32_t)T.base.size();
             const size_t at = md_array_size(o);
             if (!put(T, m, T.dynamic, T.attr_off)) continue;
