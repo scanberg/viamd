@@ -62,6 +62,40 @@ struct DensityVolumeRep {
     float    built_fade = 0.0f;
 };
 
+// A group of the representations of the reference structures, as in the Representations window: what is within it is
+// shown only while it is, and its filter, when it has one, is the context of what is within it - evaluated within each
+// structure, within the context the group is in itself
+struct DensityVolumeGroup {
+    RepresentationGroup group = {};
+    md_array(md_bitset_t) picked = nullptr;       // [structures shown] What its filter picks within each (heap); empty without one
+    bool dirty = true;
+};
+
+// A representation or a group of a dataset's tree, by what names it. Also what is dragged: within its dataset only.
+struct DensityNodeRef {
+    uint32_t dataset = 0;
+    uint32_t id = 0;        // 0 for none, or the top level as a target
+    bool     group = false;
+};
+#define DENSITY_NODE_DND "VIAMD_DENSITY_VOLUME_NODE"
+
+// What the panel does to a dataset's tree, once it is drawn: while the rows are drawn the arrays are walked, and nothing
+// may add to them, remove from them or reorder them
+struct DensityTreeActions {
+    struct {
+        DensityNodeRef node;
+        DensityNodeRef target;     // id 0: the top level
+        RepresentationDrop drop = RepresentationDrop_IntoLast;
+    } move;
+    DensityNodeRef clone;
+    DensityNodeRef remove;
+    DensityNodeRef wrap;           // into a new group, in its place
+    uint32_t ungroup = 0;
+    bool add_rep = false;
+    bool add_group = false;
+    uint32_t add_into = 0;         // the group to add into, 0 for the top level
+};
+
 // An empty filter, or 'all' (v1's) or 'particles' (VIAL's), picks all of a structure: nothing to evaluate
 static bool filter_is_all(const char* text) {
     md_str_t s = md_str_trim(md_str_from_cstr(text));
@@ -102,6 +136,7 @@ struct DensityDataset {
     // The volume on the GPU (gpu_volume.h), and where it was put when it was written: base * model_mat
     uint32_t      volume_gpu = 0;
     md_float4x4_t volume_model = {};
+    md_float4x4_t volume_model_own = {};    // ... and its model_mat then, which the texels were written for
 
     struct {
         md_float3_t min = {0, 0, 0};
@@ -139,6 +174,14 @@ struct DensityDataset {
 
     bool show_reference_structures = true;
     bool show_reference_ensemble = false;
+    bool show_volume = true;        // Its volume drawn (its eye in the tree), in whichever way it is rendered
+
+    // Superimposing it onto another dataset: the other's id (0 for none picked), the atoms of each first reference
+    // structure it is fitted by, and how the last fit went
+    uint32_t   fit_onto = 0;
+    AtomFilter fit_filter = {};
+    char       fit_msg[192] = "";
+    bool       fit_failed = false;
     // The structures after the first of an ensemble, faded towards the background by this much: the first stands out
     float ensemble_fade = 0.5f;
 
@@ -162,6 +205,9 @@ struct DensityDataset {
     // The representations of the reference structures, in the order they are listed and drawn
     md_array(DensityVolumeRep) reps = nullptr;
     uint32_t next_rep_id = 1;
+    // The groups they are in; where each representation and group is in the tree is on its node (representation_tree.h)
+    md_array(DensityVolumeGroup) groups = nullptr;
+    uint32_t next_group_id = 1;
 
     // The reference structures as last evaluated: the atoms of each (kept, up to DENSITY_VOLUME_MAX_SHOWN_STRUCTURES),
     // where each is moved to align with the reference, and how many the script gives in all
@@ -199,25 +245,127 @@ struct DensityDataset {
 
     // ## Representations of the reference structures
 
-    DensityVolumeRep* add_rep(RepresentationType type = RepresentationType::BallAndStick, ColorMapping mapping = ColorMapping::Type) {
+    // ## The tree of the representations of the reference structures
+
+    struct Tree {
+        RepresentationNode** nodes = nullptr;
+        size_t count = 0;
+        size_t num_reps = 0;        // The representations first, then the groups
+    };
+
+    // Reading the tree does not change it, which is all the const_cast is for
+    Tree tree(md_allocator_i* alloc) const {
+        Tree t;
+        t.num_reps = md_array_size(reps);
+        t.count = t.num_reps + md_array_size(groups);
+        t.nodes = (RepresentationNode**)md_alloc(alloc, sizeof(RepresentationNode*) * MD_MAX(t.count, (size_t)1));
+        for (size_t i = 0; i < t.num_reps; ++i) t.nodes[i] = const_cast<RepresentationNode*>(&reps[i].rep.node);
+        for (size_t i = 0; i < md_array_size(groups); ++i) t.nodes[t.num_reps + i] = const_cast<RepresentationNode*>(&groups[i].group.node);
+        return t;
+    }
+
+    void tree_normalize() {
+        md_temp_scope_t temp = md_temp_begin();
+        const Tree t = tree(md_temp_allocator(temp));
+        representation_tree_normalize(t.nodes, t.count);
+        md_temp_end(temp);
+    }
+
+    int find_rep(uint32_t id) const {
+        for (size_t i = 0; i < md_array_size(reps); ++i) if (reps[i].rep.node.id == id) return (int)i;
+        return -1;
+    }
+    int find_group(uint32_t id) const {
+        for (size_t i = 0; i < md_array_size(groups); ++i) if (groups[i].group.node.id == id) return (int)i;
+        return -1;
+    }
+
+    static bool group_has_filter(const DensityVolumeGroup& g) { return !filter_is_all(g.group.filter.text); }
+
+    // Every group around it shown, from the group 'parent' outwards
+    bool groups_enabled(uint32_t parent) const {
+        for (size_t steps = 0; parent != 0 && steps <= md_array_size(groups); ++steps) {
+            const int g = find_group(parent);
+            if (g < 0) break;
+            if (!groups[g].group.enabled) return false;
+            parent = groups[g].group.node.parent;
+        }
+        return true;
+    }
+    bool rep_shown(const DensityVolumeRep& r) const { return r.rep.enabled && groups_enabled(r.rep.node.parent); }
+
+    // The atoms a filter within the group 'parent' is evaluated within, in structure i: what the innermost group around
+    // it with a filter picks there, or the structure. NULL, valid false, while that group's filter is not valid.
+    const md_bitset_t* context_atoms(uint32_t parent, size_t i, bool* valid) const {
+        *valid = true;
+        for (size_t steps = 0; parent != 0 && steps <= md_array_size(groups); ++steps) {
+            const int gi = find_group(parent);
+            if (gi < 0) break;
+            const DensityVolumeGroup& g = groups[gi];
+            if (group_has_filter(g)) {
+                if (g.dirty || !g.group.filter.result.success || i >= md_array_size(g.picked)) {
+                    *valid = false;
+                    return nullptr;
+                }
+                return &g.picked[i];
+            }
+            parent = g.group.node.parent;
+        }
+        return i < md_array_size(structures) ? &structures[i] : nullptr;
+    }
+
+    // The innermost group with a filter around the group 'parent', NULL for none: the structure is the context
+    const DensityVolumeGroup* context_group(uint32_t parent) const {
+        for (size_t steps = 0; parent != 0 && steps <= md_array_size(groups); ++steps) {
+            const int gi = find_group(parent);
+            if (gi < 0) break;
+            if (group_has_filter(groups[gi])) return &groups[gi];
+            parent = groups[gi].group.node.parent;
+        }
+        return nullptr;
+    }
+
+    // Everything is evaluated again: what a group picks is the context of what is within it
+    void tree_dirty() {
+        for (size_t i = 0; i < md_array_size(groups); ++i) groups[i].dirty = true;
+        for (size_t i = 0; i < md_array_size(reps); ++i) reps[i].dirty = true;
+    }
+
+    DensityVolumeRep* add_rep(RepresentationType type = RepresentationType::BallAndStick, ColorMapping mapping = ColorMapping::Type, uint32_t parent = 0) {
         DensityVolumeRep r = {};
         r.rep.type = type;
         r.rep.color_mapping = mapping;
         r.rep.node.id = next_rep_id++;
+        r.rep.node.parent = parent;
+        r.rep.node.order = INT32_MAX;   // Last where it is
         snprintf(r.rep.name, sizeof(r.rep.name), "%s", "structure");
         md_array_push(reps, r, md_get_heap_allocator());
-        return md_array_last(reps);
+        const uint32_t id = r.rep.node.id;
+        tree_normalize();
+        return &reps[find_rep(id)];
+    }
+
+    DensityVolumeGroup* add_group(uint32_t parent = 0) {
+        DensityVolumeGroup g = {};
+        g.group.node.id = next_group_id++;
+        g.group.node.parent = parent;
+        g.group.node.group = true;
+        g.group.node.order = INT32_MAX;
+        snprintf(g.group.name, sizeof(g.group.name), "%s", "group");
+        md_array_push(groups, g, md_get_heap_allocator());
+        const uint32_t id = g.group.node.id;
+        tree_normalize();
+        return &groups[find_group(id)];
     }
 
     // What a representation holds of its evaluation, which belongs to the molecule of the system: it is made again
     // from its settings when it is drawn next
-    static void release_picked(DensityVolumeRep& r) {
+    static void release_sets(md_array(md_bitset_t)* sets) {
         md_allocator_i* heap = md_get_heap_allocator();
-        for (size_t i = 0; i < md_array_size(r.picked); ++i) {
-            md_bitset_free(&r.picked[i], heap);
-        }
-        md_array_shrink(r.picked, 0);
+        for (size_t i = 0; i < md_array_size(*sets); ++i) md_bitset_free(&(*sets)[i], heap);
+        md_array_shrink(*sets, 0);
     }
+    static void release_picked(DensityVolumeRep& r) { release_sets(&r.picked); }
 
     static void release_rep_resources(DensityVolumeRep& r) {
         md_allocator_i* heap = md_get_heap_allocator();
@@ -233,41 +381,204 @@ struct DensityDataset {
         r.colors_dirty = true;
     }
 
+    static void release_group_resources(DensityVolumeGroup& g) {
+        release_sets(&g.picked);
+        md_array_free(g.picked, md_get_heap_allocator());
+        g.picked = nullptr;
+        g.dirty = true;
+    }
+
     void remove_rep(size_t idx) {
         MD_ASSERT(idx < md_array_size(reps));
         release_rep_resources(reps[idx]);
-        for (size_t i = idx; i + 1 < md_array_size(reps); ++i) {
-            reps[i] = reps[i + 1];
-        }
+        for (size_t i = idx; i + 1 < md_array_size(reps); ++i) reps[i] = reps[i + 1];
         md_array_pop(reps);
+    }
+
+    void remove_group_only(size_t idx) {
+        MD_ASSERT(idx < md_array_size(groups));
+        release_group_resources(groups[idx]);
+        for (size_t i = idx; i + 1 < md_array_size(groups); ++i) groups[i] = groups[i + 1];
+        md_array_pop(groups);
+    }
+
+    // A group and everything within it
+    void remove_group(uint32_t id) {
+        md_temp_scope_t temp = md_temp_begin();
+        const Tree t = tree(md_temp_allocator(temp));
+        md_array(uint32_t) rep_ids = nullptr;
+        md_array(uint32_t) group_ids = nullptr;
+        for (size_t k = 0; k < t.count; ++k) {
+            if (!representation_tree_is_within(t.nodes, t.count, k, id)) continue;
+            if (k < t.num_reps) md_array_push(rep_ids, t.nodes[k]->id, md_temp_allocator(temp));
+            else                md_array_push(group_ids, t.nodes[k]->id, md_temp_allocator(temp));
+        }
+        md_array_push(group_ids, id, md_temp_allocator(temp));
+        for (size_t i = 0; i < md_array_size(rep_ids); ++i) {
+            const int r = find_rep(rep_ids[i]);
+            if (r >= 0) remove_rep((size_t)r);
+        }
+        for (size_t i = 0; i < md_array_size(group_ids); ++i) {
+            const int g = find_group(group_ids[i]);
+            if (g >= 0) remove_group_only((size_t)g);
+        }
+        md_temp_end(temp);
+        tree_normalize();
+        tree_dirty();
+    }
+
+    // A copy of a representation, of the settings alone, just after the original in the same group
+    DensityVolumeRep* clone_rep_as(const DensityVolumeRep& src, uint32_t parent, int32_t order) {
+        DensityVolumeRep copy = {};
+        copy.rep = src.rep;
+        // Its own atoms and colours, made when it is drawn
+        copy.rep.atom_mask = {};
+        copy.rep.node.id = next_rep_id++;
+        copy.rep.node.parent = parent;
+        copy.rep.node.order = order;
+        md_array_push(reps, copy, md_get_heap_allocator());
+        return md_array_last(reps);
     }
 
     void clone_rep(size_t idx) {
         MD_ASSERT(idx < md_array_size(reps));
-        DensityVolumeRep copy = {};
-        copy.rep = reps[idx].rep;
-        // Its own atoms and colours, made when it is drawn
-        copy.rep.atom_mask = {};
-        copy.rep.node.id = next_rep_id++;
-        md_array_push(reps, copy, md_get_heap_allocator());
-        // Just after the original
-        for (size_t i = md_array_size(reps) - 1; i > idx + 1; --i) {
-            const DensityVolumeRep tmp = reps[i];
-            reps[i] = reps[i - 1];
-            reps[i - 1] = tmp;
+        const DensityVolumeRep src = reps[idx];
+        clone_rep_as(src, src.rep.node.parent, src.rep.node.order + 1);
+        tree_normalize();
+    }
+
+    // A copy of a group and of everything within it, just after it
+    void clone_group(uint32_t id) {
+        const int gi = find_group(id);
+        if (gi < 0) return;
+        md_temp_scope_t temp = md_temp_begin();
+        md_allocator_i* ta = md_temp_allocator(temp);
+        const Tree t = tree(ta);
+        // Old group ids to new ones; the nodes within, in the order they were (depth first)
+        md_array(uint32_t) from = nullptr;
+        md_array(uint32_t) to = nullptr;
+        DensityVolumeGroup g = {};
+        g.group = groups[gi].group;
+        g.group.atom_mask = {};
+        g.group.node.id = next_group_id++;
+        g.group.node.order = groups[gi].group.node.order + 1;
+        md_array_push(from, id, ta);
+        md_array_push(to, g.group.node.id, ta);
+        md_array(DensityVolumeGroup) new_groups = nullptr;
+        md_array_push(new_groups, g, ta);
+        md_array(DensityVolumeRep) src_reps = nullptr;
+        for (size_t k = 0; k < t.count; ++k) {
+            if (!representation_tree_is_within(t.nodes, t.count, k, id)) continue;
+            if (k < t.num_reps) {
+                md_array_push(src_reps, reps[k], ta);
+            } else {
+                DensityVolumeGroup c = {};
+                c.group = groups[k - t.num_reps].group;
+                c.group.atom_mask = {};
+                md_array_push(from, c.group.node.id, ta);
+                c.group.node.id = next_group_id++;
+                md_array_push(to, c.group.node.id, ta);
+                md_array_push(new_groups, c, ta);
+            }
         }
+        auto map = [&](uint32_t old) {
+            for (size_t i = 0; i < md_array_size(from); ++i) if (from[i] == old) return to[i];
+            return old;
+        };
+        for (size_t i = 0; i < md_array_size(new_groups); ++i) {
+            DensityVolumeGroup c = new_groups[i];
+            if (i > 0) c.group.node.parent = map(c.group.node.parent);
+            md_array_push(groups, c, md_get_heap_allocator());
+        }
+        for (size_t i = 0; i < md_array_size(src_reps); ++i) {
+            clone_rep_as(src_reps[i], map(src_reps[i].rep.node.parent), src_reps[i].rep.node.order);
+        }
+        md_temp_end(temp);
+        tree_normalize();
+        tree_dirty();
+    }
+
+    // Into a new group, in its place
+    RepresentationNode* node_of(DensityNodeRef node) {
+        if (node.group) { const int g = find_group(node.id); return g >= 0 ? &groups[g].group.node : nullptr; }
+        const int r = find_rep(node.id);
+        return r >= 0 ? &reps[r].rep.node : nullptr;
+    }
+
+    void wrap(DensityNodeRef node) {
+        if (!node_of(node)) return;
+        DensityVolumeGroup* g = add_group(node_of(node)->parent);
+        const uint32_t gid = g->group.node.id;
+        // Just before it, as of the order adding the group left (it renumbers), then it within the group
+        RepresentationNode* n = node_of(node);
+        g->group.node.order = n->order - 1;
+        n->parent = gid;
+        tree_normalize();
+        tree_dirty();
+    }
+
+    // The group gone, what was in it where it was
+    void ungroup(uint32_t id) {
+        const int gi = find_group(id);
+        if (gi < 0) return;
+        const uint32_t parent = groups[gi].group.node.parent;
+        for (size_t i = 0; i < md_array_size(reps); ++i)   if (reps[i].rep.node.parent == id) reps[i].rep.node.parent = parent;
+        for (size_t i = 0; i < md_array_size(groups); ++i) if (groups[i].group.node.parent == id) groups[i].group.node.parent = parent;
+        remove_group_only((size_t)gi);
+        tree_normalize();
+        tree_dirty();
+    }
+
+    int node_index(const Tree& t, DensityNodeRef node) const {
+        return representation_tree_find(t.nodes, t.count, node.group, node.id);
+    }
+
+    bool can_move(DensityNodeRef node, DensityNodeRef target, RepresentationDrop drop) const {
+        md_temp_scope_t temp = md_temp_begin();
+        const Tree t = tree(md_temp_allocator(temp));
+        const int idx = node_index(t, node);
+        const int tgt = target.id ? node_index(t, target) : -1;
+        const bool ok = idx >= 0 && (target.id == 0 || tgt >= 0) && representation_tree_can_move(t.nodes, t.count, (size_t)idx, tgt, drop);
+        md_temp_end(temp);
+        return ok;
+    }
+
+    void move(DensityNodeRef node, DensityNodeRef target, RepresentationDrop drop) {
+        md_temp_scope_t temp = md_temp_begin();
+        const Tree t = tree(md_temp_allocator(temp));
+        const int idx = node_index(t, node);
+        const int tgt = target.id ? node_index(t, target) : -1;
+        if (idx >= 0 && (target.id == 0 || tgt >= 0)) {
+            const uint32_t before = t.nodes[idx]->parent;
+            if (representation_tree_move(t.nodes, t.count, (size_t)idx, tgt, drop) && t.nodes[idx]->parent != before) tree_dirty();
+        }
+        md_temp_end(temp);
+    }
+
+    void apply(const DensityTreeActions& act) {
+        if (act.move.node.id) move(act.move.node, act.move.target, act.move.drop);
+        if (act.clone.id) {
+            if (act.clone.group) clone_group(act.clone.id);
+            else if (const int r = find_rep(act.clone.id); r >= 0) clone_rep((size_t)r);
+        }
+        if (act.remove.id) {
+            if (act.remove.group) remove_group(act.remove.id);
+            else if (const int r = find_rep(act.remove.id); r >= 0) remove_rep((size_t)r);
+        }
+        if (act.wrap.id) wrap(act.wrap);
+        if (act.ungroup) ungroup(act.ungroup);
+        if (act.add_rep) add_rep(RepresentationType::BallAndStick, ColorMapping::Type, act.add_into);
+        if (act.add_group) add_group(act.add_into);
     }
 
     void remove_all_reps() {
-        while (md_array_size(reps) > 0) {
-            remove_rep(md_array_size(reps) - 1);
-        }
+        while (md_array_size(reps) > 0) remove_rep(md_array_size(reps) - 1);
+        while (md_array_size(groups) > 0) remove_group_only(md_array_size(groups) - 1);
     }
 
     void release_all_rep_resources() {
-        for (size_t i = 0; i < md_array_size(reps); ++i) {
-            release_rep_resources(reps[i]);
-        }
+        for (size_t i = 0; i < md_array_size(reps); ++i) release_rep_resources(reps[i]);
+        for (size_t i = 0; i < md_array_size(groups); ++i) release_group_resources(groups[i]);
     }
 
     // The atoms of the structures and where each goes. Those of the atoms are kept only when they changed: the
@@ -315,65 +626,100 @@ struct DensityDataset {
         return show_reference_ensemble ? n : MD_MIN(n, (size_t)1);
     }
 
-    // What a representation's filter picks within each structure shown
-    void build_picked(ApplicationState* state, DensityVolumeRep& r, size_t shown) {
+    // What a filter within the group 'parent' picks within each structure shown, in its context there (context_atoms),
+    // into out, and all of it into picked_all. The first failure says why; in a context that is not valid it picks nothing.
+    void evaluate_within(ApplicationState* state, AtomFilter& filter, uint32_t parent, size_t shown, md_array(md_bitset_t)* out, md_bitset_t* picked_all) {
         md_allocator_i* heap = md_get_heap_allocator();
         md_allocator_i* frame = state->allocator.frame;
-        md_temp_scope_t temp = md_temp_begin_in(frame);
-        MD_DEFER { md_temp_end(temp); };
 
-        Representation& rep = r.rep;
-        rep.type_is_valid = representation_particle_type_valid(*state, rep.type);
-
-        // Within each structure what the filter picks, the structure its context. The first that fails says why.
-        const bool all = filter_is_all(rep.filter.text);
+        const bool all = filter_is_all(filter.text);
+        const DensityVolumeGroup* ctx_group = context_group(parent);
         script::FilterResult failure = {};
         bool failed = false;
-        bool dynamic = false;
-        md_bitset_t picked_all = md_bitset_empty_set();
-        release_picked(r);
+        bool dynamic = ctx_group && ctx_group->group.filter.result.is_dynamic;
+        release_sets(out);
+        *picked_all = md_bitset_empty_set();
         for (size_t i = 0; i < shown; ++i) {
-            md_bitset_t picked = structures[i];
-            if (!all) {
+            bool valid = true;
+            const md_bitset_t* within = context_atoms(parent, i, &valid);
+            md_bitset_t picked = md_bitset_empty_set();
+            if (!valid || !within) {
+                if (!failed) {
+                    failure = {};
+                    snprintf(failure.error, sizeof(failure.error), "The context it is in, the filter of the group '%s', is not valid",
+                             ctx_group ? ctx_group->group.name : "");
+                    failed = true;
+                }
+            } else if (all) {
+                picked = *within;
+            } else {
                 script::FilterCtx ctx = filter_context(state);
-                ctx.atoms = &structures[i];
-                md_bitset_t out = md_bitset_empty_set();
-                filter_evaluate(&rep.filter, &out, state->script.language, ctx, frame);
-                dynamic |= rep.filter.result.is_dynamic;
-                if (rep.filter.result.success) {
-                    picked = out;
-                } else {
-                    picked = md_bitset_empty_set();
-                    if (!failed) {
-                        failure = rep.filter.result;
-                        failed = true;
-                    }
+                ctx.atoms = within;
+                md_bitset_t res = md_bitset_empty_set();
+                filter_evaluate(&filter, &res, state->script.language, ctx, frame);
+                dynamic |= filter.result.is_dynamic;
+                if (filter.result.success) {
+                    picked = res;
+                } else if (!failed) {
+                    failure = filter.result;
+                    failed = true;
                 }
             }
-            md_array_push(r.picked, md_bitset_copy(picked, heap), heap);
-            picked_all = md_bitset_or(picked_all, picked, frame);
+            md_array_push(*out, md_bitset_copy(picked, heap), heap);
+            *picked_all = md_bitset_or(*picked_all, picked, frame);
         }
 
-        if (all) {
-            rep.filter.result = {};
-            rep.filter.result.success = true;
+        if (failed) {
+            filter.result = failure;
+            filter.result.success = false;
+        } else if (all) {
+            filter.result = {};
+            filter.result.success = true;
         } else if (shown == 0) {
             // No structure to evaluate it within: whether it is valid at all, within the whole system
-            md_bitset_t out = md_bitset_empty_set();
-            filter_evaluate(&rep.filter, &out, state->script.language, filter_context(state), frame);
-        } else if (failed) {
-            rep.filter.result = failure;
-            rep.filter.result.is_dynamic = dynamic;
-        } else {
-            rep.filter.result.is_dynamic = dynamic;
+            md_bitset_t res = md_bitset_empty_set();
+            filter_evaluate(&filter, &res, state->script.language, filter_context(state), frame);
         }
+        filter.result.is_dynamic = dynamic || filter.result.is_dynamic;
+    }
+
+    // What a representation's filter picks within each structure shown
+    void build_picked(ApplicationState* state, DensityVolumeRep& r, size_t shown) {
+        Representation& rep = r.rep;
+        rep.type_is_valid = representation_particle_type_valid(*state, rep.type);
+        md_bitset_t picked_all = md_bitset_empty_set();
+        evaluate_within(state, rep.filter, rep.node.parent, shown, &r.picked, &picked_all);
         // What it shows in all: the span of the colour scale of an attribute
-        md_bitset_assign(&rep.atom_mask, picked_all, heap);
+        md_bitset_assign(&rep.atom_mask, picked_all, md_get_heap_allocator());
 
         r.built_version = structures_version;
         r.built_shown = shown;
         r.dirty = false;
         r.colors_dirty = true;
+    }
+
+    // The groups within the group 'parent', depth first: each one's context is made before what is within it
+    void build_groups(ApplicationState* state, const Tree& t, uint32_t parent, size_t shown, size_t depth) {
+        if (depth > t.count) return;
+        md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
+        int* kids = (int*)md_alloc(md_temp_allocator(temp), sizeof(int) * MD_MAX(t.count, (size_t)1));
+        const size_t n = representation_tree_children(kids, t.count, t.nodes, t.count, parent);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t k = (size_t)kids[i];
+            if (k < t.num_reps) continue;
+            DensityVolumeGroup& g = groups[k - t.num_reps];
+            if (group_has_filter(g)) {
+                md_bitset_t all = md_bitset_empty_set();
+                evaluate_within(state, g.group.filter, g.group.node.parent, shown, &g.picked, &all);
+            } else {
+                release_sets(&g.picked);
+                g.group.filter.result = {};
+                g.group.filter.result.success = true;
+            }
+            g.dirty = false;
+            build_groups(state, t, g.group.node.id, shown, depth + 1);
+        }
+        md_temp_end(temp);
     }
 
     // The colours of a representation, and those of the structures after the first of an ensemble, faded
@@ -409,10 +755,31 @@ struct DensityDataset {
     }
 
     // Those that need it, of those shown
+    uint64_t groups_built_version = 0;     // structures_version the groups were last evaluated against
+    bool r_version_changed(const DensityVolumeGroup&) const { return groups_built_version != structures_version; }
+
     void update_reps(ApplicationState* state, bool frame_changed) {
-        if (md_system_atom_count(&state->mold.sys) == 0 || !show_reference_structures) return;
+        if (md_system_atom_count(&state->mold.sys) == 0 || !show_reference_structures || !visible) return;
         const size_t shown = shown_structures();
         const float fade = shown > 1 ? ensemble_fade : 0.0f;
+
+        // The groups first, the contexts of what is within them. Any of them evaluated again, everything is.
+        bool groups_dirty = false;
+        for (size_t i = 0; i < md_array_size(groups); ++i) {
+            DensityVolumeGroup& g = groups[i];
+            if (md_array_size(g.picked) != (group_has_filter(g) ? shown : 0) || r_version_changed(g)) g.dirty = true;
+            if (frame_changed && g.group.filter.result.is_dynamic) g.dirty = true;
+            groups_dirty |= g.dirty;
+        }
+        groups_built_version = structures_version;
+        if (groups_dirty) {
+            tree_dirty();
+            md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
+            const Tree t = tree(md_temp_allocator(temp));
+            build_groups(state, t, 0, shown, 0);
+            md_temp_end(temp);
+        }
+
         for (size_t i = 0; i < md_array_size(reps); ++i) {
             DensityVolumeRep& r = reps[i];
             if (r.built_version != structures_version || r.built_shown != shown) r.dirty = true;
@@ -421,7 +788,7 @@ struct DensityDataset {
                 if (r.rep.filter.result.is_dynamic) r.dirty = true;
                 if (r.rep.color_mapping == ColorMapping::SecondaryStructure || r.rep.color_mapping == ColorMapping::Attribute) r.colors_dirty = true;
             }
-            if (!r.rep.enabled) continue;
+            if (!rep_shown(r)) continue;
             if (r.dirty) build_picked(state, r, shown);
             if (r.colors_dirty) build_colors(state, r, shown, fade);
         }
@@ -472,6 +839,7 @@ struct DensityDataset {
             viamd::write_str(s, q("File"), md_str_from_cstr(cmp.path));
             viamd::write_enum(s, q("Show"), cmp.show, viamd::enum_names(compare_show_names));
         }
+        viamd::write_bool(s, p("ShowVolume"), show_volume);
         viamd::write_bool(s, p("ShowReferenceStructures"), show_reference_structures);
         viamd::write_bool(s, p("ShowReferenceEnsemble"), show_reference_ensemble);
         viamd::write_flt(s, p("EnsembleFade"), ensemble_fade);
@@ -526,6 +894,7 @@ struct DensityDataset {
         viamd::PathPrefix m = p.sub("Compare");
         if (viamd::get(e, m("File"), cmp.path, sizeof(cmp.path))) cmp.load = true;
         viamd::get_enum(e, m("Show"), cmp.show, viamd::enum_names(compare_show_names));
+        viamd::get(e, p("ShowVolume"), show_volume);
         viamd::get(e, p("ShowReferenceStructures"), show_reference_structures);
         viamd::get(e, p("ShowReferenceEnsemble"), show_reference_ensemble);
         viamd::get(e, p("EnsembleFade"), ensemble_fade);
@@ -540,15 +909,62 @@ struct DensityDataset {
         dirty_vol = true;
     }
 
+    // The tree within the group 'parent', depth first: a group before what is within it, which names it (Group)
+    void serialize_level(viamd::serialization_state_t& state, const Tree& t, uint32_t parent, size_t depth) {
+        if (depth > t.count) return;
+        md_temp_scope_t temp = md_temp_begin();
+        int* kids = (int*)md_temp_alloc(temp, sizeof(int) * MD_MAX(t.count, (size_t)1));
+        const size_t n = representation_tree_children(kids, t.count, t.nodes, t.count, parent);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t k = (size_t)kids[i];
+            if (k < t.num_reps) {
+                const Representation& rep = reps[k].rep;
+                viamd::write_section_header(state, MD_STR_LIT("DensityVolumeRepresentation"));
+                if (rep.node.parent) viamd::write_int(state, MD_STR_LIT("Group"), (int)rep.node.parent);
+                representation_write_entries(state, app, rep);
+            } else {
+                const RepresentationGroup& g = groups[k - t.num_reps].group;
+                viamd::write_section_header(state, MD_STR_LIT("DensityVolumeGroup"));
+                viamd::write_int(state, MD_STR_LIT("Id"), (int)g.node.id);
+                if (g.node.parent) viamd::write_int(state, MD_STR_LIT("Group"), (int)g.node.parent);
+                viamd::write_str(state, MD_STR_LIT("Name"), md_str_from_cstr(g.name));
+                viamd::write_str(state, MD_STR_LIT("Filter"), md_str_from_cstr(g.filter.text));
+                viamd::write_bool(state, MD_STR_LIT("Enabled"), g.enabled);
+                serialize_level(state, t, g.node.id, depth + 1);
+            }
+        }
+        md_temp_end(temp);
+    }
+
     void serialize(viamd::serialization_state_t& state) {
         viamd::write_section_header(state, MD_STR_LIT("DensityVolumeDataset"));
         write_settings(state);
-        // Each representation of the reference structures in a section of its own after this one, with the entries
-        // of a representation of the Representations window
-        for (size_t i = 0; i < md_array_size(reps); ++i) {
-            viamd::write_section_header(state, MD_STR_LIT("DensityVolumeRepresentation"));
-            representation_write_entries(state, app, reps[i].rep);
+        // Its representations of the reference structures and their groups, each in a section of its own after this
+        // one, a representation with the entries of one of the Representations window
+        md_temp_scope_t temp = md_temp_begin();
+        serialize_level(state, tree(md_temp_allocator(temp)), 0, 0);
+        md_temp_end(temp);
+    }
+
+    // [DensityVolumeGroup]: last within the group it names, of those read before it (the sections are depth first)
+    void deserialize_group(viamd::deserialization_state_t& state) {
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        viamd::Entries e = viamd::read_entries(state, md_temp_allocator(temp));
+        int gid = 0, parent = 0;
+        viamd::get(e, MD_STR_LIT("Id"), gid);
+        viamd::get(e, MD_STR_LIT("Group"), parent);
+        DensityVolumeGroup* g = add_group(parent > 0 && find_group((uint32_t)parent) >= 0 ? (uint32_t)parent : 0);
+        // By the id the workspace gives it, which what is within it names, unless another has it
+        if (gid > 0 && find_group((uint32_t)gid) < 0) {
+            g->group.node.id = (uint32_t)gid;
+            next_group_id = MD_MAX(next_group_id, (uint32_t)gid + 1);
         }
+        viamd::get(e, MD_STR_LIT("Name"), g->group.name, sizeof(g->group.name));
+        viamd::get(e, MD_STR_LIT("Filter"), g->group.filter.text, sizeof(g->group.filter.text));
+        viamd::get(e, MD_STR_LIT("Enabled"), g->group.enabled);
+        viamd::entries_unread(e, MD_STR_LIT("DensityVolumeGroup"));
+        tree_normalize();
     }
 
     // The representation the entries of a workspace from before there were several are of
@@ -575,8 +991,17 @@ struct DensityDataset {
     }
 
     void deserialize_rep(viamd::deserialization_state_t& state) {
-        DensityVolumeRep* r = add_rep();
-        representation_read(&r->rep, state, MD_STR_LIT("DensityVolumeRepresentation"));
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        viamd::Entries e;
+        representation_entries(&e, state, md_temp_allocator(temp));
+        int parent = 0;
+        viamd::get(e, MD_STR_LIT("Group"), parent);
+        DensityVolumeRep* r = add_rep(RepresentationType::BallAndStick, ColorMapping::Type, parent > 0 && find_group((uint32_t)parent) >= 0 ? (uint32_t)parent : 0);
+        const RepresentationNode node = r->rep.node;
+        representation_read_entries(&r->rep, e);
+        r->rep.node = node;
+        viamd::entries_unread(e, MD_STR_LIT("DensityVolumeRepresentation"));
         // Only representations of atoms are drawn here
         if (r->rep.type > RepresentationType::Cartoon) {
             r->rep.type = RepresentationType::BallAndStick;
@@ -742,9 +1167,16 @@ struct DensityDataset {
                 dirty_vol = true;
             }
         }
-        // Put elsewhere (its voxels, or its base): written again, where it is now
+        // Put elsewhere: its texels written again when its voxels moved within its own frame (model_mat), only moved
+        // when its base moved it (as the base changes while it is dragged)
         const md_float4x4_t world = world_model();
-        if (md_memcmp(&volume_model, &world, sizeof(world)) != 0) dirty_vol = true;
+        if (md_memcmp(&volume_model_own, &model_mat, sizeof(model_mat)) != 0) dirty_vol = true;
+        if (!dirty_vol && md_memcmp(&volume_model, &world, sizeof(world)) != 0) {
+            volume_model = world;
+#if MD_ENABLE_GPU
+            if (volume_gpu) gpu_volume_place(volume_gpu, world);
+#endif
+        }
         if (dirty_vol) {
             if (vol_data) {
                 dirty_vol = false;
@@ -770,6 +1202,7 @@ struct DensityDataset {
                     data = out;
                 }
                 volume_model = world;
+                volume_model_own = model_mat;
 #if MD_ENABLE_GPU
                 if (!gpu_volume_upload(gpu_volume_ensure(&volume_gpu), MD_GPU_FORMAT_R32_FLOAT, dim, data, world)) {
                     MD_LOG_ERROR("Density Volume: the volume (%d x %d x %d) could not be put on the GPU", dim[0], dim[1], dim[2]);
@@ -982,7 +1415,7 @@ struct DensityDataset {
     }
 
     void draw_section_volume(ApplicationState* state) {
-        if (!prop::section("Volume")) return;
+        if (!prop::section("Source")) return;
         char preview[96] = "none";
         if (volume_key.path[0] != '\0') {
             series_label(preview, sizeof(preview), state, volume_key);
@@ -1111,113 +1544,294 @@ struct DensityDataset {
         prop::section_end();
     }
 
-    // A representation of the reference structures: its row (the arrow, its name, its buttons), and below it when it
-    // is open its properties, as in the Representations window
-    void draw_rep(ApplicationState* state, size_t idx, size_t* remove, size_t* clone) {
-        DensityVolumeRep& r = reps[idx];
+    // ## The tree, drawn: rows as in the Representations window - a handle to drag it by, its name, show/hide, duplicate
+    // and remove - and below a row when it is open its properties, in a grid of its own
+
+    struct TreeStyle {
+        float btn = 0.0f;
+        float gap = 0.0f;
+        float handle_w = 0.0f;     // The same on every row, whatever its icon, so that the names line up
+    };
+
+    static TreeStyle tree_style() {
+        TreeStyle st;
+        st.btn = ImGui::GetFrameHeight();
+        st.gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        st.handle_w = MD_MAX(ImGui::CalcTextSize(ICON_FA_GRIP_VERTICAL).x,
+                      MD_MAX(ImGui::CalcTextSize(ICON_FA_FOLDER).x, ImGui::CalcTextSize(ICON_FA_FOLDER_OPEN).x)) + 6.0f;
+        return st;
+    }
+
+    // The menu of a row, or of the reference structures' (node.id 0: the top level)
+    static void draw_tree_menu(DensityNodeRef node, DensityTreeActions* act) {
+        const bool group = node.id && node.group;
+        if (node.id == 0 || group) {
+            if (ImGui::MenuItem(ICON_FA_PLUS " Add representation")) {
+                act->add_rep = true;
+                act->add_into = group ? node.id : 0;
+            }
+            if (ImGui::MenuItem(ICON_FA_FOLDER_PLUS " Add representation group")) {
+                act->add_group = true;
+                act->add_into = group ? node.id : 0;
+            }
+        }
+        if (node.id == 0) return;
+        if (group) ImGui::Separator();
+        if (ImGui::MenuItem(ICON_FA_OBJECT_GROUP " Group")) act->wrap = node;
+        ImGui::SetItemTooltip("Put it in a new representation group, in its place");
+        if (group) {
+            if (ImGui::MenuItem(ICON_FA_OBJECT_UNGROUP " Ungroup")) act->ungroup = node.id;
+            ImGui::SetItemTooltip("Remove the representation group and keep what is in it, in its place");
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem(ICON_FA_COPY " Duplicate")) act->clone = node;
+        if (ImGui::MenuItem(ICON_FA_XMARK " Remove")) act->remove = node;
+    }
+
+    // The handle the row is dragged by, the first thing on it; whether it is hovered or held
+    static bool drag_handle(const TreeStyle& st, DensityNodeRef node, const char* name, ImVec2* min) {
+        ImGui::InvisibleButton("##handle", ImVec2(st.handle_w, st.btn));
+        *min = ImGui::GetItemRectMin();
+        const bool hovered = ImGui::IsItemHovered();
+        const bool hot = hovered || ImGui::IsItemActive();
+        if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None)) {
+            ImGui::SetDragDropPayload(DENSITY_NODE_DND, &node, sizeof(node));
+            if (node.group) ImGui::Text("%s %s", ICON_FA_FOLDER, name);
+            else            ImGui::TextUnformatted(name);
+            ImGui::EndDragDropSource();
+        } else if (hovered) {
+            ImGui::SetTooltip("Drag to move it: between others, or onto a representation group to put it in");
+        }
+        return hot;
+    }
+
+    static void handle_icon(const TreeStyle& st, ImVec2 min, const char* icon, ImU32 col) {
+        const ImVec2 size = ImGui::CalcTextSize(icon);
+        ImGui::GetWindowDrawList()->AddText(ImFloor(min + (ImVec2(st.handle_w, st.btn) - size) * 0.5f), col, icon);
+    }
+
+    // Where on a row something dropped goes: above it, below it or into it, by the height the mouse is at
+    static RepresentationDrop drop_zone(float t, bool group, bool open) {
+        if (group) {
+            if (t < 0.25f) return RepresentationDrop_Before;
+            if (t > 0.75f) return open ? RepresentationDrop_IntoFirst : RepresentationDrop_After;
+            return RepresentationDrop_IntoLast;
+        }
+        return t < 0.5f ? RepresentationDrop_Before : RepresentationDrop_After;
+    }
+
+    // The whole row as a place to drop on, of what is dragged within this dataset; x0 is where the row starts
+    void drop_target(DensityNodeRef node, bool open, const ImRect& row, float x0, DensityTreeActions* act) const {
+        if (!ImGui::BeginDragDropTargetCustom(row, ImGui::GetID("##drop"))) return;
+        const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(DENSITY_NODE_DND, ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+        if (payload && payload->DataSize == (int)sizeof(DensityNodeRef)) {
+            DensityNodeRef src;
+            md_memcpy(&src, payload->Data, sizeof(src));
+            const float t = (ImGui::GetMousePos().y - row.Min.y) / MD_MAX(row.GetHeight(), 1.0f);
+            const RepresentationDrop drop = drop_zone(t, node.group, open);
+            if (src.dataset == id && can_move(src, node, drop)) {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const ImU32 col = ImGui::GetColorU32(ImGuiCol_DragDropTarget);
+                switch (drop) {
+                case RepresentationDrop_Before:    dl->AddLine({x0, row.Min.y}, {row.Max.x, row.Min.y}, col, 2.0f); break;
+                case RepresentationDrop_After:     dl->AddLine({x0, row.Max.y}, {row.Max.x, row.Max.y}, col, 2.0f); break;
+                case RepresentationDrop_IntoFirst: dl->AddLine({x0 + ImGui::GetStyle().IndentSpacing, row.Max.y}, {row.Max.x, row.Max.y}, col, 2.0f); break;
+                case RepresentationDrop_IntoLast:  dl->AddRect({x0, row.Min.y}, row.Max, col, ImGui::GetStyle().FrameRounding, 0, 2.0f); break;
+                }
+                if (payload->IsDelivery()) {
+                    act->move.node = src;
+                    act->move.target = node;
+                    act->move.drop = drop;
+                }
+            }
+        }
+        ImGui::EndDragDropTarget();
+    }
+
+    // Show/hide, duplicate, remove, placed from the right edge
+    void row_buttons(const TreeStyle& st, bool* enabled, float right_x, DensityNodeRef node, DensityTreeActions* act) {
+        const ImVec2 size = {st.btn, st.btn};
+        ImGui::SameLine(right_x - 3.0f * (st.btn + st.gap), st.gap);
+        if (ImGui::Button(*enabled ? ICON_FA_EYE : ICON_FA_EYE_SLASH, size)) {
+            *enabled = !*enabled;
+            // What was hidden was not kept up to date
+            if (*enabled) tree_dirty();
+        }
+        ImGui::SetItemTooltip(node.group ? "Show/Hide the representation group and everything in it" : "Show/Hide");
+        ImGui::SameLine(0, st.gap);
+        if (ImGui::Button(ICON_FA_COPY, size)) act->clone = node;
+        ImGui::SetItemTooltip(node.group ? "Duplicate the representation group and everything in it" : "Duplicate");
+        ImGui::SameLine(0, st.gap);
+        if (ImGui::DeleteButton(ICON_FA_XMARK, size)) act->remove = node;
+        ImGui::SetItemTooltip(node.group ? "Remove the representation group and everything in it" : "Remove");
+    }
+
+    // A right click on the row opens its menu
+    void row_menu(const ImRect& row, DensityNodeRef node, DensityTreeActions* act) {
+        if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::IsWindowHovered() && row.Contains(ImGui::GetMousePos())) {
+            ImGui::OpenPopup("##menu");
+        }
+        if (ImGui::BeginPopup("##menu")) {
+            draw_tree_menu(node, act);
+            ImGui::EndPopup();
+        }
+    }
+
+    void draw_rep_row(ApplicationState* state, const TreeStyle& st, DensityVolumeRep& r, DensityTreeActions* act) {
         Representation& rep = r.rep;
+        const DensityNodeRef node = {id, rep.node.id, false};
+        ImGui::PushID("rep");
         ImGui::PushID((int)rep.node.id);
 
-        const float btn = ImGui::GetFrameHeight();
-        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-        const float right_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-
-        const bool open = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_AllowOverlap);
+        const ImVec2 row_min = ImGui::GetCursorScreenPos();
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const float right_x = ImGui::GetCursorPosX() + avail;
+        ImVec2 hmin;
+        const bool hot = drag_handle(st, node, rep.name, &hmin);
+        handle_icon(st, hmin, ICON_FA_GRIP_VERTICAL, ImGui::GetColorU32(hot ? ImGuiCol_Text : ImGuiCol_TextDisabled));
+        ImGui::SameLine(0, 0);
+        const bool open = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_AllowOverlap);
         ImGui::SameLine();
-        const float buttons = 3.0f * btn + 3.0f * gap;
-        ImGui::SetNextItemWidth(MD_MAX(right_x - ImGui::GetCursorPosX() - buttons, 1.0f));
-        const bool invalid = !rep.filter.result.success && !r.dirty && rep.filter.text[0] != '\0';
+        ImGui::SetNextItemWidth(MD_MAX(row_min.x + avail - ImGui::GetCursorScreenPos().x - 3.0f * (st.btn + st.gap) - st.gap, 1.0f));
+        const bool invalid = !rep.filter.result.success && !r.dirty && (rep.filter.text[0] != '\0' || rep.filter.result.error[0]);
         if (invalid) ImGui::PushInvalid();
         ImGui::InputText("##name", rep.name, sizeof(rep.name));
         if (invalid) {
             ImGui::PopInvalid();
             ImGui::SetItemTooltip("%s", rep.filter.result.error);
         }
-        ImGui::SameLine(right_x - buttons + gap, 0.0f);
-        if (ImGui::Button(rep.enabled ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) {
-            rep.enabled = !rep.enabled;
-        }
-        ImGui::SetItemTooltip("Show/Hide");
-        ImGui::SameLine(0.0f, gap);
-        if (ImGui::Button(ICON_FA_COPY, ImVec2(btn, btn))) {
-            *clone = idx;
-        }
-        ImGui::SetItemTooltip("Duplicate");
-        ImGui::SameLine(0.0f, gap);
-        if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) {
-            *remove = idx;
-        }
-        ImGui::SetItemTooltip("Remove");
+        row_buttons(st, &rep.enabled, right_x, node, act);
+        const ImRect row = {row_min, {row_min.x + avail, ImGui::GetItemRectMax().y}};
+        drop_target(node, open, row, row_min.x, act);
+        row_menu(row, node, act);
 
         if (open) {
+            prop::begin("density_representation");
             // Its type and geometry only say how what it picks is drawn: nothing is found again
             if (draw_representation_type(state, rep, true)) {
                 rep.type_is_valid = representation_particle_type_valid(*state, rep.type);
             }
-
-            // Completed within the first structure, as each is evaluated within its own
+            // Completed within its context in the first structure, as each is evaluated within its own
             script::FilterCtx ctx = filter_context(state);
-            if (md_array_size(structures) > 0) ctx.atoms = &structures[0];
-            prop::row("filter", "Evaluated within each reference structure: all is the structure, residue(1) its first residue.\n"
-                                "'out' reaches outside of it, as in a script: within(5, out resname(\"LIG\")).");
-            if (filter_input("##filter", &rep.filter, state->script.language, ctx, 0, nullptr, "all: the whole structure")) {
+            bool valid = true;
+            ctx.atoms = context_atoms(rep.node.parent, 0, &valid);
+            const DensityVolumeGroup* g = context_group(rep.node.parent);
+            prop::row("filter", g ? "Evaluated within what its group's filter picks in each reference structure: all is that, residue(1) its first residue"
+                                  : "Evaluated within each reference structure: all is the structure, residue(1) its first residue.\n"
+                                    "'out' reaches outside of it, as in a script: within(5, out resname(\"LIG\")).");
+            if (filter_input("##filter", &rep.filter, state->script.language, ctx, 0, nullptr, g ? "all: what its group picks" : "all: the whole structure")) {
                 r.dirty = true;
             }
-
             const bool one_row = representation_geometry_is_one_row(rep);
             if (one_row) draw_representation_geometry(state, rep);
             if (prop::section("Color")) {
-                if (draw_representation_coloring(state, rep)) {
-                    r.colors_dirty = true;
-                }
+                if (draw_representation_coloring(state, rep)) r.colors_dirty = true;
                 prop::section_end();
             }
             if (!one_row && prop::section("Geometry", false)) {
                 draw_representation_geometry(state, rep);
                 prop::section_end();
             }
+            prop::end();
             ImGui::Spacing();
             ImGui::TreePop();
         }
         ImGui::PopID();
+        ImGui::PopID();
     }
 
-    void draw_section_structures(ApplicationState* state) {
-        if (!prop::section_toggle("Reference structures", &show_reference_structures, nullptr, true,
-                                  "The structures the volume is accumulated around, aligned with it")) {
-            return;
+    void draw_group_row(ApplicationState* state, const TreeStyle& st, const Tree& t, DensityVolumeGroup& g, size_t depth, DensityTreeActions* act) {
+        RepresentationGroup& group = g.group;
+        const DensityNodeRef node = {id, group.node.id, true};
+        ImGui::PushID("group");
+        ImGui::PushID((int)group.node.id);
+
+        const ImVec2 row_min = ImGui::GetCursorScreenPos();
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const float right_x = ImGui::GetCursorPosX() + avail;
+        ImVec2 hmin;
+        const bool hot = drag_handle(st, node, group.name, &hmin);
+        ImGui::SameLine(0, 0);
+        ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+        const bool open = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_AllowOverlap);
+        // The folder: in the accent colour with a context of its own, in red one that does not evaluate
+        const bool has_filter = group_has_filter(g);
+        const bool invalid = has_filter && !group.filter.result.success && !g.dirty;
+        const ImU32 icon_col = invalid    ? ImGui::GetColorU32(ImVec4(0.9f, 0.3f, 0.3f, 1.0f))
+                             : has_filter ? ImGui::GetColorU32(ImGuiCol_CheckMark)
+                             : ImGui::GetColorU32(hot ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+        handle_icon(st, hmin, open ? ICON_FA_FOLDER_OPEN : ICON_FA_FOLDER, icon_col);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(MD_MAX(row_min.x + avail - ImGui::GetCursorScreenPos().x - 3.0f * (st.btn + st.gap) - st.gap, 1.0f));
+        ImGui::InputText("##name", group.name, sizeof(group.name));
+        if (has_filter) ImGui::SetItemTooltip("Context: %s%s%s", group.filter.text, invalid ? "\n" : "", invalid ? group.filter.result.error : "");
+        row_buttons(st, &group.enabled, right_x, node, act);
+        const ImRect row = {row_min, {row_min.x + avail, ImGui::GetItemRectMax().y}};
+        drop_target(node, open, row, row_min.x, act);
+        row_menu(row, node, act);
+
+        if (open) {
+            // Its filter, the first line within it, completed within the context it is in
+            char grid[48];
+            snprintf(grid, sizeof(grid), "density_group_%u_%u", id, group.node.id);
+            prop::begin(grid);
+            prop::row("context", "The filters within this group are evaluated within the atoms this picks in each reference structure,\n"
+                                 "as the left of 'in' in a script. Without one, it only groups.");
+            script::FilterCtx ctx = filter_context(state);
+            bool valid = true;
+            ctx.atoms = context_atoms(group.node.parent, 0, &valid);
+            if (filter_input("##context", &group.filter, state->script.language, ctx, 0, nullptr, "none: what is within sees the whole structure")) {
+                g.dirty = true;
+            }
+            prop::end();
+
+            // What is within a hidden group is drawn dimmed: hidden too, whatever its own eye says
+            const bool dim = !group.enabled;
+            if (dim) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.5f);
+            draw_tree_level(state, st, t, group.node.id, depth + 1, act);
+            if (dim) ImGui::PopStyleVar();
+            ImGui::TreePop();
         }
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+
+    void draw_tree_level(ApplicationState* state, const TreeStyle& st, const Tree& t, uint32_t parent, size_t depth, DensityTreeActions* act) {
+        if (depth > t.count) return;    // A cycle; normalizing breaks those
+        int* kids = (int*)md_alloc(state->allocator.frame, sizeof(int) * MD_MAX(t.count, (size_t)1));
+        const size_t n = representation_tree_children(kids, t.count, t.nodes, t.count, parent);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t k = (size_t)kids[i];
+            if (k < t.num_reps) draw_rep_row(state, st, reps[k], act);
+            else                draw_group_row(state, st, t, groups[k - t.num_reps], depth, act);
+        }
+    }
+
+    // The rows of the reference structures: how they are shown (in a grid of its own, grid), then their tree
+    void draw_structures(ApplicationState* state, DensityTreeActions* act) {
         const size_t shown = shown_structures();
         prop::row("superimposed", "Every structure the volume was accumulated over, each where it aligns with the reference, rather than the first only");
         ImGui::Checkbox("##ensemble", &show_reference_ensemble);
         if (structure_count > 0) {
             ImGui::SameLine();
-            if (show_reference_ensemble && structure_count > shown) {
-                ImGui::TextDisabled("%zu of %zu shown", shown, structure_count);
-            } else {
-                ImGui::TextDisabled("%zu structure%s", structure_count, structure_count == 1 ? "" : "s");
-            }
+            if (show_reference_ensemble && structure_count > shown) ImGui::TextDisabled("%zu of %zu shown", shown, structure_count);
+            else ImGui::TextDisabled("%zu structure%s", structure_count, structure_count == 1 ? "" : "s");
         }
         if (show_reference_ensemble && structure_count > 1) {
             prop::row("fade others", "How far the structures after the first go towards the background, which sets the first apart");
             ImGui::SliderFloat("##fade", &ensemble_fade, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         }
+        (void)state;
+        (void)act;
+    }
 
-        size_t remove = SIZE_MAX;
-        size_t clone = SIZE_MAX;
-        for (size_t i = 0; i < md_array_size(reps); ++i) {
-            draw_rep(state, i, &remove, &clone);
-        }
-        if (remove != SIZE_MAX) {
-            remove_rep(remove);
-        } else if (clone != SIZE_MAX) {
-            clone_rep(clone);
-        }
-        if (ImGui::Button(ICON_FA_PLUS " representation")) {
-            add_rep();
-        }
-        ImGui::SetItemTooltip("Another representation of the reference structures, a part of them picked by its filter");
-        prop::section_end();
+    void draw_tree(ApplicationState* state, DensityTreeActions* act) {
+        // The arrays are only read while the rows are drawn - every change waits in act - so the nodes hold till the end
+        const TreeStyle st = tree_style();
+        const Tree t = tree(state->allocator.frame);
+        if (t.count == 0) ImGui::TextDisabled("No representation: add one from " ICON_FA_ELLIPSIS_VERTICAL);
+        draw_tree_level(state, st, t, 0, 0, act);
     }
 
     // The edges of a box of the volume's texture space, in the colour, over the view, where its base puts it
@@ -1468,6 +2082,11 @@ struct DensityVolume : viamd::EventHandler {
         datasets[reading].deserialize_rep(state);
     }
 
+    void deserialize_group(viamd::deserialization_state_t& state) {
+        if (reading < 0 || (size_t)reading >= md_array_size(datasets)) return;
+        datasets[reading].deserialize_group(state);
+    }
+
     void deserialize_end() {
         for (size_t i = 0; i < md_array_size(datasets); ++i) {
             DensityDataset& d = datasets[i];
@@ -1540,54 +2159,319 @@ struct DensityVolume : viamd::EventHandler {
         prop::section_end();
     }
 
-    // The datasets: one row each, its eye, its name (a click shows its settings below), and a button that removes it
-    void draw_section_datasets(ApplicationState* state) {
-        if (!prop::section("Datasets")) return;
+    // ## The scene: each dataset, its volume, and its reference structures with their representations
+
+    // What a dataset is called: the volume it shows
+    static void dataset_label(char* buf, size_t cap, ApplicationState* state, const DensityDataset& d) {
+        if (d.selected()) series_label(buf, cap, state, d.volume_key);
+        else snprintf(buf, cap, "(no volume)");
+    }
+
+    // Where a dataset is turned about by its placement: the centre of its volume's box, in its own frame
+    static md_float3_t dataset_pivot(const DensityDataset& d) {
+        if (!d.has_extent) return md_float3_t{0, 0, 0};
+        return md_float4x4_mul_float3(d.model_mat, md_float3_t{0.5f, 0.5f, 0.5f}, 1.0f);
+    }
+
+    // The placement as an offset and turns about x, y and z (degrees, applied in that order) about the pivot, and back
+    static void placement_decompose(md_float3_t* offset, md_float3_t* degrees, const md_float4x4_t& M, md_float3_t pivot) {
+        // R(i, j) is M.elem[j][i]: column major
+        const float r20 = M.elem[0][2], r21 = M.elem[1][2], r22 = M.elem[2][2], r10 = M.elem[0][1], r00 = M.elem[0][0];
+        const float to_deg = 180.0f / 3.14159265f;
+        // + 0: no -0 shown
+        degrees->x = atan2f(r21, r22) * to_deg + 0.0f;
+        degrees->y = asinf(MD_CLAMP(-r20, -1.0f, 1.0f)) * to_deg + 0.0f;
+        degrees->z = atan2f(r10, r00) * to_deg + 0.0f;
+        // M p = R (p - c) + c + offset: the translation of M is c + offset - R c
+        const md_float3_t Rc = md_float4x4_mul_float3(M, pivot, 0.0f);
+        const md_float3_t t  = md_float3_t{M.elem[3][0], M.elem[3][1], M.elem[3][2]};
+        *offset = md_float3_add(md_float3_sub(t, pivot), Rc);
+    }
+
+    static md_float4x4_t placement_compose(md_float3_t offset, md_float3_t degrees, md_float3_t pivot) {
+        const float to_rad = 3.14159265f / 180.0f;
+        const md_quat_t q = md_quat_mul(md_quat_axis_angle(md_float3_t{0, 0, 1}, degrees.z * to_rad),
+                            md_quat_mul(md_quat_axis_angle(md_float3_t{0, 1, 0}, degrees.y * to_rad),
+                                        md_quat_axis_angle(md_float3_t{1, 0, 0}, degrees.x * to_rad)));
+        const md_float4x4_t R = md_float4x4_from_quat(q);
+        return md_float4x4_mul(md_float4x4_translate_float3(md_float3_add(pivot, offset)), md_float4x4_mul(R, md_float4x4_translate_float3(md_float3_mul1(pivot, -1.0f))));
+    }
+
+    // The first reference structure of a dataset at the frame shown, where M puts it: the atoms the filter picks of it (all
+    // of it when it is empty), and the positions of every atom of the system, those of the structure moved by M
+    bool fit_structure(ApplicationState* state, const DensityDataset& d, AtomFilter& filter, const md_float4x4_t& M,
+                       density_volume::Structure* out, md_allocator_i* alloc, char* err, size_t cap) {
+        if (md_array_size(d.structures) == 0 || md_array_size(d.structure_mats) == 0) {
+            char label[96];
+            dataset_label(label, sizeof(label), state, d);
+            snprintf(err, cap, "%s has no reference structure to fit by", label);
+            return false;
+        }
+        const size_t n = md_system_atom_count(&state->mold.sys);
+        const md_float3_t* src = (const md_float3_t*)state->mold.state.xyz;
+        if (!src || n == 0) {
+            snprintf(err, cap, "no coordinates");
+            return false;
+        }
+        md_bitset_t picked = d.structures[0];
+        if (!filter_is_all(filter.text)) {
+            script::FilterCtx ctx = filter_context(state);
+            ctx.atoms = &d.structures[0];
+            md_bitset_t res = md_bitset_empty_set();
+            if (!filter_evaluate(&filter, &res, state->script.language, ctx, alloc)) {
+                snprintf(err, cap, "%s", filter.result.error);
+                return false;
+            }
+            picked = res;
+        }
+        const md_float4x4_t W = M * d.structure_mats[0];
+        md_float3_t* xyz = (md_float3_t*)md_alloc(alloc, n * sizeof(md_float3_t));
+        md_memcpy(xyz, src, n * sizeof(md_float3_t));
+        md_array(int32_t) atoms = nullptr;
+        md_bitset_iter_t it = md_bitset_iter(picked);
+        while (md_bitset_iter_next(&it)) {
+            md_array_push(atoms, (int32_t)it.idx, alloc);
+            xyz[it.idx] = md_float4x4_mul_float3(W, src[it.idx], 1.0f);
+        }
+        *out = density_volume::Structure{&state->mold.sys, atoms, md_array_size(atoms), xyz};
+        return true;
+    }
+
+    // Superimposes d onto the dataset it is to be fitted onto: its base becomes what puts its first reference structure on
+    // the other's, where the other is, by the atoms its fit filter picks of each (Kabsch by mass)
+    void fit(ApplicationState* state, DensityDataset& d) {
+        d.fit_failed = true;
+        d.fit_msg[0] = '\0';
+        const DensityDataset* onto = nullptr;
+        for (size_t i = 0; i < md_array_size(datasets); ++i) if (datasets[i].id == d.fit_onto && &datasets[i] != &d) onto = &datasets[i];
+        if (!onto) {
+            snprintf(d.fit_msg, sizeof(d.fit_msg), "No dataset to superimpose it onto");
+            return;
+        }
+        md_temp_scope_t temp = md_temp_begin();
+        md_allocator_i* ta = md_temp_allocator(temp);
+        density_volume::Structure a, b;
+        density_volume::Alignment al;
+        if (fit_structure(state, *onto, d.fit_filter, onto->base, &a, ta, d.fit_msg, sizeof(d.fit_msg)) &&
+            fit_structure(state, d, d.fit_filter, md_float4x4_ident(), &b, ta, d.fit_msg, sizeof(d.fit_msg)) &&
+            density_volume::superpose(&al, a, b, d.fit_msg, sizeof(d.fit_msg))) {
+            md_float4x4_t B = md_float4x4_from_float3x3(al.R);
+            B.col[3] = md_float4_from_float3(al.t, 1.0f);
+            d.base = B;
+            d.fit_failed = false;
+            snprintf(d.fit_msg, sizeof(d.fit_msg), "Fitted by %zu heavy atoms (of %zu and %zu), %.2f \xC3\x85 apart%s",
+                     al.matched, al.other_heavy, al.this_heavy, al.rmsd, al.incomplete ? "; the search gave up" : "");
+        }
+        md_temp_end(temp);
+    }
+
+    // Where the dataset is in the window's space: moved and turned by hand, or superimposed on another
+    void draw_placement(ApplicationState* state, DensityDataset& d) {
+        const md_float3_t pivot = dataset_pivot(d);
+        md_float3_t offset, degrees;
+        placement_decompose(&offset, &degrees, d.base, pivot);
+        bool changed = false;
+        prop::row("offset (\xC3\x85)", "Where it is moved to, from where its volume and structures are");
+        changed |= ImGui::DragFloat3("##offset", offset.elem, 0.1f, 0.0f, 0.0f, "%.2f");
+        prop::row("turn (deg)", "Turned about x, then y, then z, about the centre of its volume");
+        changed |= ImGui::DragFloat3("##turn", degrees.elem, 0.5f, -180.0f, 180.0f, "%.1f");
+        if (changed) d.base = placement_compose(offset, degrees, pivot);
+
+        // Onto another: the combo, the atoms it fits by, and the button
+        const size_t count = md_array_size(datasets);
+        prop::row("superimpose onto", "Another dataset: its first reference structure and this one's put on each other, by the atoms 'by' picks of each.\n"
+                                      "Copies of a molecule pair in order; others by what they have in common.");
+        char preview[96] = "none";
+        for (size_t i = 0; i < count; ++i) if (datasets[i].id == d.fit_onto && &datasets[i] != &d) dataset_label(preview, sizeof(preview), state, datasets[i]);
+        if (ImGui::BeginCombo("##onto", preview)) {
+            for (size_t i = 0; i < count; ++i) {
+                if (&datasets[i] == &d) continue;
+                char label[112];
+                dataset_label(label, sizeof(label), state, datasets[i]);
+                ImGui::PushID((int)datasets[i].id);
+                if (ImGui::Selectable(label, datasets[i].id == d.fit_onto)) d.fit_onto = datasets[i].id;
+                ImGui::PopID();
+            }
+            if (count < 2) ImGui::TextDisabled("Add another dataset to superimpose onto");
+            ImGui::EndCombo();
+        }
+        prop::row("by", "The atoms of each first reference structure it is fitted by, within the structure: all of it when empty");
+        script::FilterCtx ctx = filter_context(state);
+        if (md_array_size(d.structures) > 0) ctx.atoms = &d.structures[0];
+        filter_input("##fit_by", &d.fit_filter, state->script.language, ctx, 0, nullptr, "all: the whole structure");
+
+        prop::row("");
+        bool onto_ok = false;
+        for (size_t i = 0; i < count; ++i) onto_ok |= datasets[i].id == d.fit_onto && &datasets[i] != &d;
+        const float w = (prop::control_width() - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        ImGui::BeginDisabled(!onto_ok);
+        if (ImGui::Button(ICON_FA_CROSSHAIRS " Fit", ImVec2(w, 0))) fit(state, d);
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Places it once: it stays where it is put until it is fitted or moved again");
+        ImGui::SameLine();
+        if (ImGui::Button("Reset", ImVec2(w, 0))) {
+            d.base = md_float4x4_ident();
+            d.fit_msg[0] = '\0';
+        }
+        ImGui::SetItemTooltip("Where its volume and structures are, over the other datasets");
+        if (d.fit_msg[0]) prop::hint("%s", d.fit_msg);
+    }
+
+    // A row of the scene that is not a representation: an icon and a name, folding what is below it, and buttons at its
+    // right end (n of them, drawn by the caller after it). Returns whether it is open.
+    static bool scene_row(const char* id, const char* text, bool selected, int buttons, bool default_open = true) {
+        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_SpanAvailWidth;
+        if (default_open) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+        if (selected) flags |= ImGuiTreeNodeFlags_Selected;
+        (void)buttons;
+        return ImGui::TreeNodeEx(id, flags, "%s", text);
+    }
+
+    // The buttons at the right end of the row just drawn, from the left: n of them
+    static void scene_row_buttons_at(int n) {
         const float btn = ImGui::GetFrameHeight();
         const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-        size_t remove = SIZE_MAX;
-        for (size_t i = 0; i < md_array_size(datasets); ++i) {
-            DensityDataset& d = datasets[i];
-            ImGui::PushID((int)d.id);
-            if (ImGui::Button(d.visible ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) {
-                d.visible = !d.visible;
-            }
-            ImGui::SetItemTooltip(d.visible ? "Hide" : "Show");
-            ImGui::SameLine(0.0f, gap);
-            char label[96];
-            if (d.selected()) series_label(label, sizeof(label), state, d.volume_key);
-            else snprintf(label, sizeof(label), "(no volume)");
-            const float right_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-            if (ImGui::Selectable(label, selected == i, ImGuiSelectableFlags_AllowOverlap, ImVec2(MD_MAX(right_x - ImGui::GetCursorPosX() - btn - gap, 1.0f), btn))) {
-                selected = (uint32_t)i;
-            }
-            ImGui::SameLine(right_x - btn, 0.0f);
-            if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) remove = i;
-            ImGui::SetItemTooltip("Remove the dataset");
-            ImGui::PopID();
+        const float right = ImGui::GetItemRectMax().x;
+        ImGui::SameLine();
+        ImGui::SetCursorScreenPos(ImVec2(right - (float)n * (btn + gap) + gap, ImGui::GetItemRectMin().y));
+    }
+
+    void draw_volume_node(ApplicationState* state, DensityDataset& d) {
+        const float btn = ImGui::GetFrameHeight();
+        const bool open = scene_row("##volume", ICON_FA_CUBE "  Volume", false, 1);
+        scene_row_buttons_at(1);
+        if (ImGui::Button(d.show_volume ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) d.show_volume = !d.show_volume;
+        ImGui::SetItemTooltip("Show/Hide the volume");
+        if (open) {
+            prop::begin("density_volume_settings");
+            d.draw_section_volume(state);
+            d.draw_section_rendering();
+            d.draw_section_clipping();
+            d.draw_section_compare(state);
+            prop::end();
+            ImGui::TreePop();
         }
-        if (remove != SIZE_MAX) remove_dataset(remove);
-        ImGui::BeginDisabled(md_array_size(datasets) >= DENSITY_VOLUME_MAX_DATASETS);
-        if (ImGui::Button(ICON_FA_PLUS " dataset")) {
-            if (add_dataset()) selected = (uint32_t)md_array_size(datasets) - 1;
+    }
+
+    void draw_reference_node(ApplicationState* state, DensityDataset& d) {
+        const float btn = ImGui::GetFrameHeight();
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        DensityTreeActions act;
+        const bool open = scene_row("##reference", ICON_FA_ATOM "  Reference structures", false, 2);
+        const ImRect row = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
+        // Dropped on the row: last at the top level of its tree
+        if (ImGui::BeginDragDropTargetCustom(row, ImGui::GetID("##drop_top"))) {
+            const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(DENSITY_NODE_DND, ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (payload && payload->DataSize == (int)sizeof(DensityNodeRef)) {
+                DensityNodeRef src;
+                md_memcpy(&src, payload->Data, sizeof(src));
+                const DensityNodeRef top = {d.id, 0, false};
+                if (src.dataset == d.id && d.can_move(src, top, RepresentationDrop_IntoLast)) {
+                    ImGui::GetWindowDrawList()->AddRect(row.Min, row.Max, ImGui::GetColorU32(ImGuiCol_DragDropTarget), ImGui::GetStyle().FrameRounding, 0, 2.0f);
+                    if (payload->IsDelivery()) {
+                        act.move.node = src;
+                        act.move.target = top;
+                        act.move.drop = RepresentationDrop_IntoLast;
+                    }
+                }
+            }
+            ImGui::EndDragDropTarget();
         }
-        ImGui::EndDisabled();
-        ImGui::SetItemTooltip("Another volume shown with the others, with its own reference structures (at most %d)", (int)DENSITY_VOLUME_MAX_DATASETS);
-        prop::section_end();
+        scene_row_buttons_at(2);
+        if (ImGui::Button(ICON_FA_ELLIPSIS_VERTICAL "##add", ImVec2(btn, btn))) ImGui::OpenPopup("##reference_menu");
+        ImGui::SetItemTooltip("Add a representation, or a group of them, whose filter is the context of what is in it");
+        if (ImGui::BeginPopup("##reference_menu")) {
+            DensityDataset::draw_tree_menu(DensityNodeRef{d.id, 0, false}, &act);
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (ImGui::Button(d.show_reference_structures ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) {
+            d.show_reference_structures = !d.show_reference_structures;
+            if (d.show_reference_structures) d.tree_dirty();
+        }
+        ImGui::SetItemTooltip("Show/Hide the structures the volume is accumulated around, aligned with it");
+        if (open) {
+            prop::begin("density_reference");
+            d.draw_structures(state, &act);
+            if (prop::section("Placement", false)) {
+                draw_placement(state, d);
+                prop::section_end();
+            }
+            prop::end();
+            d.draw_tree(state, &act);
+            ImGui::TreePop();
+        }
+        d.apply(act);
+    }
+
+    void draw_dataset(ApplicationState* state, size_t k, size_t* remove) {
+        DensityDataset& d = datasets[k];
+        const float btn = ImGui::GetFrameHeight();
+        const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+        ImGui::PushID((int)d.id);
+        char label[128], text[160];
+        dataset_label(label, sizeof(label), state, d);
+        snprintf(text, sizeof(text), ICON_FA_LAYER_GROUP "  %s", label);
+        const bool open = scene_row("##dataset", text, selected == k, 3);
+        if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen()) selected = (uint32_t)k;
+        ImGui::SetItemTooltip("A dataset: a volume and the structures it is accumulated around, placed in the view. The menu bar's\n"
+                              "Property, and a volume dropped on the view, go to the one selected.");
+        // A volume dragged onto the row is the one it shows
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(VOLUME_SERIES_DND)) {
+                d.volume_key = ((const SeriesDragPayload*)payload->Data)->key;
+                d.volume_member = 0;
+                selected = (uint32_t)k;
+            }
+            ImGui::EndDragDropTarget();
+        }
+        scene_row_buttons_at(3);
+        if (ImGui::Button(d.visible ? ICON_FA_EYE : ICON_FA_EYE_SLASH, ImVec2(btn, btn))) {
+            d.visible = !d.visible;
+            if (d.visible) d.tree_dirty();
+        }
+        ImGui::SetItemTooltip("Show/Hide the dataset");
+        ImGui::SameLine(0, gap);
+        if (ImGui::Button(ICON_FA_ELLIPSIS_VERTICAL "##menu", ImVec2(btn, btn))) ImGui::OpenPopup("##dataset_menu");
+        ImGui::SetItemTooltip("The volume it shows");
+        if (ImGui::BeginPopup("##dataset_menu")) {
+            ImGui::SeparatorText("Volume");
+            d.draw_volume_choices(state);
+            if (d.volume_count > 1) {
+                ImGui::SeparatorText("Volume of the array");
+                d.draw_member_slider(state, 160.0f);
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) *remove = k;
+        ImGui::SetItemTooltip("Remove the dataset");
+
+        if (open) {
+            const bool dim = !d.visible;
+            if (dim) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.5f);
+            draw_volume_node(state, d);
+            draw_reference_node(state, d);
+            if (dim) ImGui::PopStyleVar();
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
     }
 
     void draw_panel(ApplicationState* state) {
-        prop::begin("density_volume");
-        draw_section_datasets(state);
-        if (DensityDataset* d = current()) {
-            ImGui::PushID((int)d->id);
-            d->draw_section_volume(state);
-            d->draw_section_compare(state);
-            d->draw_section_rendering();
-            d->draw_section_structures(state);
-            d->draw_section_clipping();
-            ImGui::PopID();
+        ImGui::BeginDisabled(md_array_size(datasets) >= DENSITY_VOLUME_MAX_DATASETS);
+        if (ImGui::Button(ICON_FA_PLUS " Dataset")) {
+            if (add_dataset()) selected = (uint32_t)md_array_size(datasets) - 1;
         }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Another volume shown with the others, with its own reference structures and placement (at most %d)",
+                              (int)DENSITY_VOLUME_MAX_DATASETS);
+        ImGui::Separator();
+        size_t remove = SIZE_MAX;
+        for (size_t k = 0; k < md_array_size(datasets); ++k) draw_dataset(state, k, &remove);
+        if (remove != SIZE_MAX) remove_dataset(remove);
+        ImGui::Spacing();
+        prop::begin("density_volume");
         draw_section_overlays();
         prop::end();
     }
@@ -1617,7 +2501,7 @@ struct DensityVolume : viamd::EventHandler {
                 for (size_t j = 0; j < ns; ++j) mats[j] = ds.base * ds.structure_mats[j];
                 for (size_t i = 0; i < md_array_size(ds.reps); ++i) {
                     const DensityVolumeRep& r = ds.reps[i];
-                    if (!r.rep.enabled || !r.rep.type_is_valid || r.dirty || md_array_size(r.colors) != num_atoms) continue;
+                    if (!ds.rep_shown(r) || !r.rep.type_is_valid || r.dirty || md_array_size(r.colors) != num_atoms) continue;
                     const uint32_t first = (uint32_t)md_array_size(colors);
                     md_array_push(colors, r.colors, temp);
                     const bool faded = md_array_size(r.faded) == num_atoms;
@@ -1629,7 +2513,7 @@ struct DensityVolume : viamd::EventHandler {
                     }
                 }
             }
-            if (ds.volume_gpu && (ds.dvr.enabled || ds.iso.enabled) && vol_count < DENSITY_VOLUME_MAX_DATASETS) {
+            if (ds.show_volume && ds.volume_gpu && (ds.dvr.enabled || ds.iso.enabled) && vol_count < DENSITY_VOLUME_MAX_DATASETS) {
                 PanelVolume& vol = vols[vol_count++];
                 vol.volume = ds.volume_gpu;
                 vol.clip_min = ds.clip_volume.min;
@@ -1865,7 +2749,7 @@ struct DensityVolume : viamd::EventHandler {
             int legend_row = 0;
             for (size_t k = 0; legend.enabled && k < md_array_size(datasets); ++k) {
                 const DensityDataset& ds = datasets[k];
-                if (!ds.visible || !ds.selected() || !ds.dvr.enabled) continue;
+                if (!ds.visible || !ds.show_volume || !ds.selected() || !ds.dvr.enabled) continue;
                 ImVec2 canvas_ext = canvas_p1 - canvas_p0;
                 ImVec2 cmap_ext = {MD_MIN(canvas_ext.x * 0.5f, 250.0f), MD_MIN(canvas_ext.y * 0.25f, 30.0f)};
                 ImVec2 cmap_pad = {10, 10};
@@ -1960,6 +2844,8 @@ struct DensityVolume : viamd::EventHandler {
                     deserialize(state);
                 } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeDataset"))) {
                     deserialize_dataset(state);
+                } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeGroup"))) {
+                    deserialize_group(state);
                 } else if (md_str_eq(section, MD_STR_LIT("DensityVolumeRepresentation"))) {
                     deserialize_rep(state);
                 }

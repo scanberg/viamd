@@ -48,6 +48,8 @@ void gpu_volume_set(uint32_t id, md_gpu_texture_t tex, md_gpu_texture_t normals,
 bool gpu_volume_upload(uint32_t id, md_gpu_format_t format, const int dim[3], const void* data, const md_float4x4_t& texture_to_world);
 // ... by nothing
 void gpu_volume_clear(uint32_t id);
+// Where it is alone: its texels and their version kept (what is read of them stays valid), what is drawn of it moved
+void gpu_volume_place(uint32_t id, const md_float4x4_t& texture_to_world);
 
 uint64_t gpu_volume_version(uint32_t id);
 // Counted up with every write of any volume
