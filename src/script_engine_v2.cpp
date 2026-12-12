@@ -264,6 +264,7 @@ uint32_t output_flags(const Program* p, md_str_t name) {
     if (o->flags & MD_VIAL_OUTPUT_DISTRIBUTION) f |= OUTPUT_DISTRIBUTION;
     if (o->flags & MD_VIAL_OUTPUT_PERIODIC)     f |= OUTPUT_PERIODIC;
     if (o->flags & MD_VIAL_OUTPUT_VOLUME)       f |= OUTPUT_VOLUME;
+    if (o->flags & MD_VIAL_OUTPUT_POINT_CLOUD)  f |= OUTPUT_VOLUME | OUTPUT_POINT_CLOUD;   // shown as the volume it makes
     if (o->flags & MD_VIAL_OUTPUT_SDF)          f |= OUTPUT_SDF;
     if (o->flags & MD_VIAL_OUTPUT_MATRIX)       f |= OUTPUT_MATRIX;
     return f;
