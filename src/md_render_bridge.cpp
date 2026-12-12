@@ -1,4 +1,5 @@
 #include "md_render_bridge.h"
+#include <core/md_sort.h>
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -617,6 +618,21 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
             MdRenderBridge::Replica::Tmpl& T = R.t[t];
             if (u.second != T.atoms) { R.skipped++; continue; }
             T.base.push_back(u.first);
+        }
+    }
+    // each template's molecules in an order near in space (a Morton curve through their first atoms): md_render
+    // culls its instances in groups of 64 consecutive ones (INST_GROUP) by each group's bound
+    if (st && st->xyz) {
+        std::vector<md_float3_t> p;
+        std::vector<uint32_t> order, sorted;
+        for (auto& T : R.t) {
+            const size_t n = T.base.size();
+            if (n < 128) continue;
+            p.resize(n); order.resize(n); sorted.resize(n);
+            for (size_t k = 0; k < n; ++k) p[k] = st->xyz[T.base[k]];
+            md_sort_spatial(order.data(), &p[0].x, sizeof(md_float3_t), n);
+            for (size_t k = 0; k < n; ++k) sorted[k] = T.base[order[k]];
+            T.base.swap(sorted);
         }
     }
     uint32_t first = 0;
