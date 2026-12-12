@@ -2693,6 +2693,14 @@ static void read_representation(viamd::Entries& e, Representation& rep) {
     read_isolines(e, w, v.isolines);
 }
 
+void representation_entries(viamd::Entries* out, viamd::deserialization_state_t& state, md_allocator_i* alloc) {
+    *out = viamd::read_entries(state, representation_aliases, alloc);
+}
+
+void representation_read_entries(Representation* rep, viamd::Entries& e) {
+    read_representation(e, *rep);
+}
+
 void representation_read(Representation* rep, viamd::deserialization_state_t& state, md_str_t section) {
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };

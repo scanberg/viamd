@@ -192,36 +192,79 @@ bool align(Alignment* out, const md_system_t* sys, const int32_t* atoms, size_t 
     int32_t* oatoms = (int32_t*)md_alloc(temp, other.num_atoms * sizeof(int32_t));
     for (size_t i = 0; i < other.num_atoms; ++i) oatoms[i] = (int32_t)i;
 
-    md_mcs_desc_t desc = {};
-    desc.a = {sys, atoms, count, xyz};
-    desc.b = {&osys, oatoms, other.num_atoms, (const md_float3_t*)ostate.xyz};
+    ok = superpose(out, Structure{sys, atoms, count, xyz}, Structure{&osys, oatoms, other.num_atoms, (const md_float3_t*)ostate.xyz}, err, err_cap);
+    if (!ok && out->matched > 0 && out->matched < 3) {
+        fail(err, err_cap, "%zu heavy atoms in common: too few to place the other volume by", out->matched);
+    }
+    md_arena_allocator_destroy(temp);
+    (void)alloc;
+    return ok;
+}
+
+// The heavy atoms of a structure, in its order
+static size_t heavy_atoms(int32_t* out, const Structure& s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.count; ++i) {
+        if (md_atom_atomic_number(&s.sys->atom, (size_t)s.atoms[i]) > 1) out[n++] = s.atoms[i];
+    }
+    return n;
+}
+
+bool superpose(Alignment* out, const Structure& a, const Structure& b, char* err, size_t err_cap) {
+    *out = Alignment{};
+    if (!a.sys || !a.atoms || !a.count || !a.xyz) return fail(err, err_cap, "no structure to superpose onto");
+    if (!b.sys || !b.atoms || !b.count || !b.xyz) return fail(err, err_cap, "no structure to superpose");
+    md_allocator_i* temp = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+
+    int32_t* ha = (int32_t*)md_alloc(temp, a.count * sizeof(int32_t));
+    int32_t* hb = (int32_t*)md_alloc(temp, b.count * sizeof(int32_t));
+    const size_t na = heavy_atoms(ha, a);
+    const size_t nb = heavy_atoms(hb, b);
+    out->this_heavy = na;
+    out->other_heavy = nb;
+
+    // Copies of one molecule: the same elements in the same order pair as they are, with no search
+    bool in_order = na == nb && na > 0;
+    for (size_t i = 0; in_order && i < na; ++i) {
+        in_order = md_atom_atomic_number(&a.sys->atom, (size_t)ha[i]) == md_atom_atomic_number(&b.sys->atom, (size_t)hb[i]);
+    }
+
+    const int32_t* pa = ha;
+    const int32_t* pb = hb;
+    size_t n = na;
+    bool ok = true;
     md_mcs_result_t res = {};
-    ok = md_mcs(&res, &desc, temp);
-    if (ok) {
-        out->matched = res.count;
-        out->this_heavy = res.a_heavy;
-        out->other_heavy = res.b_heavy;
-        out->incomplete = res.incomplete;
+    if (!in_order) {
+        md_mcs_desc_t desc = {};
+        desc.a = {a.sys, a.atoms, a.count, a.xyz};
+        desc.b = {b.sys, b.atoms, b.count, b.xyz};
+        ok = md_mcs(&res, &desc, temp);
+        if (!ok) {
+            fail(err, err_cap, "the common substructure could not be searched");
+        } else {
+            out->incomplete = res.incomplete;
+            pa = res.a;
+            pb = res.b;
+            n = res.count;
+        }
     }
-    if (ok && res.count < 3) {
-        ok = fail(err, err_cap, "%zu heavy atoms in common: too few to place the other volume by", res.count);
-    } else if (!ok) {
-        fail(err, err_cap, "the common substructure could not be searched");
+    if (ok) {
+        out->matched = n;
+        if (n < 3) ok = fail(err, err_cap, "%zu heavy atoms in common: too few to superpose by", n);
     }
     if (ok) {
-        // Kabsch by mass over the pairs: the other's centre onto this one's, then the rotation
-        const size_t n = res.count;
+        // Kabsch by mass over the pairs: b's centre onto a's, then the rotation
         md_float4_t* p = (md_float4_t*)md_alloc(temp, n * sizeof(md_float4_t));
         md_float4_t* q = (md_float4_t*)md_alloc(temp, n * sizeof(md_float4_t));
         double wsum = 0, cp[3] = {0}, cq[3] = {0};
         for (size_t i = 0; i < n; ++i) {
-            const float w = md_atom_mass(&sys->atom, (size_t)res.a[i]);
-            const md_float3_t a = xyz[res.a[i]], b = ostate.xyz[res.b[i]];
-            p[i] = md_float4_t{a.x, a.y, a.z, w};
-            q[i] = md_float4_t{b.x, b.y, b.z, w};
+            const float w = md_atom_mass(&a.sys->atom, (size_t)pa[i]);
+            const md_float3_t x = a.xyz[pa[i]], y = b.xyz[pb[i]];
+            p[i] = md_float4_t{x.x, x.y, x.z, w};
+            q[i] = md_float4_t{y.x, y.y, y.z, w};
             wsum += w;
-            cp[0] += w * a.x; cp[1] += w * a.y; cp[2] += w * a.z;
-            cq[0] += w * b.x; cq[1] += w * b.y; cq[2] += w * b.z;
+            cp[0] += w * x.x; cp[1] += w * x.y; cp[2] += w * x.z;
+            cq[0] += w * y.x; cq[1] += w * y.y; cq[2] += w * y.z;
         }
         const md_float3_t comp = {(float)(cp[0] / wsum), (float)(cp[1] / wsum), (float)(cp[2] / wsum)};
         const md_float3_t comq = {(float)(cq[0] / wsum), (float)(cq[1] / wsum), (float)(cq[2] / wsum)};
@@ -240,7 +283,6 @@ bool align(Alignment* out, const md_system_t* sys, const int32_t* atoms, size_t 
     }
     md_mcs_result_free(&res);
     md_arena_allocator_destroy(temp);
-    (void)alloc;
     return ok;
 }
 

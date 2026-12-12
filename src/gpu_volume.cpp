@@ -167,6 +167,14 @@ void gpu_volume_set(uint32_t id, md_gpu_texture_t tex, md_gpu_texture_t normals,
     e->v.version = ++g.version;
 }
 
+void gpu_volume_place(uint32_t id, const md_float4x4_t& texture_to_world) {
+    Entry* e = find(id);
+    if (!e || md_float4x4_equal(e->v.texture_to_world, texture_to_world)) return;
+    e->v.texture_to_world = texture_to_world;
+    // What is drawn changed (views that cache their image compare the version of any), not the texels
+    g.version += 1;
+}
+
 bool gpu_volume_upload(uint32_t id, md_gpu_format_t format, const int dim[3], const void* data, const md_float4x4_t& texture_to_world) {
     if (!find(id) || !g.stream || !data || dim[0] <= 0 || dim[1] <= 0 || dim[2] <= 0) return false;
     md_gpu_texture_desc_t desc = {};

@@ -18,6 +18,7 @@
 namespace viamd {
 struct serialization_state_t;
 struct deserialization_state_t;
+struct Entries;
 }
 
 // --- Representations ---
@@ -193,6 +194,11 @@ void representation_write_entries(viamd::serialization_state_t& state, const App
 // Reads them, from the entries of the current section up to the next header (section: its name, for the log), and the
 // keys of a workspace from before the paths
 void representation_read(Representation* rep, viamd::deserialization_state_t& state, md_str_t section);
+// The same in two steps, for a section that holds more than a representation's entries (another window's): its entries,
+// with the keys of older workspaces where they are now, which the caller reads what else it holds from, then those of the
+// representation read into rep. The entries are the caller's to report unread (viamd::entries_unread).
+void representation_entries(viamd::Entries* out, viamd::deserialization_state_t& state, md_allocator_i* alloc);
+void representation_read_entries(Representation* rep, viamd::Entries& e);
 // True when the section was one of the above, which it has then read
 bool representations_deserialize(ApplicationState* app, md_str_t section, viamd::deserialization_state_t& state);
 

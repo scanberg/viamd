@@ -145,6 +145,53 @@ UTEST(density_volume_core, align) {
     md_arena_allocator_destroy(alloc);
 }
 
+// Two copies of a structure, one turned and moved: superposed back exactly, paired in order; and with an atom less in
+// one, paired by their common substructure, as exactly
+UTEST(density_volume_core, superpose) {
+    const Peptide* p = peptide();
+    ASSERT_TRUE(p != nullptr);
+    std::vector<int32_t> atoms;
+    for (size_t r = 0; r < 3; ++r) {
+        const md_urange_t ar = md_system_residue_atom_range(&p->sys, r);
+        for (uint32_t i = ar.beg; i < ar.end; ++i) atoms.push_back((int32_t)i);
+    }
+    const size_t n = p->state.num_atoms;
+    const md_float3_t* xyz = (const md_float3_t*)p->state.xyz;
+    const md_float3x3_t R0 = rotation(-0.7f, 0.4f, 2.5f);
+    const md_float3_t t0 = {-8.0f, 2.0f, 4.0f};
+    std::vector<md_float3_t> moved(n);
+    for (size_t i = 0; i < n; ++i) moved[i] = md_float3_add(md_float3x3_mul_float3(R0, xyz[i]), t0);
+
+    const Structure a = {&p->sys, atoms.data(), atoms.size(), xyz};
+    Alignment al;
+    char err[128] = "";
+    ASSERT_TRUE(superpose(&al, a, Structure{&p->sys, atoms.data(), atoms.size(), moved.data()}, err, sizeof(err)));
+    EXPECT_EQ(al.this_heavy, al.matched);
+    EXPECT_LT(al.rmsd, 1e-3);
+    for (int32_t i : atoms) {
+        const md_float3_t back = md_float3_add(md_float3x3_mul_float3(al.R, moved[i]), al.t);
+        EXPECT_LT(md_float3_length(md_float3_sub(back, xyz[i])), 2e-3f);
+    }
+
+    // Without its first heavy atom: no longer in order
+    std::vector<int32_t> fewer;
+    bool dropped = false;
+    for (int32_t i : atoms) {
+        if (!dropped && md_atom_atomic_number(&p->sys.atom, i) > 1) { dropped = true; continue; }
+        fewer.push_back(i);
+    }
+    ASSERT_TRUE(superpose(&al, a, Structure{&p->sys, fewer.data(), fewer.size(), moved.data()}, err, sizeof(err)));
+    EXPECT_EQ(al.other_heavy, al.matched);
+    EXPECT_LT(al.rmsd, 1e-3);
+    for (int32_t i : fewer) {
+        const md_float3_t back = md_float3_add(md_float3x3_mul_float3(al.R, moved[i]), al.t);
+        EXPECT_LT(md_float3_length(md_float3_sub(back, xyz[i])), 2e-3f);
+    }
+
+    // Nothing to superpose
+    EXPECT_FALSE(superpose(&al, a, Structure{}, err, sizeof(err)));
+}
+
 // A field linear in space is sampled exactly by trilinear interpolation: through a turn and a move, from a grid of
 // other steps, the values are the field's where the other grid reaches and 0 where it does not
 UTEST(density_volume_core, resample) {

@@ -58,6 +58,19 @@ struct Alignment {
     bool   incomplete = false;  // The search gave up: matched is the most it found
 };
 
+// A structure: atoms of sys, at xyz, the positions of every atom of sys (indexed by atom)
+struct Structure {
+    const md_system_t* sys = nullptr;
+    const int32_t*     atoms = nullptr;
+    size_t             count = 0;
+    const md_float3_t* xyz = nullptr;
+};
+
+// b superposed on a: x_a = R x_b + t, by mass over the heavy atoms they pair. Paired in order when the two have the same
+// heavy atoms in the same order (copies of a molecule), else by their maximum common substructure (md_mcs). False with
+// a reason when fewer than three heavy atoms pair.
+bool superpose(Alignment* out, const Structure& a, const Structure& b, char* err = nullptr, size_t err_cap = 0);
+
 // This structure, atoms of sys, at xyz: the positions of every atom of sys, in this volume's frame. False when the
 // cube has no atoms or fewer than three heavy atoms are common, which places nothing.
 bool align(Alignment* out, const md_system_t* sys, const int32_t* atoms, size_t count, const md_float3_t* xyz, const Cube& other,
