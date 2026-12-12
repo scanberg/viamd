@@ -1534,6 +1534,9 @@ static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const
     return l.addr;
 }
 
+// The replicas' templates' groups of 64 molecules drawn as their aggregates below this size on screen (pixels)
+static constexpr float REPLICA_AGGREGATE_PX = 16.0f;
+
 static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol_atoms_t& atoms, const md_render_mol_rep_t& mr_in, md_allocator_i* alloc,
                  BridgeRep* r = nullptr) {
     md_render_batch_t*& o = *out;
@@ -1592,6 +1595,9 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             const size_t at = md_array_size(o);
             if (!put(T, m, T.dynamic, T.attr_off)) continue;
             any = true;
+            // a group of 64 of its molecules under so many pixels across drawn as one flat ellipsoid of their
+            // statistics (md_render's aggregates; picked as nothing, md_render_bridge_hit)
+            for (size_t k = at; k < md_array_size(o); ++k) o[k].aggregate_px = REPLICA_AGGREGATE_PX;
             if (T.set_base.size() < 2) continue;
             for (size_t k = at; k < md_array_size(o); ++k) {
                 o[k].coord_set       = T.set_of.data();
@@ -3150,6 +3156,7 @@ bool md_render_bridge_hit(ApplicationState* state, PickingHit* hit) {
     hit->surface_coord = {(float)found->x + 0.5f, (float)b->height - (float)found->y - 0.5f};
     hit->depth         = found->key ? 1.0f - found->depth : 1.0f;
     if (!found->key) return true;
+    if (found->key >> 63) return true;      // an aggregate of a group of molecules (aggregate_px): its depth, no atom
     // A dipole's arrow picks as md_gl's (its group's range, keyed by its vector attribute); the cells' edges as none
     if (found && is_shape_key(found->key)) {
         const uint32_t what = (uint32_t)((found->key >> 8) & 0xFF);
