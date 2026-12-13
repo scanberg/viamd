@@ -279,11 +279,11 @@ ViewTransform compute_optimal_view(const md_float3_t& center, const md_float3_t&
     return result;
 }
 
-// We use an exponential interpolation of the deltas with a common factor
-static double animate_interpolation_factor(double dt, double target_factor) {
-    dt = MD_CLAMP(dt, 1.0 / 1000.0, 1.0 / 20.0);
-    const double INV_TARGET_DT = 100.0;
-    return target_factor * dt * INV_TARGET_DT;
+// The part of the way a step of dt goes: exactly exponential, so that n steps of dt / n go as far as one of dt (what is
+// left after them, exp(-rate dt), whatever n); a long frame (a hitch) goes nearly all the way rather than past it
+static double animate_interpolation_factor(double dt, double rate) {
+    if (!(dt > 0.0) || !(rate > 0.0)) return 0.0;
+    return 1.0 - exp(-rate * dt);
 }
 
 // Within these of the target, an animation is at the target: the exponential approach would go on in the last bits
@@ -291,10 +291,10 @@ static double animate_interpolation_factor(double dt, double target_factor) {
 static const double SNAP_RELATIVE = 1.0e-5;     // of the position and the distance, relative to the distance
 static const double SNAP_ANGLE    = 1.0e-5;     // of the orientation, in radians (a pixel is about 1e-4 at most)
 
-void camera_animate(ViewTransform* current, const ViewTransform& target, double dt, double target_factor) {
+void camera_animate(ViewTransform* current, const ViewTransform& target, double dt, double rate) {
     MD_ASSERT(current);
 
-    double interpolation_factor = animate_interpolation_factor(dt, target_factor);
+    double interpolation_factor = animate_interpolation_factor(dt, rate);
 
     md_float3_t pos[2] = {current->position, target.position};
     md_quat_t ori[2] = {current->orientation, target.orientation};
