@@ -6,6 +6,7 @@
 #include <viamd_event.h>
 #include <window_menu.h>
 #include <viamd.h>
+#include <float.h>
 #include <serialization_utils.h>
 #include <representation.h>
 #include <color_scale.h>
@@ -111,18 +112,38 @@ static bool filter_is_all(const char* text) {
 // How a volume is drawn: through a transfer function (direct volume rendering) or as isosurfaces, within a clip box.
 // Of a dataset, and of a comparison of two. Signed values (a difference) are drawn through a diverging colormap whose
 // middle is to be 0: transparent there, opaque away from it either way.
+// A density's transfer function to start from, as a representation's (es_volume_map_update): the colour map, the
+// opacity rising from 0 over the range
+static TransferFunction density_tf_default() {
+    TransferFunction tf = {};
+    tf.colormap = DEFAULT_COLORMAP;
+    transfer_function_ramp(&tf, 0.0f);
+    return tf;
+}
+
+// The bins of the histogram behind a transfer function's editor
+constexpr int DENSITY_TF_HIST_BINS = 128;
+
 struct DensityLook {
+    // Direct volume rendering: a transfer function (transfer_function.h), edited as a representation's is
+    // (transfer_function_widget.h), over a histogram of what is drawn
     struct {
         bool enabled = true;
-        struct {
-            uint32_t lut[PANEL_TRANSFER_RES] = {};   // RGBA8 (ImU32): md_compose's transfer function, and the legend's
-            float alpha_scale = 1.f;
-            int colormap = DEFAULT_COLORMAP;
-            bool dirty = true;
-            float min_val = 0.0f;
-            float max_val = 1.0f;
-        } tf;
+        TransferFunction tf = density_tf_default();
+        TransferFunctionView view = {};
+        bool range_auto = true;                     // its range to be taken from the values when they come (new ones)
+        uint32_t lut[PANEL_TRANSFER_RES] = {};      // RGBA8 (ImU32): tf baked, md_compose's and the legend's
+        uint64_t lut_hash = 0;                      // of the tf it was baked of
     } dvr;
+
+    // What the editor shows of the values drawn from the field (DensityVolume::look_values): their range and histogram
+    // over the view, and what they are of (keys of the field's version and the mix, and of the view)
+    struct {
+        uint64_t key = 0;
+        float    lo = 0.0f, hi = 0.0f;
+        uint64_t hist_key = 0;
+        float    counts[DENSITY_TF_HIST_BINS] = {};
+    } stats;
 
     struct {
         bool enabled = false;
@@ -137,20 +158,55 @@ struct DensityLook {
     } clip_volume;
     md_float4_t clip_volume_color = {1,0,0,1};
 
-    bool signed_values = false;
+    bool signed_values = false;     // set up for values about 0 (set_signed)
+    bool signed_only = false;       // always (a comparison's)
 
-    // The colour map's colours, and an opacity rising with the value (with its distance from the middle, signed) to a
-    // third (that of a slab 1/150 of the box thick), scaled
+    // The transfer function baked into the table md_compose reads, as a representation's is (tf_texture,
+    // md_render_bridge.cpp): the colour map's sRGB colour, the opacity of a slab 1/150 of the box thick
     void update_transfer() {
-        if (!dvr.tf.dirty) return;
-        dvr.tf.dirty = false;
+        const uint64_t h = transfer_function_hash(dvr.tf);
+        if (h == dvr.lut_hash) return;
+        dvr.lut_hash = h;
+        float f[PANEL_TRANSFER_RES * 4];
+        transfer_function_bake_rgba(dvr.tf, f, PANEL_TRANSFER_RES);
         for (int i = 0; i < PANEL_TRANSFER_RES; ++i) {
-            const float t = (float)i / (float)(PANEL_TRANSFER_RES - 1);
-            const float u = signed_values ? fabsf(2.0f * t - 1.0f) : t;
-            ImVec4 c = ImPlot::SampleColormap(t, dvr.tf.colormap);
-            c.w = MD_CLAMP(MD_MIN(160.0f * u * u, 0.341176f) * dvr.tf.alpha_scale, 0.0f, 1.0f);
-            dvr.tf.lut[i] = ImGui::ColorConvertFloat4ToU32(c);
+            uint32_t c = 0;
+            for (int k = 0; k < 4; ++k) c |= (uint32_t)(MD_CLAMP(f[4 * i + k], 0.0f, 1.0f) * 255.0f + 0.5f) << (8 * k);
+            dvr.lut[i] = c;
         }
+    }
+
+    // Set up for values about 0 (signed): symmetric about it, the colour map diverging, transparent at 0
+    void set_signed(float r) {
+        signed_values = true;
+        dvr.tf.symmetric = true;
+        dvr.tf.colormap = COLOR_SCALE_COLORMAP_RDBU;
+        transfer_function_set_range(&dvr.tf, -r, r);
+        transfer_function_ramp_magnitude(&dvr.tf, 0.1f);
+    }
+
+    // The range from the values [lo, hi], once, when they come: about 0 where they are of either sign (set up for that,
+    // as a representation's signed field is), else from 0 (or from lo, when the values are all past 0) to hi
+    bool take_range(float lo, float hi) {
+        if (!(hi > lo)) return false;
+        dvr.range_auto = false;
+        const float r = MD_MAX(fabsf(lo), fabsf(hi));
+        if (signed_only || (lo < 0.0f && hi > 0.0f)) {
+            if (signed_values) transfer_function_set_range(&dvr.tf, -r, r);
+            else set_signed(r);
+        } else {
+            if (signed_values) {
+                // Of one sign now: set up as a density's again
+                signed_values = false;
+                const TransferFunction d = density_tf_default();
+                dvr.tf.symmetric = false;
+                dvr.tf.colormap = d.colormap;
+                transfer_function_ramp(&dvr.tf, 0.0f);
+            }
+            transfer_function_set_range(&dvr.tf, lo > 0.0f ? 0.0f : lo, hi > 0.0f ? hi : 0.0f);
+        }
+        dvr.view.fit = 1;
+        return true;
     }
 
     // A value of the volume: logarithmic from 0 for densities, linear either way of 0 for signed values
@@ -162,7 +218,9 @@ struct DensityLook {
         return ImGui::SliderFloat(id, v, lo, hi, "%.3f", ImGuiSliderFlags_Logarithmic);
     }
 
-    void draw_section_rendering() {
+    // hist: the histogram of what is drawn over the editor's view (dvr.view), may be null; data_lo, data_hi: the
+    // values' range, equal when not known
+    void draw_section_rendering(const TransferFunctionHistogram* hist, float data_lo, float data_hi) {
         if (!prop::section("Rendering")) return;
         // One or the other (or neither): the two are separate renderers and never mixed
         const char* modes[] = {"Off", "Direct volume rendering", "Isosurfaces"};
@@ -173,41 +231,13 @@ struct DensityLook {
             iso.enabled = mode == 2;
         }
         // The span of the sliders: densities from 0, signed values about 0
-        const float span = signed_values ? MD_MAX(MD_MAX(fabsf(dvr.tf.min_val), fabsf(dvr.tf.max_val)) * 4.0f, 1e-3f) : 1000.0f;
+        const float tf_mag = MD_MAX(fabsf(dvr.tf.range_beg), fabsf(dvr.tf.range_end));
+        const float span = signed_values ? MD_MAX(tf_mag * 4.0f, 1e-3f) : 1000.0f;
         if (dvr.enabled) {
-            prop::row("colormap");
-            const ImVec2 size = {prop::control_width(), ImGui::GetFrameHeight()};
-            if (ImPlot::ColormapButton(ImPlot::GetColormapName(dvr.tf.colormap), size, dvr.tf.colormap)) {
-                ImGui::OpenPopup("Colormap Selector");
-            }
-            if (ImGui::BeginPopup("Colormap Selector")) {
-                for (int map = 4; map < ImPlot::GetColormapCount(); ++map) {
-                    if (ImPlot::ColormapButton(ImPlot::GetColormapName(map), size, map)) {
-                        dvr.tf.colormap = map;
-                        dvr.tf.dirty = true;
-                        ImGui::CloseCurrentPopup();
-                    }
-                }
-                ImGui::EndPopup();
-            }
-            prop::row("opacity", signed_values ? "Scale of the opacity of the transfer function, which rises away from the middle of the colormap either way"
-                                               : "Scale of the opacity of the transfer function");
-            if (ImGui::SliderFloat("##alpha_scale", &dvr.tf.alpha_scale, 0.001f, 10.f, "%.3f", ImGuiSliderFlags_Logarithmic)) {
-                dvr.tf.dirty = true;
-            }
-            prop::row("min value", "The value at the start of the colormap");
-            value_slider("##tf_min", &dvr.tf.min_val, signed_values ? -span : 0.0f, dvr.tf.max_val);
-            prop::row("max value", "The value at the end of the colormap");
-            value_slider("##tf_max", &dvr.tf.max_val, dvr.tf.min_val, span);
-            if (signed_values) {
-                prop::row("");
-                if (ImGui::Button("symmetric about 0")) {
-                    const float m = MD_MAX(fabsf(dvr.tf.min_val), fabsf(dvr.tf.max_val));
-                    dvr.tf.min_val = -m;
-                    dvr.tf.max_val = m;
-                }
-                ImGui::SetItemTooltip("The middle of the colormap, where it is transparent, at 0");
-            }
+            // The transfer function's editor, as a representation's volume has it
+            ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.5f);
+            transfer_function_editor("##tf", &dvr.tf, &dvr.view, hist, data_lo, data_hi, false, ImGui::GetContentRegionAvail().x, 150.0f);
+            ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.5f);
         }
         if (iso.enabled) {
             // Each isosurface: its value and colour
@@ -239,7 +269,7 @@ struct DensityLook {
             ImGui::BeginDisabled(iso.count >= MD_COUNTOF(iso.values));
             if (ImGui::Button(ICON_FA_PLUS " add")) {
                 size_t idx = iso.count++;
-                iso.values[idx] = signed_values ? dvr.tf.max_val * 0.5f : 0.1f;
+                iso.values[idx] = signed_values ? tf_mag * 0.5f : 0.1f;
                 iso.colors[idx] = { 0.2f, 0.1f, 0.9f, 1.0f };
             }
             ImGui::EndDisabled();
@@ -279,10 +309,7 @@ struct DensityLook {
     void write_look(viamd::serialization_state_t& s, viamd::PathPrefix p) const {
         viamd::PathPrefix d = p.sub("Dvr");
         viamd::write_bool(s, d("Enabled"), dvr.enabled);
-        viamd::write_named(s, d("Colormap"), dvr.tf.colormap, color_scale_colormap_name);
-        viamd::write_flt(s, d("AlphaScale"), dvr.tf.alpha_scale);
-        const float range[2] = { dvr.tf.min_val, dvr.tf.max_val };
-        viamd::write_flt_vec(s, d("Range"), range, 2);
+        write_transfer_function(s, d, dvr.tf);
         viamd::PathPrefix i = p.sub("Iso");
         viamd::write_bool(s, i("Enabled"), iso.enabled);
         viamd::write_int(s, i("Level"), (int)iso.count);
@@ -300,13 +327,25 @@ struct DensityLook {
     void read_look(viamd::Entries& e, viamd::PathPrefix p) {
         viamd::PathPrefix d = p.sub("Dvr");
         viamd::get(e, d("Enabled"), dvr.enabled);
-        viamd::get_named(e, d("Colormap"), dvr.tf.colormap, color_scale_colormap_index);
-        viamd::get(e, d("AlphaScale"), dvr.tf.alpha_scale);
-        float range[2];
-        if (viamd::get(e, d("Range"), range, 2)) {
-            dvr.tf.min_val = range[0];
-            dvr.tf.max_val = range[1];
+        // Workspaces from before the editor: an opacity scale of a curve rising to a third of a slab's at 5% of the
+        // range (from the middle either way, signed) and flat after
+        float alpha_scale = 0.0f;
+        if (viamd::get(e, d("AlphaScale"), alpha_scale)) {
+            dvr.tf.opacity = MD_CLAMP(0.341176f * alpha_scale, 0.0f, 1.0f);
+            if (signed_values) {
+                const TransferFunctionPoint pts[5] = {{0.0f, 1.0f}, {0.477f, 1.0f}, {0.5f, 0.0f}, {0.523f, 1.0f}, {1.0f, 1.0f}};
+                dvr.tf.num_points = 5;
+                for (int k = 0; k < 5; ++k) dvr.tf.points[k] = pts[k];
+            } else {
+                dvr.tf.num_points = 3;
+                dvr.tf.points[0] = {0.0f, 0.0f}; dvr.tf.points[1] = {0.046f, 1.0f}; dvr.tf.points[2] = {1.0f, 1.0f};
+            }
         }
+        float range[2];
+        if (viamd::get(e, d("Range"), range, 2)) dvr.range_auto = false;
+        read_transfer_function(e, d, dvr.tf);
+        signed_values = signed_only || dvr.tf.symmetric;
+        dvr.view.fit = 1;
         viamd::PathPrefix i = p.sub("Iso");
         viamd::get(e, i("Enabled"), iso.enabled);
         int count = (int)iso.count;
@@ -323,7 +362,6 @@ struct DensityLook {
         viamd::get(e, c("Color"), clip_volume_color);
         // Workspaces from before the two were exclusive can have both on: DVR wins, as it did by default
         if (dvr.enabled && iso.enabled) iso.enabled = false;
-        dvr.tf.dirty = true;
     }
 };
 
@@ -448,6 +486,20 @@ struct DensityDataset : DensityLook {
 
     // A cloud's smoothing (Å): > 0 every group's, else the script's (its sigma=, else each group's own, from the vdW radii)
     float sigma = 0.0f;
+
+    // Of what it shows (its source, property, member, cube file, relative to bulk or not): another, and the transfer
+    // function's range is taken from its values again. 0 until the first update, which only notes it (as it is loaded).
+    uint64_t shown_key = 0;
+    uint64_t range_from = 0;    // the version of its values (values_version) the range is not to be taken from: the old ones
+
+    // Of its values as they are drawn: its deposit in the field, or its volume on the GPU
+    uint64_t values_version() const {
+#if MD_ENABLE_GPU
+        return on_field ? deposit_key : gpu_volume_version(volume_gpu);
+#else
+        return 0;
+#endif
+    }
 
     bool show_reference_structures = true;
     bool show_reference_ensemble = false;
@@ -1283,6 +1335,22 @@ struct DensityDataset : DensityLook {
 
         update_transfer();
 
+        {
+            uint64_t k = md_hash64(&source, sizeof(source), 0x5b0e);
+            k = md_hash64(volume_key.path, strnlen(volume_key.path, sizeof(volume_key.path)), k);
+            k = md_hash64(&volume_key.source, sizeof(volume_key.source), k);
+            k = md_hash64(&volume_key.period, sizeof(volume_key.period), k);
+            k = md_hash64(&volume_member, sizeof(volume_member), k);
+            k = md_hash64(cube.path, strnlen(cube.path, sizeof(cube.path)), k);
+            k = md_hash64(&relative_to_bulk, sizeof(relative_to_bulk), k);
+            k |= 1;
+            if (shown_key && k != shown_key) {
+                dvr.range_auto = true;
+                range_from = values_version();
+            }
+            shown_key = k;
+        }
+
         if (cube.load) {
             cube.load = false;
             cube_read();
@@ -1998,17 +2066,14 @@ struct DensityComparison : DensityLook {
     uint64_t      key = 0;
     bool          has_extent = false;
     double        covered = 0;          // Of A's voxels, the fraction B reaches
-    bool          auto_range = true;    // The colormap's range set from the first difference made, about 0
     char          msg[192] = "";
     // Of two datasets in the window's field: drawn from it, A's channel less B's (mix), in A's box
     bool          mixed = false;
     float         mix[4] = {};
 
     DensityComparison() {
-        signed_values = true;
-        dvr.tf.colormap = ImPlotColormap_RdBu;
-        dvr.tf.min_val = -1.0f;
-        dvr.tf.max_val = 1.0f;
+        signed_only = true;
+        set_signed(1.0f);
     }
 };
 
@@ -2166,22 +2231,7 @@ struct DensityVolume : viamd::EventHandler {
             gpu_volume_destroy(&c.volume_gpu);
 #endif
             c.volume_model = A->world_model();
-            if (c.auto_range) {
-                // Its range, about 0, from the field read back once
-                if (const float* rgba = field_host(state)) {
-                    const size_t n = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2];
-                    float max_abs = 0.0f;
-                    for (size_t i = 0; i < n; ++i) {
-                        const float* t = rgba + 4 * i;
-                        max_abs = MD_MAX(max_abs, fabsf(c.mix[0] * t[0] + c.mix[1] * t[1] + c.mix[2] * t[2] + c.mix[3] * t[3]));
-                    }
-                    c.auto_range = false;
-                    if (max_abs > 0.0f) {
-                        c.dvr.tf.min_val = -max_abs;
-                        c.dvr.tf.max_val = max_abs;
-                    }
-                }
-            }
+            // Its range taken from the values with the others' (update_ranges)
             if (c.relative_to_bulk && !rel) snprintf(c.msg, sizeof(c.msg), "Not both have a bulk density: compared as they are");
             return;
         }
@@ -2221,11 +2271,7 @@ struct DensityVolume : viamd::EventHandler {
                 out[i] = g.values[i] * sa - out[i] * sb;
                 max_abs = MD_MAX(max_abs, fabsf(out[i]));
             }
-            if (c.auto_range && max_abs > 0.0f) {
-                c.auto_range = false;
-                c.dvr.tf.min_val = -max_abs;
-                c.dvr.tf.max_val = max_abs;
-            }
+            if (c.dvr.range_auto) c.take_range(-max_abs, max_abs);
             c.volume_model = world;
 #if MD_ENABLE_GPU
             const int dim[3] = { (int)g.dim[2], (int)g.dim[1], (int)g.dim[0] };
@@ -2241,6 +2287,133 @@ struct DensityVolume : viamd::EventHandler {
 #endif
         }
         if (c.relative_to_bulk && !rel) snprintf(c.msg, sizeof(c.msg), "Not both have a bulk density: compared as they are");
+    }
+
+    // ## The values a look draws: their range and histogram, for its transfer function
+
+    // An R32F volume on the GPU (gpu_volume's range and histogram, as a representation's), or the field's channels mixed
+    struct LookValues {
+        uint32_t gpu = 0;
+        bool     field = false;
+        float    mix[4] = {};
+    };
+
+    LookValues look_values(const DensityDataset& d) const {
+        LookValues v;
+        if (d.channel >= 0 && field.volume_gpu) {
+            v.field = true;
+            v.mix[d.channel] = d.relative_to_bulk && d.volume_bulk > 0.0 ? (float)(1.0 / d.volume_bulk) : 1.0f;
+        } else {
+            v.gpu = d.volume_gpu;
+        }
+        return v;
+    }
+
+    LookValues look_values(const DensityComparison& c) const {
+        LookValues v;
+        if (c.mixed) {
+            v.field = true;
+            for (int k = 0; k < 4; ++k) v.mix[k] = c.mix[k];
+        } else {
+            v.gpu = c.volume_gpu;
+        }
+        return v;
+    }
+
+    // The range of its values: false when they are not there
+    bool look_range(ApplicationState* state, DensityLook& L, const LookValues& v, float* lo, float* hi) {
+#if MD_ENABLE_GPU
+        if (v.gpu) return gpu_volume_value_range(v.gpu, lo, hi);
+        if (!v.field || !field.field) return false;
+        uint64_t key = md_hash64(&field.version, sizeof(field.version), 0x1a9e);
+        key = md_hash64(v.mix, sizeof(v.mix), key) | 1;
+        if (L.stats.key != key) {
+            const float* rgba = field_host(state);
+            if (!rgba) return false;
+            const size_t n = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2];
+            float a = FLT_MAX, b = -FLT_MAX;
+            for (size_t i = 0; i < n; ++i) {
+                const float* t = rgba + 4 * i;
+                const float x = v.mix[0] * t[0] + v.mix[1] * t[1] + v.mix[2] * t[2] + v.mix[3] * t[3];
+                a = MD_MIN(a, x);
+                b = MD_MAX(b, x);
+            }
+            L.stats.lo = a;
+            L.stats.hi = b;
+            L.stats.key = key;
+            L.stats.hist_key = 0;
+        }
+        *lo = L.stats.lo;
+        *hi = L.stats.hi;
+        return L.stats.lo <= L.stats.hi;
+#else
+        (void)state; (void)L; (void)v; (void)lo; (void)hi;
+        return false;
+#endif
+    }
+
+    // Its histogram over [lo, hi], DENSITY_TF_HIST_BINS bins: null when its values are not there
+    const float* look_histogram(ApplicationState* state, DensityLook& L, const LookValues& v, float lo, float hi) {
+#if MD_ENABLE_GPU
+        if (!(hi > lo)) return nullptr;
+        if (v.gpu) return gpu_volume_histogram(v.gpu, lo, hi, DENSITY_TF_HIST_BINS);
+        float a, b;
+        if (!look_range(state, L, v, &a, &b)) return nullptr;
+        uint64_t key = md_hash64(&L.stats.key, sizeof(L.stats.key), 0x4157);
+        key = md_hash64(&lo, sizeof(lo), key);
+        key = md_hash64(&hi, sizeof(hi), key) | 1;
+        if (L.stats.hist_key != key) {
+            const float* rgba = field_host(state);
+            if (!rgba) return nullptr;
+            const size_t n = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2];
+            for (int i = 0; i < DENSITY_TF_HIST_BINS; ++i) L.stats.counts[i] = 0.0f;
+            const float scale = (float)DENSITY_TF_HIST_BINS / (hi - lo);
+            for (size_t i = 0; i < n; ++i) {
+                const float* t = rgba + 4 * i;
+                const float x = (v.mix[0] * t[0] + v.mix[1] * t[1] + v.mix[2] * t[2] + v.mix[3] * t[3] - lo) * scale;
+                if (x >= 0.0f && x < (float)DENSITY_TF_HIST_BINS) L.stats.counts[(int)x] += 1.0f;
+            }
+            L.stats.hist_key = key;
+        }
+        return L.stats.counts;
+#else
+        (void)state; (void)L; (void)v; (void)lo; (void)hi;
+        return nullptr;
+#endif
+    }
+
+    // The ranges to be taken from the values (new ones) taken, once they are there: a dataset's from values other than
+    // those it had when what it shows changed; a comparison made on the CPU takes its own as it is made
+    void update_ranges(ApplicationState* state) {
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            DensityDataset& d = datasets[i];
+            if (!d.dvr.range_auto || !d.has_extent) continue;
+            const uint64_t ver = d.values_version();
+            if (!ver || ver == d.range_from) continue;
+            float lo, hi;
+            if (look_range(state, d, look_values(d), &lo, &hi)) d.take_range(lo, hi);
+        }
+        for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+            DensityComparison& c = comparisons[i];
+            if (!c.dvr.range_auto || !c.mixed) continue;
+            float lo, hi;
+            if (look_range(state, c, look_values(c), &lo, &hi)) c.take_range(lo, hi);
+        }
+    }
+
+    // A look's Rendering section, its transfer function's editor over the histogram of its values
+    void draw_look_rendering(ApplicationState* state, DensityLook& L, const LookValues& v) {
+        float lo = 0.0f, hi = 0.0f;
+        const bool have = L.dvr.enabled && look_range(state, L, v, &lo, &hi);
+        const float* counts = have ? look_histogram(state, L, v, (float)L.dvr.view.x_min, (float)L.dvr.view.x_max) : nullptr;
+        TransferFunctionHistogram hist = {};
+        if (counts) {
+            hist.counts = counts;
+            hist.bins = DENSITY_TF_HIST_BINS;
+            hist.lo = (float)L.dvr.view.x_min;
+            hist.hi = (float)L.dvr.view.x_max;
+        }
+        L.draw_section_rendering(counts ? &hist : nullptr, have ? lo : 0.0f, have ? hi : 0.0f);
     }
 
     // ## The field of the point clouds
@@ -2613,7 +2786,7 @@ struct DensityVolume : viamd::EventHandler {
             viamd::get(e, p("Visible"), c->visible);
             viamd::get(e, p("RelativeToBulk"), c->relative_to_bulk);
             c->read_look(e, p);
-            c->auto_range = false;
+            c->dvr.range_auto = false;
         }
         viamd::entries_unread(e, MD_STR_LIT("DensityVolumeComparison"));
     }
@@ -2716,6 +2889,7 @@ struct DensityVolume : viamd::EventHandler {
         for (size_t i = 0; i < md_array_size(comparisons); ++i) {
             update_comparison(state, comparisons[i]);
         }
+        update_ranges(state);
         // Where the datasets shown are, all of them: the view looks at that, and goes there when it is asked to
         md_float3_t lo = {}, hi = {};
         bool any = false;
@@ -2977,7 +3151,7 @@ struct DensityVolume : viamd::EventHandler {
                                field.desc.dims[0], field.desc.dims[1], field.desc.dims[2], field.desc.voxel, m * rel);
                 }
             }
-            d.draw_section_rendering();
+            draw_look_rendering(state, d, look_values(d));
             d.draw_section_clipping();
             prop::end();
             ImGui::TreePop();
@@ -3149,22 +3323,22 @@ struct DensityVolume : viamd::EventHandler {
         if (open) {
             prop::begin("density_comparison");
             prop::row("A", "The dataset compared, whose voxels and placement the comparison has");
-            if (dataset_combo(state, "##a", &c.a)) c.auto_range = true;
+            if (dataset_combo(state, "##a", &c.a)) c.dvr.range_auto = true;
             prop::row("less B", "The dataset subtracted, sampled at A's voxels");
-            if (dataset_combo(state, "##b", &c.b)) c.auto_range = true;
+            if (dataset_combo(state, "##b", &c.b)) c.dvr.range_auto = true;
             prop::row("");
             if (ImGui::Button(ICON_FA_RIGHT_LEFT " swap")) {
                 const uint32_t t = c.a;
                 c.a = c.b;
                 c.b = t;
-                c.auto_range = true;
+                c.dvr.range_auto = true;
             }
             ImGui::SetItemTooltip("B less A instead, on B's voxels");
             prop::row("relative to bulk", "Each divided by its own bulk density, where both have one: how many times bulk, A's less B's");
-            if (ImGui::Checkbox("##relative_to_bulk", &c.relative_to_bulk)) c.auto_range = true;
+            if (ImGui::Checkbox("##relative_to_bulk", &c.relative_to_bulk)) c.dvr.range_auto = true;
             if (c.has_extent && !isnan(c.covered)) prop::hint("B reaches %.0f%% of A's voxels", 100.0 * c.covered);
             if (c.msg[0]) prop::hint("%s", c.msg);
-            c.draw_section_rendering();
+            draw_look_rendering(state, c, look_values(c));
             c.draw_section_clipping();
             prop::end();
             ImGui::TreePop();
@@ -3263,9 +3437,9 @@ struct DensityVolume : viamd::EventHandler {
                     vol.clip_max = ds.clip_volume.max;
                 }
                 if (ds.dvr.enabled) {
-                    vol.transfer = ds.dvr.tf.lut;
-                    vol.transfer_range[0] = ds.dvr.tf.min_val;
-                    vol.transfer_range[1] = ds.dvr.tf.max_val;
+                    vol.transfer = ds.dvr.lut;
+                    vol.transfer_range[0] = ds.dvr.tf.range_beg;
+                    vol.transfer_range[1] = ds.dvr.tf.range_end;
                 } else {
                     vol.iso_count = (uint32_t)ds.iso.count;
                     vol.iso_values = ds.iso.values;
@@ -3293,9 +3467,9 @@ struct DensityVolume : viamd::EventHandler {
                     vol.clip_max = c.clip_volume.max;
                 }
                 if (c.dvr.enabled) {
-                    vol.transfer = c.dvr.tf.lut;
-                    vol.transfer_range[0] = c.dvr.tf.min_val;
-                    vol.transfer_range[1] = c.dvr.tf.max_val;
+                    vol.transfer = c.dvr.lut;
+                    vol.transfer_range[0] = c.dvr.tf.range_beg;
+                    vol.transfer_range[1] = c.dvr.tf.range_end;
                 } else {
                     vol.iso_count = (uint32_t)c.iso.count;
                     vol.iso_values = c.iso.values;
@@ -3571,7 +3745,7 @@ struct DensityVolume : viamd::EventHandler {
                     // Transparent: the transfer function's colours and opacities, each texel to the next
                     const float x0 = transp_rect.Min.x, dx = transp_rect.GetWidth() / (float)(PANEL_TRANSFER_RES - 1);
                     for (int i = 0; i + 1 < PANEL_TRANSFER_RES; ++i) {
-                        const ImU32 a = ds.dvr.tf.lut[i], b = ds.dvr.tf.lut[i + 1];
+                        const ImU32 a = ds.dvr.lut[i], b = ds.dvr.lut[i + 1];
                         draw_list->AddRectFilledMultiColor(ImVec2(x0 + dx * (float)i, transp_rect.Min.y), ImVec2(x0 + dx * (float)(i + 1), transp_rect.Max.y), a, b, b, a);
                     }
                 }

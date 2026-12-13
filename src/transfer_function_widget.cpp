@@ -3,6 +3,8 @@
 #include <imgui.h>
 #include <implot.h>
 #include <plot_input.h>
+#include <color_scale.h>
+#include <core/md_common.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -273,4 +275,43 @@ bool transfer_function_editor(const char* id, TransferFunction* tf, TransferFunc
 
     ImGui::PopID();
     return changed;
+}
+
+// A colour map over a range, and the opacity curve over it: Curve is t, alpha of each point
+void write_transfer_function(viamd::serialization_state_t& s, viamd::PathPrefix p, const TransferFunction& tf) {
+    viamd::write_named(s, p("Colormap"), tf.colormap, color_scale_colormap_name);
+    const float range[2] = { tf.range_beg, tf.range_end };
+    viamd::write_flt_vec(s, p("Range"), range, 2);
+    viamd::write_bool(s, p("Symmetric"), tf.symmetric);
+    viamd::write_flt(s, p("Opacity"), tf.opacity);
+    float curve[2 * TRANSFER_FUNCTION_MAX_POINTS];
+    for (int i = 0; i < tf.num_points; ++i) {
+        curve[2 * i + 0] = tf.points[i].t;
+        curve[2 * i + 1] = tf.points[i].alpha;
+    }
+    viamd::write_list(s, p("Curve"), curve, tf.num_points, 2);
+}
+
+void read_transfer_function(viamd::Entries& e, viamd::PathPrefix p, TransferFunction& tf) {
+    viamd::get_named(e, p("Colormap"), tf.colormap, color_scale_colormap_index);
+    float range[2];
+    if (viamd::get(e, p("Range"), range, 2)) {
+        tf.range_beg = range[0];
+        tf.range_end = range[1];
+    }
+    viamd::get(e, p("Symmetric"), tf.symmetric);
+    viamd::get(e, p("Opacity"), tf.opacity);
+    // All of them, so that one point read on its own (of an older workspace) leaves the others as they are
+    float curve[2 * TRANSFER_FUNCTION_MAX_POINTS];
+    for (int i = 0; i < TRANSFER_FUNCTION_MAX_POINTS; ++i) {
+        curve[2 * i + 0] = tf.points[i].t;
+        curve[2 * i + 1] = tf.points[i].alpha;
+    }
+    int n = tf.num_points;
+    if (viamd::get_list(e, p("Curve"), curve, n, TRANSFER_FUNCTION_MAX_POINTS, 2)) {
+        for (int i = 0; i < n; ++i) {
+            tf.points[i] = { MD_CLAMP(curve[2 * i + 0], 0.0f, 1.0f), MD_CLAMP(curve[2 * i + 1], 0.0f, 1.0f) };
+        }
+        tf.num_points = MD_MAX(n, 1);
+    }
 }

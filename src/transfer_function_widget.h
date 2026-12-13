@@ -12,6 +12,7 @@
 // It reads no volume and owns nothing: the histogram comes in, and the part of the values in view goes out.
 
 #include <transfer_function.h>
+#include <serialization_utils.h>
 
 struct TransferFunctionHistogram {
     const float* counts = nullptr;  // bins of them, evenly over [lo, hi]
@@ -37,3 +38,8 @@ bool transfer_function_editor(const char* id, TransferFunction* tf, TransferFunc
 
 // n RGBA float texels from t = 0 to 1: the colour map's colours, and the alpha (transfer_function_bake_alpha)
 void transfer_function_bake_rgba(const TransferFunction& tf, float* rgba, int n);
+
+// In a workspace, under the prefix: Colormap, Range, Symmetric, Opacity, and Curve (t, alpha of each point). Read as
+// far as it is there: what is missing is left as it was.
+void write_transfer_function(viamd::serialization_state_t& s, viamd::PathPrefix p, const TransferFunction& tf);
+void read_transfer_function(viamd::Entries& e, viamd::PathPrefix p, TransferFunction& tf);
