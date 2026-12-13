@@ -119,6 +119,9 @@ struct PanelVolume {
     md_float3_t        clip_min = {0.0f, 0.0f, 0.0f}, clip_max = {1.0f, 1.0f, 1.0f};
     // The value of a field of several channels (RGBA): mix . (r, g, b, a); all 0: its first channel
     float              mix[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // The steps along a ray per voxel of its field (md_compose_volume_t::steps_per_voxel); 0: md_compose's (two where
+    // it emits, one with isosurfaces alone)
+    float              steps_per_voxel = 0.0f;
     // Half spaces it is cut to, in its texture space: n . x + d >= 0 kept (x, y, z: n, w: d)
     uint32_t           plane_count = 0;             // at most 8
     md_float4_t        planes[8] = {};

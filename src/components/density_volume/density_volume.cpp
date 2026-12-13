@@ -2157,6 +2157,11 @@ struct DensityVolume : viamd::EventHandler {
     } legend;
 
     float resolution_scale = 2.0f;
+    // The volumes' quality against their cost: the steps along a ray per voxel (md_compose; the field's voxel is a third
+    // of the narrowest smoothing, so 0.5 is a step of two thirds of it), and the field of the point clouds sampled in
+    // 16-bit floats (half the bytes, at the filtering rate of half floats; its values kept in 32 bits)
+    float volume_steps = 0.5f;
+    bool  field_half = true;
     md_float4_t bounding_box_color = {0,0,0,1};
 
     bool show_bounding_box = true;
@@ -2778,19 +2783,12 @@ struct DensityVolume : viamd::EventHandler {
         if (field.host && field.host_version == field.version) return field.host;
         md_gpu_stream_t s = state->app.gpu.stream;
         if (!s) return nullptr;
-        md_gpu_texture_t tex = md_point_cloud_field_texture(field.field);
-        const size_t size = md_gpu_texture_region_size(tex, nullptr);
-        md_gpu_mem_t rb = md_gpu_malloc(s, MD_GPU_MEM_HOST_READ, size);
-        if (!rb.cpu) return nullptr;
-        const bool ok = md_gpu_copy_from_texture(s, rb.gpu, tex, nullptr);
-        if (ok) {
-            md_gpu_stream_sync(s);
-            md_array_resize(field.host, size / sizeof(float), md_get_heap_allocator());
-            md_memcpy(field.host, rb.cpu, size);
-            field.host_version = field.version;
-        }
-        md_gpu_free(s, rb.gpu);
-        return ok ? field.host : nullptr;
+        // its channels as deposited, in 32-bit floats, whatever its texture's format
+        const size_t n = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2] * 4;
+        md_array_resize(field.host, n, md_get_heap_allocator());
+        if (!md_point_cloud_field_read(field.field, s, field.host)) return nullptr;
+        field.host_version = field.version;
+        return field.host;
 #else
         (void)state;
         return nullptr;
@@ -2866,6 +2864,7 @@ struct DensityVolume : viamd::EventHandler {
         const float vx = (float)voxel, step = 16.0f * vx;
         md_point_cloud_field_desc_t want = {};
         want.voxel = vx;
+        want.format = field_half ? MD_GPU_FORMAT_RGBA16_FLOAT : MD_GPU_FORMAT_RGBA32_FLOAT;
         want.origin = md_float3_t{floorf(lo.x / step) * step, floorf(lo.y / step) * step, floorf(lo.z / step) * step};
         for (int k = 0; k < 3; ++k) {
             const float top = ceilf(hi.elem[k] / step) * step;
@@ -2873,7 +2872,7 @@ struct DensityVolume : viamd::EventHandler {
         }
         // Kept while it holds what it must, at the same voxel, and is not more than twice what it needs
         const md_point_cloud_field_desc_t& cur = field.desc;
-        bool keep = field.field && cur.voxel == want.voxel;
+        bool keep = field.field && cur.voxel == want.voxel && cur.format == want.format;
         const double n_cur = (double)cur.dims[0] * cur.dims[1] * cur.dims[2];
         const double n_want = (double)want.dims[0] * want.dims[1] * want.dims[2];
         for (int k = 0; k < 3 && keep; ++k) {
@@ -3035,6 +3034,8 @@ struct DensityVolume : viamd::EventHandler {
         legend.checkerboard = true;
         legend.colormap_mode = LegendColorMapMode_Split;
         resolution_scale = 2.0f;
+        volume_steps = 0.5f;
+        field_half = true;
         bounding_box_color = {0,0,0,1};
         show_bounding_box = true;
         show_coordinate_system_widget = true;
@@ -3052,6 +3053,8 @@ struct DensityVolume : viamd::EventHandler {
         viamd::write_bool(s, l("Checkerboard"), legend.checkerboard);
         viamd::write_enum(s, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
         viamd::write_flt(s, p("ResolutionScale"), resolution_scale);
+        viamd::write_flt(s, p("VolumeSteps"), volume_steps);
+        viamd::write_bool(s, p("FieldHalf"), field_half);
         viamd::write_vec4(s, p("BoundingBoxColor"), bounding_box_color);
         viamd::write_bool(s, p("ShowBoundingBox"), show_bounding_box);
         viamd::write_bool(s, p("ShowCoordinateSystem"), show_coordinate_system_widget);
@@ -3069,6 +3072,9 @@ struct DensityVolume : viamd::EventHandler {
         viamd::get(e, l("Checkerboard"), legend.checkerboard);
         viamd::get_enum(e, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
         viamd::get(e, p("ResolutionScale"), resolution_scale);
+        viamd::get(e, p("VolumeSteps"), volume_steps);
+        volume_steps = MD_CLAMP(volume_steps, 0.1f, 4.0f);
+        viamd::get(e, p("FieldHalf"), field_half);
         viamd::get(e, p("BoundingBoxColor"), bounding_box_color);
         viamd::get(e, p("ShowBoundingBox"), show_bounding_box);
         viamd::get(e, p("ShowCoordinateSystem"), show_coordinate_system_widget);
@@ -3254,6 +3260,20 @@ struct DensityVolume : viamd::EventHandler {
                 for (size_t i = 0; i < md_array_size(datasets); ++i) datasets[i].wants_view = false;
             }
         }
+    }
+
+    // How the volumes are drawn: their quality against their cost
+    void draw_section_quality() {
+        if (!prop::section("Quality", false)) return;
+        prop::row("steps per voxel", "The steps along a ray through a volume, per voxel of its field: fewer are faster, and noisier while "
+                                     "the view moves (each step is jittered, the jitter another each frame, so a still view averages "
+                                     "the noise out). The field of the point clouds has voxels a third of the narrowest smoothing.");
+        ImGui::SliderFloat("##volume_steps", &volume_steps, 0.1f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+        volume_steps = MD_CLAMP(volume_steps, 0.1f, 4.0f);
+        prop::row("16-bit field", "The field of the point clouds sampled in 16-bit floats: half the bytes a voxel, filtered at the rate "
+                                  "of half floats; its values, which the histograms read, kept in 32 bits");
+        ImGui::Checkbox("##field_half", &field_half);
+        prop::section_end();
     }
 
     void draw_section_overlays() {
@@ -3734,6 +3754,7 @@ struct DensityVolume : viamd::EventHandler {
         }
         ImGui::Spacing();
         prop::begin("density_volume");
+        draw_section_quality();
         draw_section_overlays();
         prop::end();
     }
@@ -3782,6 +3803,7 @@ struct DensityVolume : viamd::EventHandler {
                 vol.volume = in_field ? field.volume_gpu : ds.volume_gpu;
                 if (in_field) vol.mix[ds.channel] = ds.relative_to_bulk && ds.volume_bulk > 0.0 ? (float)(1.0 / ds.volume_bulk) : 1.0f;
                 vol.plane_count = ds.texture_planes(vol.planes, ds.base, in_field ? field.model : ds.world_model());
+                vol.steps_per_voxel = volume_steps;
                 if (ds.dvr.enabled) {
                     vol.transfer = ds.dvr.lut;
                     vol.transfer_range[0] = ds.dvr.tf.range_beg;
@@ -3808,6 +3830,7 @@ struct DensityVolume : viamd::EventHandler {
                 }
                 md_float4x4_t l2w, b2l;
                 if (look_frame(c, &l2w, &b2l)) vol.plane_count = c.texture_planes(vol.planes, l2w, c.mixed ? field.model : c.volume_model);
+                vol.steps_per_voxel = volume_steps;
                 if (c.dvr.enabled) {
                     vol.transfer = c.dvr.lut;
                     vol.transfer_range[0] = c.dvr.tf.range_beg;
