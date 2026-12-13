@@ -437,6 +437,10 @@ struct DensityDataset : DensityLook {
     uint64_t points_version = 0;
     int      channel = -1;
     uint64_t deposit_key = 0;
+    const char* field_status = "";          // why it has no channel, when it is on_field and has none
+    // The most its channel holds, read back on asking (the Volume node open), and the deposit it is of
+    float    channel_max = NAN;
+    uint64_t channel_max_key = 0;
     // Its channel read back onto its own grid, for a comparison with a volume not in the field (a cube), and the deposit
     // it was read of
     md_array(float) host_values = nullptr;
@@ -2066,6 +2070,11 @@ struct DensityVolume : viamd::EventHandler {
         uint64_t host_version = 0;
         uint64_t version = 0;                       // counts its writes
         char msg[160] = "";
+#if MD_ENABLE_GPU
+        bool field_ok() const { return field != nullptr; }
+#else
+        bool field_ok() const { return false; }
+#endif
     } field;
 
     MdRenderPanels* view = nullptr;     // The view: one panel (md_render_bridge.h)
@@ -2276,6 +2285,20 @@ struct DensityVolume : viamd::EventHandler {
 #endif
     }
 
+    // The most a dataset's channel holds, read back once a deposit (NAN when it cannot be)
+    float channel_max(ApplicationState* state, DensityDataset& d) {
+        if (d.channel < 0) return NAN;
+        if (d.channel_max_key == d.deposit_key) return d.channel_max;
+        const float* rgba = field_host(state);
+        if (!rgba) return NAN;
+        const size_t n = (size_t)field.desc.dims[0] * field.desc.dims[1] * field.desc.dims[2];
+        float m = 0.0f;
+        for (size_t i = 0; i < n; ++i) m = MD_MAX(m, rgba[4 * i + d.channel]);
+        d.channel_max = m;
+        d.channel_max_key = d.deposit_key;
+        return m;
+    }
+
     // The field's grid (density_volume::Grid, values one channel's), as a comparison reads a volume
     density_volume::Grid field_grid(const float* values) const {
         density_volume::Grid g;
@@ -2303,7 +2326,12 @@ struct DensityVolume : viamd::EventHandler {
         for (size_t i = 0; i < md_array_size(datasets); ++i) {
             DensityDataset& d = datasets[i];
             md_float3_t a, b;
-            if (!d.on_field || !d.points_gpu || !d.world_bounds(&a, &b) || count >= 4) {
+            d.field_status = "";
+            if (!d.on_field) { d.channel = -1; continue; }
+            if (!d.points_gpu)               d.field_status = "Its points could not be put on the GPU (see the log)";
+            else if (!d.world_bounds(&a, &b)) d.field_status = "Where its voxels are is not known yet";
+            else if (count >= 4)             d.field_status = "More than 4 point clouds: it has no channel";
+            if (d.field_status[0]) {
                 d.channel = -1;
                 continue;
             }
@@ -2351,6 +2379,8 @@ struct DensityVolume : viamd::EventHandler {
                 if (field.volume_gpu) gpu_volume_set_borrowed(field.volume_gpu, nullptr, field.model, md_gpu_sync_none());
                 return;
             }
+            MD_LOG_INFO("Density Volume: a field of %u x %u x %u voxels of %.3f \xc3\x85 for %d point cloud(s)", want.dims[0], want.dims[1],
+                        want.dims[2], want.voxel, count);
             field.desc = want;
             field.model = md_float4x4_ident();
             for (int k = 0; k < 3; ++k) field.model.col[k].elem[k] = want.dims[k] * want.voxel;
@@ -2385,6 +2415,10 @@ struct DensityVolume : viamd::EventHandler {
             if (!md_point_cloud_field_deposit(field.field, stream, &dd)) {
                 md_point_cloud_field_clear(field.field, stream, (uint32_t)d.channel);
                 snprintf(field.msg, sizeof(field.msg), "A cloud could not be deposited (see the log)");
+            } else {
+                const uint64_t np = d.cloud.offsets ? d.cloud.offsets[MD_MIN((int64_t)d.frame_end, d.cloud.num_frames)] - d.cloud.offsets[MD_MIN((int64_t)d.frame_beg, d.cloud.num_frames)] : 0;
+                MD_LOG_INFO("Density Volume: %llu points of frames [%u, %u) deposited into channel %d (smoothing %s %.2f \xc3\x85)",
+                            (unsigned long long)np, d.frame_beg, d.frame_end, d.channel, d.sigma > 0.0f ? "fixed" : "from", d.min_sigma());
             }
             d.deposit_key = key;
             wrote = true;
@@ -2932,7 +2966,17 @@ struct DensityVolume : viamd::EventHandler {
         if (open) {
             prop::begin("density_volume_settings");
             d.draw_section_volume(state);
-            if (d.on_field && field.msg[0]) prop::hint("%s", field.msg);
+            if (d.on_field) {
+                if (field.msg[0]) prop::hint("%s", field.msg);
+                if (d.field_status[0]) {
+                    prop::hint("%s", d.field_status);
+                } else if (d.channel >= 0 && field.field_ok()) {
+                    const float m = channel_max(state, d);
+                    const double rel = d.relative_to_bulk && d.volume_bulk > 0.0 ? 1.0 / d.volume_bulk : 1.0;
+                    prop::hint("Deposited on the GPU: channel %d of %u x %u x %u voxels of %.3f \xc3\x85, at most %.3g", d.channel,
+                               field.desc.dims[0], field.desc.dims[1], field.desc.dims[2], field.desc.voxel, m * rel);
+                }
+            }
             d.draw_section_rendering();
             d.draw_section_clipping();
             prop::end();
@@ -3153,11 +3197,11 @@ struct DensityVolume : viamd::EventHandler {
         size_t shown = 0;
         for (size_t k = 0; k < md_array_size(datasets); ++k) {
             const DensityDataset& d = datasets[k];
-            shown += d.visible && d.show_volume && d.volume_gpu && (d.dvr.enabled || d.iso.enabled);
+            shown += d.visible && d.show_volume && (d.volume_gpu || (d.channel >= 0 && field.volume_gpu)) && (d.dvr.enabled || d.iso.enabled);
         }
         for (size_t k = 0; k < md_array_size(comparisons); ++k) {
             const DensityComparison& c = comparisons[k];
-            shown += c.visible && c.volume_gpu && c.has_extent && (c.dvr.enabled || c.iso.enabled);
+            shown += c.visible && (c.mixed ? field.volume_gpu : c.volume_gpu) && c.has_extent && (c.dvr.enabled || c.iso.enabled);
         }
         if (shown > DENSITY_VOLUME_MAX_DATASETS) {
             ImGui::TextDisabled(ICON_FA_TRIANGLE_EXCLAMATION " %zu volumes shown: the first %d are drawn", shown, (int)DENSITY_VOLUME_MAX_DATASETS);
