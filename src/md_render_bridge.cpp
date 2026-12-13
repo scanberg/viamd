@@ -1625,7 +1625,8 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
         mr->params.cartoon.ring_plate  = 0.6f;
         mr->params.cartoon.lipid_scale = w;
         mr->params.cartoon.split_heads = rep.two_head_spheres;
-        {   // the lipids' tubes as spheres far away (a tube 3 pixels across to 1.5: md_render_mol's cartoon lod);
+        {   // the lipids' tubes and the protein backbone as spheres far away (a tube 3 pixels across to 1.5:
+            // md_render_mol's cartoon lod);
             // VIAMD_CARTOON_LOD=start,end in pixels per Angstrom, 0,0 none (PROTOTYPE)
             float l0 = 1.4f, l1 = 0.7f;
             if (const char* e = getenv("VIAMD_CARTOON_LOD")) sscanf(e, "%f,%f", &l0, &l1);
