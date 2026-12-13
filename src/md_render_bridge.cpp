@@ -1618,7 +1618,8 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
             b->rep.cartoon_scale[0] = rep.scale.x; b->rep.cartoon_scale[1] = rep.scale.z; b->rep.cartoon_scale[2] = rep.scale.y;
             mr->params.cartoon.profile = 0;
         } else {
-            mr->params.cartoon.profile = cartoon_profile(b, profile, profile_key, rep, secondary);
+            // without a secondary structure the round tube throughout (profile 0)
+            mr->params.cartoon.profile = secondary ? cartoon_profile(b, profile, profile_key, rep, secondary) : 0;
         }
         mr->params.cartoon.band_radius = MD_MAX(rep.nucleic_band_radius, 0.01f) * w;
         mr->params.cartoon.ring_radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * w;
@@ -1638,6 +1639,13 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
             if (const char* e = getenv("VIAMD_CARTOON_LOD2")) sscanf(e, "%f,%f", &c0, &c1);
             mr->params.cartoon.lod_coarse[0] = c0 / w;
             mr->params.cartoon.lod_coarse[1] = c1 / w;
+            // ... and nearer, the protein backbone's cartoon to its round tube, where its structure is a few pixels
+            // across (a helix 2.4 A wide 7 pixels to 5): VIAMD_CARTOON_TUBE=start,end, 0,0 none
+            float t0 = 3.0f, t1 = 2.0f;
+            if (const char* e = getenv("VIAMD_CARTOON_TUBE")) sscanf(e, "%f,%f", &t0, &t1);
+            mr->params.cartoon.tube[0] = t0 / w;
+            mr->params.cartoon.tube[1] = t1 / w;
+            mr->params.cartoon.tube_radius = 1.5f * w;
         }
         return true;
     }
@@ -1706,8 +1714,9 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
         };
         auto put = [&](MdRenderBridge::Replica::Tmpl& T, md_render_mol_rep_t m, md_gpu_addr_t dynamic, md_gpu_addr_t off) -> bool {
             if (m.type == MD_RENDER_MOL_REP_CARTOON && md_render_mol_cartoon_size(&T.topo)) {     // (none without a backbone)
-                m.params.cartoon.profile = profile_of(T);
-                if (!m.params.cartoon.profile) return false;
+                // without a secondary structure the round tube throughout (profile 0)
+                m.params.cartoon.profile = T.secondary_hash ? profile_of(T) : 0;
+                if (T.secondary_hash && !m.params.cartoon.profile) return false;
             }
             const size_t at = md_array_size(o);
             uint32_t cap = (uint32_t)(md_array_capacity(o) - at);
