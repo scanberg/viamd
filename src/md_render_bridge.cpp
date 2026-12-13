@@ -1619,6 +1619,19 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
         mr->params.cartoon.ring_plate  = 0.6f;
         mr->params.cartoon.lipid_scale = w;
         mr->params.cartoon.split_heads = rep.two_head_spheres;
+        {   // the lipids' tubes as spheres far away (a tube 3 pixels across to 1.5: md_render_mol's cartoon lod);
+            // VIAMD_CARTOON_LOD=start,end in pixels per Angstrom, 0,0 none (PROTOTYPE)
+            float l0 = 1.4f, l1 = 0.7f;
+            if (const char* e = getenv("VIAMD_CARTOON_LOD")) sscanf(e, "%f,%f", &l0, &l1);
+            mr->params.cartoon.lod[0] = l0 / w;
+            mr->params.cartoon.lod[1] = l1 / w;
+            // ... and all of it as the level of detail's spheres farther (from the tubes' band's end to 2/3 of it):
+            // VIAMD_CARTOON_LOD2=start,end
+            float c0 = l1, c1 = 0.67f * l1;
+            if (const char* e = getenv("VIAMD_CARTOON_LOD2")) sscanf(e, "%f,%f", &c0, &c1);
+            mr->params.cartoon.lod_coarse[0] = c0 / w;
+            mr->params.cartoon.lod_coarse[1] = c1 / w;
+        }
         return true;
     }
     default:
@@ -1637,6 +1650,8 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
 static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const md_render_mol_topo_t& topo, const md_render_mol_rep_t& mr,
                                 uint32_t atom_base) {
     if (!r || i >= r->lod_count || !r->lod[i].alike || !topo.lod_point_count || !mr.atom_color.data) return 0;
+    // (the cartoon's level of detail coloured by its spheres' first atoms, not their atoms' mean: a lipid's head's, as
+    // the cartoon shows it, not its tails')
     if (mr.type != MD_RENDER_MOL_REP_SPACEFILL || mr.params.spacefill.lod[0] <= 0.0f) return 0;
     BridgeRep::LodColor& l = r->lod[i];
     const size_t bytes = (size_t)topo.lod_point_count * 4u;
