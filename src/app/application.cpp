@@ -25,6 +25,8 @@
 #elif MD_PLATFORM_OSX
 #define GLFW_EXPOSE_NATIVE_COCOA
 #include <GLFW/glfw3native.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #elif MD_PLATFORM_LINUX
 #define GLFW_EXPOSE_NATIVE_X11
 #include <GLFW/glfw3native.h>
@@ -323,11 +325,43 @@ static void viewport_render(ImGuiViewport* vp, void*) {
     md_gpu_surface_present(present.stream, s);
 }
 
+// VIAMD_BACKGROUND=1 (a benchmark beside other work): the application never made active (no Dock icon, no menu bar of
+// its own), its window shown unfocused and behind every other, and App Nap off, so that it is not throttled hidden
+static bool background_mode() {
+    const char* e = getenv("VIAMD_BACKGROUND");
+    return e && e[0] && strcmp(e, "0") != 0;
+}
+#if MD_PLATFORM_OSX
+static void background_app() {
+    id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    ((BOOL (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 1L);      // accessory
+    id info = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+    id why = ((id (*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), "viamd benchmark");
+    id act = ((id (*)(id, SEL, unsigned long long, id))objc_msgSend)(info, sel_registerName("beginActivityWithOptions:reason:"), 0x00FFFFFFULL, why);
+    ((id (*)(id, SEL))objc_msgSend)(act, sel_registerName("retain"));      // (held for the process's life)
+}
+static void background_window(GLFWwindow* w) {
+    id win = (id)glfwGetCocoaWindow(w);
+    if (win) ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("orderBack:"), (id)nullptr);
+}
+#else
+static void background_app() {}
+static void background_window(GLFWwindow*) {}
+#endif
+
 bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
     glfwSetErrorCallback(error_callback);
+    if (background_mode()) glfwInitHint(GLFW_COCOA_MENUBAR, GLFW_FALSE);
     if (!glfwInit()) {
         MD_LOG_ERROR("Error while initializing glfw.");
         return false;
+    }
+    const bool background = background_mode();
+    if (background) {
+        background_app();
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);       // shown behind the rest once made
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
     }
 
     if (width == 0 && height == 0) {
@@ -375,6 +409,7 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
     if (!want_gl && info.supports_present) {
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         window = glfwCreateWindow((int)width, (int)height, ztitle.ptr, NULL, NULL);
+        if (window && background) background_window(window);
         if (window) {
             int w, h;
             glfwGetFramebufferSize(window, &w, &h);
