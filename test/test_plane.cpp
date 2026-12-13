@@ -162,3 +162,30 @@ UTEST(plane, fit_a_loose_set_turns_as_little_as_it_allows) {
     EXPECT_GT(fabsf(q.normal.z), 0.99999f);
     EXPECT_LT(q.normal.z, 0.0f);   // on prev's side
 }
+
+// A plane's fraction across a box along its normal: 0 and 1 through the box's corners furthest back and on along it,
+// whichever way it faces and however the box is turned; and the plane at a fraction is back where it was
+UTEST(plane, box_fraction) {
+    md_float4x4_t B = md_float4x4_ident();
+    B.col[0] = md_float4_t{10.0f, 0.0f, 0.0f, 0.0f};
+    B.col[1] = md_float4_t{0.0f, 4.0f, 0.0f, 0.0f};
+    B.col[2] = md_float4_t{0.0f, 0.0f, 2.0f, 0.0f};
+    B.col[3] = md_float4_t{-5.0f, 1.0f, 0.0f, 1.0f};
+    // along x: through x = 0 is 50% of the way from -5 to 5, facing either way
+    Plane p = plane_from_point_normal(md_float3_set(0.0f, 0.0f, 0.0f), md_float3_set(1.0f, 0.0f, 0.0f));
+    EXPECT_NEAR(0.5f, plane_box_fraction(p, B), 1e-6f);
+    p = plane_from_point_normal(md_float3_set(-2.5f, 0.0f, 0.0f), md_float3_set(-1.0f, 0.0f, 0.0f));
+    EXPECT_NEAR(0.75f, plane_box_fraction(p, B), 1e-6f);   // from 5 back to -5 along -x
+    // turned: through the box's corners, 0 and 1; through its middle, 0.5
+    const md_float3_t n = md_float3_normalize(md_float3_set(1.0f, 2.0f, -1.0f));
+    for (int c = 0; c < 8; ++c) {
+        const md_float3_t x = md_float4x4_mul_float3(B, md_float3_set((float)(c & 1), (float)((c >> 1) & 1), (float)((c >> 2) & 1)), 1.0f);
+        const float f = plane_box_fraction(plane_from_point_normal(x, n), B);
+        EXPECT_TRUE(f >= -1e-5f && f <= 1.0f + 1e-5f);
+    }
+    EXPECT_NEAR(0.5f, plane_box_fraction(plane_from_point_normal(md_float3_set(0.0f, 3.0f, 1.0f), n), B), 1e-5f);
+    // and back
+    for (float f = 0.0f; f <= 1.0f; f += 0.125f) {
+        EXPECT_NEAR(f, plane_box_fraction(plane_at_box_fraction(n, f, B), B), 1e-5f);
+    }
+}

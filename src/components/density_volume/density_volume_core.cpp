@@ -6,6 +6,7 @@
 #include <core/md_array.h>
 #include <core/md_log.h>
 #include <core/md_vec_math.h>
+#include <math.h>
 #include <md_mcs.h>
 #include <md_system.h>
 #include <md_element.h>
@@ -326,14 +327,26 @@ double resample(float* out, const Grid& to, const Grid& from, const Alignment& a
     return (double)reached / (double)n;
 }
 
-uint32_t clip_planes(md_float4_t out[6], const md_float4x4_t& space_to_world, const md_float4x4_t& box_to_world, md_float3_t lo, md_float3_t hi) {
-    const md_float4x4_t M = md_float4x4_inverse(box_to_world) * space_to_world;
+md_float4_t plane_transform(md_float4_t p, const md_float4x4_t& M) {
+    // a point of the second is M^-1 x of the first: p . (M^-1 x) = (p M^-1) . x
+    const md_float4x4_t I = md_float4x4_inverse(M);
+    md_float4_t q;
+    for (int j = 0; j < 4; ++j) q.elem[j] = p.x * I.col[j].x + p.y * I.col[j].y + p.z * I.col[j].z + p.w * I.col[j].w;
+    const float l = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z);
+    if (l > 0.0f) {
+        for (int j = 0; j < 4; ++j) q.elem[j] /= l;
+    }
+    return q;
+}
+
+uint32_t box_side_planes(md_float4_t out[6], const md_float4x4_t& box_to_space, md_float3_t lo, md_float3_t hi, bool all) {
     uint32_t n = 0;
     for (int k = 0; k < 3; ++k) {
-        // u_k of the box at x of the space: row k of M
-        const md_float4_t row = {M.col[0].elem[k], M.col[1].elem[k], M.col[2].elem[k], M.col[3].elem[k]};
-        if (lo.elem[k] > 0.0f) out[n++] = md_float4_t{row.x, row.y, row.z, row.w - lo.elem[k]};
-        if (hi.elem[k] < 1.0f) out[n++] = md_float4_t{-row.x, -row.y, -row.z, hi.elem[k] - row.w};
+        md_float4_t a = {0, 0, 0, 0}, b = {0, 0, 0, 0};
+        a.elem[k] = 1.0f;  a.w = -lo.elem[k];     // u_k >= lo_k
+        b.elem[k] = -1.0f; b.w = hi.elem[k];      // u_k <= hi_k
+        if (all || lo.elem[k] > 0.0f) out[n++] = plane_transform(a, box_to_space);
+        if (all || hi.elem[k] < 1.0f) out[n++] = plane_transform(b, box_to_space);
     }
     return n;
 }

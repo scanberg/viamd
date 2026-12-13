@@ -1,4 +1,5 @@
 #include <es_planes.h>
+#include <plane_gizmo.h>
 
 #include <viamd.h>
 #include <gpu_volume.h>
@@ -233,52 +234,16 @@ int es_volume_slices(md_float4_t* out_plane, float* out_opacity, md_float4x4_t* 
 // The gizmo
 // ---------------------------------------------------------------------------------------------------------------
 
-// The gizmo of the picked plane, in screen space at its anchor: a cut's, the middle of where it cuts its box; a slice's,
-// the middle of its rectangle.
-//
-//   - a ring: dragging within it turns the normal as a trackball turns, about the axis in the view across the drag,
-//     by the drag's length over the ring's radius (a slice's rectangle turns with it, about its middle). With shift,
-//     the normal snaps to the nearest axis within 10 degrees.
-//   - the normal, an arrow from the anchor: dragging it slides the plane along the normal, by where the mouse's ray
-//     passes closest to the normal's line; when the normal points (nearly) at the viewer, by the mouse's vertical
-//     movement instead. Drawn faint when it points away from the viewer.
-//   - a cut's handle at the anchor slides it as the arrow does. A slice's moves its rectangle along the plane (with
-//     ctrl: slides it as the arrow does, which is how a slice seen face on, its arrow too short to take, is slid).
-//   - a slice's rectangle: its sides and corners resize it, the opposite side staying (with shift: about its middle);
-//     the knob past its first side turns it about the normal (with shift: by 15 degrees).
-//
-// What moves along the plane is not offered where the plane is seen (nearly) edge on: the mouse's ray meets it nowhere
-// near where it is pointed. A cut's anchor is held while a drag lasts: the plane turns about it, and slides along its
-// normal through it. After, it stays where the drag left it (as long as it is in the box, projected onto the plane as
-// it moves), rather than jump to the middle of the plane's new cut.
+// The gizmo of the picked plane (plane_gizmo.h), at its anchor: a cut's, the middle of where it cuts its box (or where
+// the last drag left it, while that is in the box); a slice's, the middle of its rectangle. It snaps (shift) to the
+// representation's box: its faces' normals, and steps of its extent along the normal.
 
-enum GizmoPart { GizmoPart_None, GizmoPart_Rotate, GizmoPart_Slide, GizmoPart_Move, GizmoPart_Resize, GizmoPart_Twist };
+static PlaneGizmoDrag es_drag;
 
-static struct {
-    GizmoPart part = GizmoPart_None;    // of the drag under way, None when there is none
-    uint32_t  rep_id = 0;
-    int       plane = -1;
-    md_float3_t    anchor = {};              // on the plane, held while the drag lasts
-    ImVec2    last_mouse = {};
-    // a slide: the anchor, the normal and the plane's d when it began; where along the normal from that anchor the
-    // mouse took it (NaN: by the mouse's vertical movement, the normal pointing at the viewer), and that movement
-    md_float3_t    slide_a0 = {};
-    md_float3_t    slide_n = {};
-    float     slide_d0 = 0.0f;
-    float     slide_t = 0.0f;
-    float     slide_off = 0.0f;
-    // a slice's plane and rectangle when it began (u0 and v0 as its handles were: v0 = n x u0 of the normal then), and
-    // where on that plane the mouse took it: what a move, a resize and a turn about the normal go from
-    Plane     plane0 = {};
-    md_float3_t    c0 = {}, u0 = {}, v0 = {};
-    float     hu0 = 0.0f, hv0 = 0.0f;
-    md_float3_t    grab = {};
-    int       su = 0, sv = 0;           // the sides resized: -1, +1 the one along -u, +u (-v, +v); 0 neither
-    float     twist0 = 0.0f;            // the angle about the centre, from u0 to v0, the mouse took it at
-} gizmo_drag;
+static inline uint64_t es_plane_id(uint32_t rep_id, int plane) { return ((uint64_t)rep_id << 32) | (uint32_t)plane; }
 
 bool es_planes_dragging(uint32_t rep_id, int plane) {
-    return gizmo_drag.part != GizmoPart_None && gizmo_drag.rep_id == rep_id && gizmo_drag.plane == plane;
+    return plane_gizmo_dragging(es_drag, es_plane_id(rep_id, plane));
 }
 
 // Where the last drag left a cut's anchor, of this plane
@@ -318,7 +283,7 @@ void es_planes_remove(ApplicationState* state, Representation* rep, int i) {
         if (sel.plane == i) sel.plane = -1;
         else if (sel.plane > i) sel.plane -= 1;
     }
-    if (gizmo_drag.rep_id == id) gizmo_drag.part = GizmoPart_None;
+    if ((uint32_t)(es_drag.id >> 32) == id) es_drag.part = PlaneGizmoPart_None;
     if (gizmo_anchor.rep_id == id) {
         if (gizmo_anchor.plane == i) gizmo_anchor.plane = -1;
         else if (gizmo_anchor.plane > i) gizmo_anchor.plane -= 1;
@@ -340,10 +305,6 @@ static inline float segment_distance(ImVec2 p, ImVec2 a, ImVec2 b) {
     const float t = l2 > 0.0f ? MD_CLAMP((ap.x * ab.x + ap.y * ab.y) / l2, 0.0f, 1.0f) : 0.0f;
     const ImVec2 d = ap - ab * t;
     return sqrtf(d.x * d.x + d.y * d.y);
-}
-
-static inline float point_distance(ImVec2 a, ImVec2 b) {
-    return sqrtf((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
 }
 
 // Which way p faces the camera: true when the camera is on the side its normal points to. In perspective, by where the
@@ -386,56 +347,6 @@ static Representation* gizmo_target(ApplicationState* state, uint32_t rep_id, in
     return nullptr;
 }
 
-// The mouse's ray in world space
-static void mouse_ray(md_float3_t* origin, md_float3_t* dir, const md_float4x4_t& world_to_clip, ImVec2 mouse, md_float2_t canvas_min, md_float2_t canvas_size) {
-    const md_float4x4_t inv = md_float4x4_inverse(world_to_clip);
-    const float x = (mouse.x - canvas_min.x) / canvas_size.x * 2.0f - 1.0f;
-    const float y = 1.0f - (mouse.y - canvas_min.y) / canvas_size.y * 2.0f;
-    md_float4_t a = md_float4x4_mul_float4(inv, md_float4_set(x, y, -1.0f, 1.0f));
-    md_float4_t b = md_float4x4_mul_float4(inv, md_float4_set(x, y,  1.0f, 1.0f));
-    const md_float3_t pa = md_float3_set(a.x / a.w, a.y / a.w, a.z / a.w);
-    const md_float3_t pb = md_float3_set(b.x / b.w, b.y / b.w, b.z / b.w);
-    *origin = pa;
-    *dir = md_float3_normalize(md_float3_sub(pb, pa));
-}
-
-// Along the line c + t n (n unit), where the ray o + s r passes closest: false when the two are (nearly) parallel
-static bool line_ray_closest(float* t, md_float3_t c, md_float3_t n, md_float3_t o, md_float3_t r) {
-    const md_float3_t w = md_float3_sub(c, o);
-    const float b = md_float3_dot(n, r);
-    const float den = 1.0f - b * b;
-    if (den < 1.0e-3f) return false;
-    *t = (b * md_float3_dot(r, w) - md_float3_dot(n, w)) / den;
-    return true;
-}
-
-// Where the ray o + s r (r unit) meets the plane ahead of o: false where it meets it at a grazing angle (within about
-// 3 degrees: where it does, the point runs away as the mouse moves a pixel) or behind
-static bool ray_plane(md_float3_t* out, const Plane& p, md_float3_t o, md_float3_t r) {
-    const float b = md_float3_dot(p.normal, r);
-    if (fabsf(b) < 0.05f) return false;
-    const float s = -plane_distance(p, o) / b;
-    if (s < 0.0f) return false;
-    *out = md_float3_add(o, md_float3_mul1(r, s));
-    return true;
-}
-
-// v turned about the unit axis by angle (Rodrigues)
-static md_float3_t rotate_about(md_float3_t v, md_float3_t axis, float angle) {
-    const float c = cosf(angle), s = sinf(angle);
-    return md_float3_add(md_float3_add(md_float3_mul1(v, c), md_float3_mul1(md_float3_cross(axis, v), s)), md_float3_mul1(axis, md_float3_dot(axis, v) * (1.0f - c)));
-}
-
-// The nearest axis to n within 10 degrees, or n
-static md_float3_t snap_to_axis(md_float3_t n) {
-    int k = 0;
-    for (int i = 1; i < 3; ++i) if (fabsf(n.elem[i]) > fabsf(n.elem[k])) k = i;
-    if (fabsf(n.elem[k]) < cosf(10.0f * 3.14159265f / 180.0f)) return n;
-    md_float3_t a = md_float3_zero();
-    a.elem[k] = n.elem[k] < 0.0f ? -1.0f : 1.0f;
-    return a;
-}
-
 // A slice's rectangle's corners, in order around it: (-u -v), (+u -v), (+u +v), (-u +v)
 static void slice_corners(md_float3_t out[4], const ElectronicStructurePlane& p) {
     const md_float3_t u = md_float3_mul1(p.axis, p.extent.x);
@@ -448,14 +359,7 @@ static void slice_corners(md_float3_t out[4], const ElectronicStructurePlane& p)
 
 static inline bool slice_has_rect(const ElectronicStructurePlane& p) { return p.extent.x > 0.0f && p.extent.y > 0.0f; }
 
-// The handles of a slice's rectangle: its 4 corners, the middles of its 4 sides, and the knob that turns it
-struct SliceHandle {
-    md_float3_t world;
-    int    su, sv;
-};
-
 bool es_planes_gizmo(ApplicationState* state, md_float2_t canvas_min, md_float2_t canvas_size) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImGuiIO& io = ImGui::GetIO();
     const md_float4x4_t& view = state->view.param.matrix.curr.view;
     const md_float4x4_t& proj = state->view.param.matrix.curr.proj_no_jitter;
@@ -465,7 +369,7 @@ bool es_planes_gizmo(ApplicationState* state, md_float2_t canvas_min, md_float2_
     // Something else has the mouse (the view being turned, a slider being dragged): what started first keeps it, so the
     // planes neither take it nor pick, though the mouse passes over them. ActiveId is that of the frame before here,
     // as the view's surface is submitted after this.
-    const bool dragging = gizmo_drag.part != GizmoPart_None;
+    const bool dragging = plane_gizmo_dragging(es_drag);
     const bool mouse_taken = ImGui::GetActiveID() != 0 && !dragging;
 
     // every slice with its rectangle, on its plane
@@ -478,7 +382,7 @@ bool es_planes_gizmo(ApplicationState* state, md_float2_t canvas_min, md_float2_
     Representation* target = gizmo_target(state, sel.rep_id, sel.plane);
     if (!target) {
         sel.plane = -1;
-        gizmo_drag.part = GizmoPart_None;
+        es_drag.part = PlaneGizmoPart_None;
     }
 
     // Delete (backspace, as macOS calls it delete) removes the picked plane, where no text is being typed
@@ -553,284 +457,41 @@ bool es_planes_gizmo(ApplicationState* state, md_float2_t canvas_min, md_float2_
     }
 
     bool capture = false;
-    GizmoPart hover_part = GizmoPart_None;
-    int hover_su = 0, hover_sv = 0;
     if (target && (centre_valid || dragging)) {
         ElectronicStructurePlane& item = electronic_structure_planes(target->electronic_structure).items[sel.plane];
         Plane& plane = item.plane;
         const bool slice = target->electronic_structure.display == ElectronicStructureDisplay::Planes;
-        const bool ours = dragging && gizmo_drag.rep_id == sel.rep_id && gizmo_drag.plane == sel.plane;
-        if (dragging && !ours) gizmo_drag.part = GizmoPart_None;
+        const uint64_t id = es_plane_id(sel.rep_id, sel.plane);
+        const bool ours = plane_gizmo_dragging(es_drag, id);
         // A slice's normal is of no matter which way it points: it is turned to the camera, so that the arrow is
         // seen and taken hold of (not while it is dragged, which reads it)
         if (slice && !ours && !faces_camera(state, plane)) plane_flip(&plane);
-        md_float3_t anchor = slice ? item.center : ours ? gizmo_drag.anchor : plane_project(plane, centre);
-        if (!slice && !ours && gizmo_anchor.rep_id == sel.rep_id && gizmo_anchor.plane == sel.plane) {
-            md_float4x4_t box;
-            if (es_volume_box(&box, target->electronic_structure)) {
-                const md_float3_t p = plane_project(plane, gizmo_anchor.point);
-                const md_float4_t u = md_float4x4_mul_float4(md_float4x4_inverse(box), md_float4_set(p.x, p.y, p.z, 1.0f));
-                if (u.x >= 0.0f && u.x <= 1.0f && u.y >= 0.0f && u.y <= 1.0f && u.z >= 0.0f && u.z <= 1.0f) anchor = p;
-            }
+        md_float3_t anchor = slice ? item.center : plane_project(plane, centre);
+        md_float4x4_t box = md_float4x4_ident();
+        const bool has_box = es_volume_box(&box, target->electronic_structure);
+        if (!slice && !ours && gizmo_anchor.rep_id == sel.rep_id && gizmo_anchor.plane == sel.plane && has_box) {
+            const md_float3_t p = plane_project(plane, gizmo_anchor.point);
+            const md_float4_t u = md_float4x4_mul_float4(md_float4x4_inverse(box), md_float4_set(p.x, p.y, p.z, 1.0f));
+            if (u.x >= 0.0f && u.x <= 1.0f && u.y >= 0.0f && u.y <= 1.0f && u.z >= 0.0f && u.z <= 1.0f) anchor = p;
         }
-        const md_float3_t n = plane.normal;
-
-        // its size on screen, and the normal's length in the world that makes the arrow as long as the ring's radius
-        const float ring_radius = 64.0f;
-        const md_float3_t right = md_quat_mul_float3(state->view.camera.orientation, md_float3_set(1, 0, 0));
-        ImVec2 sc, sr;
-        const bool visible = project(&sc, world_to_clip, anchor, canvas_min, canvas_size) &&
-                             project(&sr, world_to_clip, md_float3_add(anchor, right), canvas_min, canvas_size);
-        const float px_per_unit = visible ? point_distance(sr, sc) : 0.0f;
-        if (visible && px_per_unit > 0.0f) {
-            const float arrow_len = ring_radius / px_per_unit;
-            ImVec2 tip;
-            project(&tip, world_to_clip, md_float3_add(anchor, md_float3_mul1(n, arrow_len)), canvas_min, canvas_size);
-            const float arrow_px = point_distance(tip, sc);
-            const bool facing = faces_camera(state, plane);
-            md_float3_t mo, mr;
-            mouse_ray(&mo, &mr, world_to_clip, mouse, canvas_min, canvas_size);
-
-            // A slice's handles, where its plane is not seen edge on (along the ray to its middle)
-            SliceHandle handles[9];
-            ImVec2 hs[9];
-            int num_handles = 0;
-            bool in_plane = false;
-            if (slice && slice_has_rect(item)) {
-                md_float3_t co, cr;
-                mouse_ray(&co, &cr, world_to_clip, sc, canvas_min, canvas_size);
-                in_plane = fabsf(md_float3_dot(n, cr)) > 0.15f;
-                const md_float3_t u = md_float3_mul1(item.axis, item.extent.x);
-                const md_float3_t v = md_float3_mul1(md_float3_cross(n, item.axis), item.extent.y);
-                static const int sides[8][2] = {{-1,-1},{1,-1},{1,1},{-1,1},{1,0},{-1,0},{0,1},{0,-1}};
-                bool all = in_plane;
-                for (int k = 0; k < 8 && all; ++k) {
-                    handles[k].world = md_float3_add(item.center, md_float3_add(md_float3_mul1(u, (float)sides[k][0]), md_float3_mul1(v, (float)sides[k][1])));
-                    handles[k].su = sides[k][0];
-                    handles[k].sv = sides[k][1];
-                    all &= project(&hs[k], world_to_clip, handles[k].world, canvas_min, canvas_size);
-                }
-                if (all) {
-                    num_handles = 8;
-                    // the knob past the +u side's middle, out from the middle on screen
-                    const ImVec2 d = hs[4] - sc;
-                    const float len = point_distance(hs[4], sc);
-                    if (len > 1.0f) {
-                        hs[8] = hs[4] + d * (22.0f / len);
-                        handles[8] = SliceHandle{handles[4].world, 0, 0};
-                        num_handles = 9;
-                    }
-                }
-            }
-
-            // what the mouse is over: a slice's middle, its knob, its corners, the arrow's head, its sides; the arrow,
-            // then the ring's disc
-            const float md = point_distance(mouse, sc);
-            const bool slide_by_ctrl = io.KeyCtrl;
-            if (!dragging && canvas_hovered && !mouse_taken) {
-                if (md <= 8.0f) {
-                    hover_part = num_handles > 0 && !slide_by_ctrl ? GizmoPart_Move : GizmoPart_Slide;
-                } else if (num_handles == 9 && point_distance(mouse, hs[8]) <= 7.0f) {
-                    hover_part = GizmoPart_Twist;
-                }
-                for (int k = 0; k < 4 && num_handles > 0 && hover_part == GizmoPart_None; ++k) {
-                    if (point_distance(mouse, hs[k]) <= 7.0f) {
-                        hover_part = GizmoPart_Resize;
-                        hover_su = handles[k].su;
-                        hover_sv = handles[k].sv;
-                    }
-                }
-                if (hover_part == GizmoPart_None && arrow_px > 12.0f && point_distance(mouse, tip) <= 9.0f) hover_part = GizmoPart_Slide;
-                if (hover_part == GizmoPart_None && num_handles > 0) {
-                    // the sides: corners 0-1 the -v side, 1-2 +u, 2-3 +v, 3-0 -u
-                    static const int side_of[4][2] = {{0,-1},{1,0},{0,1},{-1,0}};
-                    float best = 5.0f;
-                    for (int k = 0; k < 4; ++k) {
-                        const float d = segment_distance(mouse, hs[k], hs[(k + 1) % 4]);
-                        if (d <= best) {
-                            best = d;
-                            hover_part = GizmoPart_Resize;
-                            hover_su = side_of[k][0];
-                            hover_sv = side_of[k][1];
-                        }
-                    }
-                }
-                if (hover_part == GizmoPart_None && arrow_px > 12.0f && segment_distance(mouse, sc, tip) <= 6.0f) hover_part = GizmoPart_Slide;
-                if (hover_part == GizmoPart_None && md <= ring_radius + 4.0f) hover_part = GizmoPart_Rotate;
-            }
-            const GizmoPart lit = ours ? gizmo_drag.part : hover_part;
-            const int lit_su = ours ? gizmo_drag.su : hover_su, lit_sv = ours ? gizmo_drag.sv : hover_sv;
-
-            // the ring
-            const ImU32 ring_col = lit == GizmoPart_Rotate ? IM_COL32(255, 220, 90, 255) : IM_COL32(255, 200, 40, 170);
-            if (lit == GizmoPart_Rotate) dl->AddCircleFilled(sc, ring_radius, IM_COL32(255, 200, 40, 28), 48);
-            dl->AddCircle(sc, ring_radius, IM_COL32(0, 0, 0, 90), 48, 4.0f);
-            dl->AddCircle(sc, ring_radius, ring_col, 48, 2.0f);
-            // the normal: an arrow, faint behind the plane (pointing away)
-            const ImU32 arrow_col = lit == GizmoPart_Slide ? IM_COL32(120, 200, 255, 255) : facing ? IM_COL32(60, 150, 255, 235) : IM_COL32(60, 150, 255, 110);
-            if (arrow_px > 2.0f) {
-                const ImVec2 d = ImVec2((tip.x - sc.x) / arrow_px, (tip.y - sc.y) / arrow_px);
-                const ImVec2 o = ImVec2(-d.y, d.x);
-                const float head = MD_MIN(12.0f, 0.4f * arrow_px);
-                const ImVec2 base = ImVec2(tip.x - d.x * head, tip.y - d.y * head);
-                dl->AddLine(sc, base, IM_COL32(0, 0, 0, 110), 5.0f);
-                dl->AddLine(sc, base, arrow_col, 3.0f);
-                dl->AddTriangleFilled(tip, ImVec2(base.x + o.x * head * 0.5f, base.y + o.y * head * 0.5f),
-                                      ImVec2(base.x - o.x * head * 0.5f, base.y - o.y * head * 0.5f), arrow_col);
-            }
-            const ImU32 handle_col = IM_COL32(255, 200, 40, 255), handle_lit = IM_COL32(255, 240, 160, 255), handle_edge = IM_COL32(0, 0, 0, 150);
-            auto square = [&](ImVec2 p, float h, ImU32 col) {
-                dl->AddRectFilled(ImVec2(p.x - h - 1.0f, p.y - h - 1.0f), ImVec2(p.x + h + 1.0f, p.y + h + 1.0f), handle_edge);
-                dl->AddRectFilled(ImVec2(p.x - h, p.y - h), ImVec2(p.x + h, p.y + h), col);
-            };
-            if (num_handles > 0) {
-                for (int k = 0; k < 8; ++k) {
-                    const bool on = lit == GizmoPart_Resize && handles[k].su == lit_su && handles[k].sv == lit_sv;
-                    square(hs[k], on ? 5.0f : 3.5f, on ? handle_lit : handle_col);
-                }
-                if (num_handles == 9) {
-                    const bool on = lit == GizmoPart_Twist;
-                    dl->AddLine(hs[4], hs[8], handle_edge, 3.0f);
-                    dl->AddLine(hs[4], hs[8], handle_col, 1.5f);
-                    dl->AddCircleFilled(hs[8], on ? 7.0f : 6.0f, handle_edge, 16);
-                    dl->AddCircleFilled(hs[8], on ? 6.0f : 5.0f, on ? handle_lit : handle_col, 16);
-                }
-                // the middle: moves it (with ctrl, slides it as the arrow does)
-                const bool on = lit == GizmoPart_Move || (lit == GizmoPart_Slide && slide_by_ctrl);
-                square(sc, on ? 6.0f : 5.0f, lit == GizmoPart_Slide ? arrow_col : on ? handle_lit : handle_col);
-            } else {
-                dl->AddCircleFilled(sc, 6.0f, IM_COL32(0, 0, 0, 120), 16);
-                dl->AddCircleFilled(sc, 4.5f, arrow_col, 16);
-            }
-
-            // a drag begun
-            if (!dragging && hover_part != GizmoPart_None && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                gizmo_drag.part = hover_part;
-                gizmo_drag.rep_id = sel.rep_id;
-                gizmo_drag.plane = sel.plane;
-                gizmo_drag.anchor = anchor;
-                gizmo_drag.last_mouse = mouse;
-                gizmo_drag.slide_a0 = anchor;
-                gizmo_drag.slide_n = n;
-                gizmo_drag.slide_d0 = plane.d;
-                gizmo_drag.slide_off = 0.0f;
-                float t = 0.0f;
-                gizmo_drag.slide_t = line_ray_closest(&t, anchor, n, mo, mr) && arrow_px > 12.0f ? t : NAN;
-                gizmo_drag.plane0 = plane;
-                gizmo_drag.c0 = item.center;
-                gizmo_drag.u0 = item.axis;
-                gizmo_drag.v0 = md_float3_cross(n, item.axis);
-                gizmo_drag.hu0 = item.extent.x;
-                gizmo_drag.hv0 = item.extent.y;
-                gizmo_drag.su = hover_su;
-                gizmo_drag.sv = hover_sv;
-                // where on the plane it was taken: the handle itself where the mouse's ray misses the plane (it does
-                // not: the handles are not there then)
-                if (!ray_plane(&gizmo_drag.grab, plane, mo, mr)) gizmo_drag.grab = anchor;
-                const md_float3_t g = md_float3_sub(gizmo_drag.grab, item.center);
-                gizmo_drag.twist0 = atan2f(md_float3_dot(g, gizmo_drag.v0), md_float3_dot(g, gizmo_drag.u0));
-            }
-            // a drag going on
-            bool moved = false;
-            if (gizmo_drag.part != GizmoPart_None && gizmo_drag.rep_id == sel.rep_id && gizmo_drag.plane == sel.plane) {
-                if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                    gizmo_drag.part = GizmoPart_None;
-                    if (!slice) {
-                        gizmo_anchor.rep_id = sel.rep_id;
-                        gizmo_anchor.plane = sel.plane;
-                        gizmo_anchor.point = gizmo_drag.anchor;
-                    }
-                } else if (gizmo_drag.part == GizmoPart_Rotate) {
-                    const ImVec2 dm = ImVec2(mouse.x - gizmo_drag.last_mouse.x, mouse.y - gizmo_drag.last_mouse.y);
-                    const float len = sqrtf(dm.x * dm.x + dm.y * dm.y);
-                    const md_float3_t pivot = slice ? item.center : gizmo_drag.anchor;
-                    if (len > 0.0f) {
-                        // the front of a ball under the mouse moves with it: about (dy, dx, 0) in the view, by len / radius
-                        const md_float3_t axis = md_float3_normalize(md_quat_mul_float3(state->view.camera.orientation, md_float3_set(dm.y, dm.x, 0.0f)));
-                        const float angle = len / ring_radius;
-                        plane = plane_from_point_normal(pivot, md_float3_normalize(rotate_about(plane.normal, axis, angle)));
-                        // the rectangle turned with it
-                        if (slice) item.axis = rotate_about(item.axis, axis, angle);
-                    }
-                    if (io.KeyShift) plane = plane_from_point_normal(pivot, snap_to_axis(plane.normal));
-                    moved = true;
-                } else if (gizmo_drag.part == GizmoPart_Slide) {
-                    // along the normal it was taken with, from where it was taken
-                    const md_float3_t sn = gizmo_drag.slide_n;
-                    float t = 0.0f;
-                    if (gizmo_drag.slide_t == gizmo_drag.slide_t && line_ray_closest(&t, gizmo_drag.slide_a0, sn, mo, mr)) {
-                        t -= gizmo_drag.slide_t;
-                    } else {
-                        // seen along the normal: up the screen is along it
-                        gizmo_drag.slide_off += (gizmo_drag.last_mouse.y - mouse.y) / px_per_unit;
-                        t = gizmo_drag.slide_off;
-                    }
-                    gizmo_drag.anchor = md_float3_add(gizmo_drag.slide_a0, md_float3_mul1(sn, t));
-                    plane.normal = sn;
-                    plane.d = gizmo_drag.slide_d0 - t;
-                    if (slice) item.center = md_float3_add(gizmo_drag.c0, md_float3_mul1(sn, t));
-                    moved = true;
-                } else {
-                    // along the plane as it was taken: where the mouse's ray meets it, from where it was taken
-                    md_float3_t p;
-                    if (ray_plane(&p, gizmo_drag.plane0, mo, mr)) {
-                        const md_float3_t d = md_float3_sub(p, gizmo_drag.grab);
-                        const md_float3_t u0 = gizmo_drag.u0, v0 = gizmo_drag.v0;
-                        if (gizmo_drag.part == GizmoPart_Move) {
-                            item.center = md_float3_add(gizmo_drag.c0, d);
-                        } else if (gizmo_drag.part == GizmoPart_Resize) {
-                            // each side taken follows the mouse, the opposite one staying (with shift, both moving)
-                            const float min_half = 0.05f;
-                            const float ds = md_float3_dot(d, u0), dt = md_float3_dot(d, v0);
-                            float hu = gizmo_drag.hu0, hv = gizmo_drag.hv0, ou = 0.0f, ov = 0.0f;
-                            if (gizmo_drag.su != 0) {
-                                const float grow = (float)gizmo_drag.su * ds;
-                                hu = MD_MAX(min_half, io.KeyShift ? gizmo_drag.hu0 + grow : gizmo_drag.hu0 + 0.5f * grow);
-                                ou = io.KeyShift ? 0.0f : (float)gizmo_drag.su * (hu - gizmo_drag.hu0);
-                            }
-                            if (gizmo_drag.sv != 0) {
-                                const float grow = (float)gizmo_drag.sv * dt;
-                                hv = MD_MAX(min_half, io.KeyShift ? gizmo_drag.hv0 + grow : gizmo_drag.hv0 + 0.5f * grow);
-                                ov = io.KeyShift ? 0.0f : (float)gizmo_drag.sv * (hv - gizmo_drag.hv0);
-                            }
-                            item.extent = md_float2_set(hu, hv);
-                            item.center = md_float3_add(gizmo_drag.c0, md_float3_add(md_float3_mul1(u0, ou), md_float3_mul1(v0, ov)));
-                        } else if (gizmo_drag.part == GizmoPart_Twist) {
-                            const md_float3_t g = md_float3_sub(p, gizmo_drag.c0);
-                            float a = atan2f(md_float3_dot(g, v0), md_float3_dot(g, u0)) - gizmo_drag.twist0;
-                            if (io.KeyShift) {
-                                const float step = 15.0f * 3.14159265f / 180.0f;
-                                a = roundf(a / step) * step;
-                            }
-                            item.axis = md_float3_normalize(rotate_about(u0, gizmo_drag.plane0.normal, a));
-                        }
-                        moved = true;
-                    }
-                }
-                gizmo_drag.last_mouse = mouse;
-                capture = true;
-            }
-            if (moved && slice) es_slices_conform(&target->electronic_structure);
-            if (hover_part != GizmoPart_None) {
-                capture = true;
-                ImGuiMouseCursor cursor = ImGuiMouseCursor_Hand;
-                if (hover_part == GizmoPart_Slide) cursor = ImGuiMouseCursor_ResizeNS;
-                if (hover_part == GizmoPart_Move) cursor = ImGuiMouseCursor_ResizeAll;
-                if (hover_part == GizmoPart_Resize) {
-                    // across the side (or along the corner's diagonal) on screen
-                    int k = 0;
-                    while (k < 8 && !(handles[k].su == hover_su && handles[k].sv == hover_sv)) ++k;
-                    const ImVec2 d = (k < 8 ? hs[k] : mouse) - sc;
-                    if (hover_su != 0 && hover_sv != 0) cursor = d.x * d.y > 0.0f ? ImGuiMouseCursor_ResizeNWSE : ImGuiMouseCursor_ResizeNESW;
-                    else cursor = fabsf(d.x) > fabsf(d.y) ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeNS;
-                }
-                ImGui::SetMouseCursor(cursor);
-            }
-        } else if (ours) {
-            // off screen while dragged: the drag ends with the button
-            if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) gizmo_drag.part = GizmoPart_None;
-            capture = true;
+        PlaneGizmoCamera cam;
+        cam.view = view;
+        cam.proj = proj;
+        cam.orthographic = state->view.mode == CameraMode::Orthographic;
+        cam.canvas_min = canvas_min;
+        cam.canvas_size = canvas_size;
+        PlaneGizmoSnap snap;
+        if (has_box) snap.box_to_world = box;
+        else snap.step = 0.0f;
+        PlaneGizmoRect rect = {&item.center, &item.axis, &item.extent};
+        const PlaneGizmoResult r = plane_gizmo(&es_drag, id, cam, &plane, slice ? &rect : nullptr, anchor, snap, canvas_hovered && !mouse_taken);
+        if (r.released && !slice) {
+            gizmo_anchor.rep_id = sel.rep_id;
+            gizmo_anchor.plane = sel.plane;
+            gizmo_anchor.point = r.anchor;
         }
+        if (r.moved && slice) es_slices_conform(&target->electronic_structure);
+        capture = r.capture;
     }
 
     // A click on an outline picks its plane
@@ -839,7 +500,7 @@ bool es_planes_gizmo(ApplicationState* state, md_float2_t canvas_min, md_float2_
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             sel.rep_id = hover_rep;
             sel.plane = hover_plane;
-            gizmo_drag.part = GizmoPart_None;
+            es_drag.part = PlaneGizmoPart_None;
             capture = true;
         }
     }

@@ -1,6 +1,7 @@
 #include <plane.h>
 
 #include <math.h>
+#include <float.h>
 #include <core/md_vec_math.h>
 
 static inline md_float3_t transform_point(const md_float4x4_t& m, md_float3_t p) {
@@ -171,4 +172,32 @@ Plane plane_fit(const Plane& prev, const md_float3_t* points, size_t count, Plan
     fit.rms = (float)sqrt(sum / (double)count);
     if (info) *info = fit;
     return plane;
+}
+
+// The extent of the box along n: the least and the most of n . x over its corners
+static void box_extent_along(float* lo, float* hi, md_float3_t n, const md_float4x4_t& B) {
+    *lo = FLT_MAX;
+    *hi = -FLT_MAX;
+    for (int c = 0; c < 8; ++c) {
+        const md_float3_t x = md_float4x4_mul_float3(B, md_float3_set((float)(c & 1), (float)((c >> 1) & 1), (float)((c >> 2) & 1)), 1.0f);
+        const float t = md_float3_dot(n, x);
+        *lo = MD_MIN(*lo, t);
+        *hi = MD_MAX(*hi, t);
+    }
+}
+
+float plane_box_fraction(const Plane& p, const md_float4x4_t& box_to_world) {
+    float lo, hi;
+    box_extent_along(&lo, &hi, p.normal, box_to_world);
+    if (!(hi - lo > 1.0e-6f)) return NAN;
+    return (-p.d - lo) / (hi - lo);
+}
+
+Plane plane_at_box_fraction(md_float3_t normal, float fraction, const md_float4x4_t& box_to_world) {
+    Plane p;
+    p.normal = md_float3_normalize(normal);
+    float lo, hi;
+    box_extent_along(&lo, &hi, p.normal, box_to_world);
+    p.d = -(lo + fraction * (hi - lo));
+    return p;
 }

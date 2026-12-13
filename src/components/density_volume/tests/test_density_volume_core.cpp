@@ -262,9 +262,10 @@ UTEST(density_volume_core, resample) {
     EXPECT_GT(inside, 500u);
 }
 
-// A box turned and moved in the world, clipped to part of itself: of points of an axis aligned space about it, those the
-// planes keep are those within the part, and none past a side at the box's face is cut
-UTEST(density_volume_core, clip_planes) {
+// A box turned and moved in the world, clipped to part of itself by the planes of its sides in its own frame (a base
+// taking that to the world): of points of an axis aligned texture space about it, those the planes keep, taken into
+// that space (plane_transform), are those within the part, and none past a side at the box's face is cut
+UTEST(density_volume_core, box_side_planes) {
     // The space: a 30 Å cube at (-15, -12, -10)
     md_float4x4_t S = md_float4x4_ident();
     for (int k = 0; k < 3; ++k) S.col[k].elem[k] = 30.0f;
@@ -276,8 +277,12 @@ UTEST(density_volume_core, clip_planes) {
     Rx.col[1] = md_float4_t{0, c2, s2, 0}; Rx.col[2] = md_float4_t{0, -s2, c2, 0};
     md_float4x4_t D = md_float4x4_ident();
     D.col[0].x = 10.0f; D.col[1].y = 14.0f; D.col[2].z = 8.0f;
-    md_float4x4_t B = Rz * Rx * D;
-    B.col[3] = md_float4_t{-3.0f, 2.0f, -1.0f, 1.0f};
+    // its own frame (texture to it: Bl) and its base (to the world: L)
+    md_float4x4_t Bl = D;
+    Bl.col[3] = md_float4_t{1.0f, -2.0f, 0.5f, 1.0f};
+    md_float4x4_t L = Rz * Rx;
+    L.col[3] = md_float4_t{-4.0f, 4.0f, -1.5f, 1.0f};
+    const md_float4x4_t B = L * Bl;
     const md_float4x4_t Binv = md_float4x4_inverse(B);
 
     struct Case { md_float3_t lo, hi; uint32_t planes; };
@@ -290,9 +295,14 @@ UTEST(density_volume_core, clip_planes) {
     uint32_t seed = 12345;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };
     for (const Case& c : cases) {
-        md_float4_t pl[6];
-        const uint32_t n = density_volume::clip_planes(pl, S, B, c.lo, c.hi);
+        md_float4_t local[6], pl[6];
+        const uint32_t n = density_volume::box_side_planes(local, Bl, c.lo, c.hi, false);
         EXPECT_EQ(c.planes, n);
+        // its own frame to the texture space: S^-1 L
+        for (uint32_t q = 0; q < n; ++q) {
+            pl[q] = density_volume::plane_transform(local[q], md_float4x4_inverse(S) * L);
+            EXPECT_NEAR(1.0f, sqrtf(local[q].x * local[q].x + local[q].y * local[q].y + local[q].z * local[q].z), 1e-5f);
+        }
         uint32_t kept = 0, wrong = 0;
         for (int i = 0; i < 20000; ++i) {
             const md_float3_t x = {rnd(), rnd(), rnd()};
@@ -311,5 +321,32 @@ UTEST(density_volume_core, clip_planes) {
         }
         EXPECT_EQ(0u, wrong);
         if (n) EXPECT_GT(kept, 50u);
+    }
+}
+
+// Every side of a box, facing in: the box's own corners kept, points just outside each side not
+UTEST(density_volume_core, box_side_planes_all) {
+    md_float4x4_t B = md_float4x4_ident();
+    B.col[0] = md_float4_t{6.0f, 1.0f, 0.0f, 0.0f};      // a sheared box
+    B.col[1] = md_float4_t{0.5f, 5.0f, 0.0f, 0.0f};
+    B.col[2] = md_float4_t{0.0f, 1.0f, 4.0f, 0.0f};
+    B.col[3] = md_float4_t{2.0f, -1.0f, 3.0f, 1.0f};
+    md_float4_t pl[6];
+    ASSERT_EQ(6u, density_volume::box_side_planes(pl, B, {0, 0, 0}, {1, 1, 1}, true));
+    for (int c = 0; c < 27; ++c) {
+        const float u[3] = {0.5f * (float)(c % 3), 0.5f * (float)((c / 3) % 3), 0.5f * (float)(c / 9)};
+        for (int out = 0; out < 2; ++out) {
+            md_float3_t t = {u[0], u[1], u[2]};
+            // pushed out of the box along the axes it is on a face of
+            for (int k = 0; out && k < 3; ++k) {
+                if (t.elem[k] == 0.0f) t.elem[k] = -0.01f;
+                else if (t.elem[k] == 1.0f) t.elem[k] = 1.01f;
+            }
+            const bool on_face = u[0] != 0.5f || u[1] != 0.5f || u[2] != 0.5f;
+            const md_float3_t x = md_float4x4_mul_float3(B, t, 1.0f);
+            bool in = true;
+            for (int q = 0; q < 6; ++q) in = in && pl[q].x * x.x + pl[q].y * x.y + pl[q].z * x.z + pl[q].w >= -1e-4f;
+            EXPECT_EQ(!(out && on_face), in);
+        }
     }
 }

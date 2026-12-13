@@ -3713,7 +3713,7 @@ static uint64_t panel_surfaces_key(const PanelSurfaces& s) {
         const float box[8] = {v.transfer_range[0], v.transfer_range[1], v.clip_min.x, v.clip_min.y, v.clip_min.z, v.clip_max.x, v.clip_max.y, v.clip_max.z};
         k = md_hash64(box, sizeof(box), k);
         k = md_hash64(v.mix, sizeof(v.mix), k);
-        const uint32_t np = MD_MIN(v.plane_count, 6u);
+        const uint32_t np = MD_MIN(v.plane_count, 8u);
         k = md_hash64(&np, sizeof(np), k);
         if (np) k = md_hash64(v.planes, sizeof(md_float4_t) * np, k);
     }
@@ -3829,7 +3829,7 @@ static bool panel_make(MdRenderBridge* b, MdRenderPanels* p, uint32_t i, md_rend
             vol.clip_max[k] = MD_CLAMP(pv.clip_max.elem[k], 0.0f, 1.0f);
         }
         for (int k = 0; k < 4; ++k) vol.mix[k] = pv.mix[k];
-        vol.plane_count = MD_MIN(pv.plane_count, (uint32_t)MD_MIN(6, MD_COMPOSE_MAX_PLANES));
+        vol.plane_count = MD_MIN(pv.plane_count, (uint32_t)MD_MIN(8, MD_COMPOSE_MAX_PLANES));
         for (uint32_t q = 0; q < vol.plane_count; ++q) {
             for (int k = 0; k < 4; ++k) vol.planes[q][k] = pv.planes[q].elem[k];
         }

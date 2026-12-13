@@ -36,6 +36,12 @@ void plane_frame(md_float3_t* u, md_float3_t* v, const Plane& p, md_float3_t rig
 // in order around it. Returns how many (0 when it misses the box).
 int plane_box_polygon(md_float3_t out[6], const Plane& plane, const md_float4x4_t& box_to_world);
 
+// Where a plane is across a box (the unit cube of 'box_to_world', affine), along its normal: 0 through the box's corner
+// furthest back along it, 1 through the one furthest on (NaN for a box of no extent along it); and the plane of a
+// normal (any length but 0) at a fraction, back
+float plane_box_fraction(const Plane& p, const md_float4x4_t& box_to_world);
+Plane plane_at_box_fraction(md_float3_t normal, float fraction, const md_float4x4_t& box_to_world);
+
 // How plane_fit placed the plane: what the points determined of it
 enum class PlaneFitKind {
     None,       // no points: the plane as it was

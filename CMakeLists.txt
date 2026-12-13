@@ -214,6 +214,7 @@ set(SRC_FILES
     src/iso_meshes.cpp
     src/es_planes.cpp
     src/plane.cpp
+    src/plane_gizmo.cpp
     src/transfer_function.cpp
     src/transfer_function_widget.cpp
     src/window_menu.cpp

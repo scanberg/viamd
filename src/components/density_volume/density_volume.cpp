@@ -16,6 +16,7 @@
 #include <color_utils.h>
 #include <gpu_volume.h>
 #include <md_render_bridge.h>
+#include <plane_gizmo.h>
 #if MD_ENABLE_GPU
 #include <md_point_cloud_gpu.h>
 #endif
@@ -124,6 +125,9 @@ static TransferFunction density_tf_default() {
 // The bins of the histogram behind a transfer function's editor
 constexpr int DENSITY_TF_HIST_BINS = 128;
 
+// The most cuts of a look: md_compose's planes of a volume
+constexpr int DENSITY_MAX_CUTS = 8;
+
 struct DensityLook {
     // Direct volume rendering: a transfer function (transfer_function.h), edited as a representation's is
     // (transfer_function_widget.h), over a histogram of what is drawn
@@ -152,11 +156,59 @@ struct DensityLook {
         size_t count = 0;
     } iso;
 
-    struct {
-        md_float3_t min = {0, 0, 0};
-        md_float3_t max = {1, 1, 1};
-    } clip_volume;
-    md_float4_t clip_volume_color = {1,0,0,1};
+    // Cuts: half spaces the volume is drawn in (n . x + d >= 0 kept), in the frame it is placed in: a dataset's own (its
+    // base takes it to the window's), a comparison's dataset A's. A box's six (add_box) are cuts as any other.
+    struct Cut {
+        Plane plane = {};
+        bool  enabled = true;
+    };
+    Cut cuts[DENSITY_MAX_CUTS] = {};
+    int cut_count = 0;
+    md_float4_t cut_color = {1, 0, 0, 1};
+    // A clip box of a workspace from before the cuts ([min, max] of its box's texture space), made cuts once the box
+    // is known (convert_clip)
+    bool clip_pending = false;
+    md_float3_t clip_min = {0, 0, 0}, clip_max = {1, 1, 1};
+
+    // A cut more (false: no room)
+    bool add_cut(const Plane& p) {
+        if (cut_count >= DENSITY_MAX_CUTS) return false;
+        cuts[cut_count++] = Cut{p, true};
+        return true;
+    }
+    void remove_cut(int i) {
+        if (i < 0 || i >= cut_count) return;
+        for (int k = i; k + 1 < cut_count; ++k) cuts[k] = cuts[k + 1];
+        cut_count -= 1;
+        cuts[cut_count] = Cut{};
+    }
+    // The box's six sides, facing in (box_to_local: its texture space to its frame): false when there is no room
+    bool add_box(const md_float4x4_t& box_to_local) {
+        if (cut_count + 6 > DENSITY_MAX_CUTS) return false;
+        md_float4_t pl[6];
+        const uint32_t n = density_volume::box_side_planes(pl, box_to_local, {0, 0, 0}, {1, 1, 1}, true);
+        for (uint32_t q = 0; q < n; ++q) add_cut(Plane{{pl[q].x, pl[q].y, pl[q].z}, pl[q].w});
+        return true;
+    }
+    // A clip box of an old workspace as the cuts of the sides it cuts, its box now known
+    void convert_clip(const md_float4x4_t& box_to_local) {
+        if (!clip_pending) return;
+        clip_pending = false;
+        md_float4_t pl[6];
+        const uint32_t n = density_volume::box_side_planes(pl, box_to_local, clip_min, clip_max, false);
+        for (uint32_t q = 0; q < n; ++q) add_cut(Plane{{pl[q].x, pl[q].y, pl[q].z}, pl[q].w});
+    }
+    // The enabled cuts in a volume's texture space (texture_to_world), its frame placed by local_to_world: what
+    // md_compose clips it to. Returns how many.
+    uint32_t texture_planes(md_float4_t out[DENSITY_MAX_CUTS], const md_float4x4_t& local_to_world, const md_float4x4_t& texture_to_world) const {
+        const md_float4x4_t M = md_float4x4_inverse(texture_to_world) * local_to_world;
+        uint32_t n = 0;
+        for (int i = 0; i < cut_count; ++i) {
+            if (!cuts[i].enabled) continue;
+            out[n++] = density_volume::plane_transform(plane_vec4(cuts[i].plane), M);
+        }
+        return n;
+    }
 
     bool signed_values = false;     // set up for values about 0 (set_signed)
     bool signed_only = false;       // always (a comparison's)
@@ -283,28 +335,6 @@ struct DensityLook {
         prop::section_end();
     }
 
-    void draw_section_clipping() {
-        if (!prop::section("Clipping", false)) return;
-        // The part of the volume drawn, as fractions of its box along each axis
-        const char* axes[3] = {"x", "y", "z"};
-        for (int k = 0; k < 3; ++k) {
-            ImGui::PushID(k);
-            prop::row(axes[k]);
-            ImGui::RangeSliderFloat("##range", &clip_volume.min.elem[k], &clip_volume.max.elem[k], 0.0f, 1.0f, "(%.2f, %.2f)");
-            ImGui::PopID();
-        }
-        prop::row("");
-        const bool clipped = clip_volume.min.x > 0 || clip_volume.min.y > 0 || clip_volume.min.z > 0 ||
-                             clip_volume.max.x < 1 || clip_volume.max.y < 1 || clip_volume.max.z < 1;
-        ImGui::BeginDisabled(!clipped);
-        if (ImGui::Button("reset")) {
-            clip_volume.min = {0, 0, 0};
-            clip_volume.max = {1, 1, 1};
-        }
-        ImGui::EndDisabled();
-        prop::section_end();
-    }
-
     // Its keys (Dvr.*, Iso.*, Clip.*) under the prefix
     void write_look(viamd::serialization_state_t& s, viamd::PathPrefix p) const {
         viamd::PathPrefix d = p.sub("Dvr");
@@ -319,9 +349,19 @@ struct DensityLook {
             viamd::write_vec4(s, q("Color"), iso.colors[k]);
         }
         viamd::PathPrefix c = p.sub("Clip");
-        viamd::write_vec3(s, c("Min"), clip_volume.min);
-        viamd::write_vec3(s, c("Max"), clip_volume.max);
-        viamd::write_vec4(s, c("Color"), clip_volume_color);
+        viamd::write_vec4(s, c("Color"), cut_color);
+        viamd::write_int(s, c("Cut"), cut_count);
+        for (int k = 0; k < cut_count; ++k) {
+            viamd::PathPrefix q = c.sub("Cut", k);
+            viamd::write_vec3(s, q("Normal"), cuts[k].plane.normal);
+            viamd::write_flt(s, q("D"), cuts[k].plane.d);
+            viamd::write_bool(s, q("Enabled"), cuts[k].enabled);
+        }
+        // An old clip box not made cuts yet (its box never known): kept as it was
+        if (clip_pending) {
+            viamd::write_vec3(s, c("Min"), clip_min);
+            viamd::write_vec3(s, c("Max"), clip_max);
+        }
     }
 
     void read_look(viamd::Entries& e, viamd::PathPrefix p) {
@@ -357,9 +397,31 @@ struct DensityLook {
             viamd::get(e, l("Color"), iso.colors[k]);
         }
         viamd::PathPrefix c = p.sub("Clip");
-        viamd::get(e, c("Min"), clip_volume.min);
-        viamd::get(e, c("Max"), clip_volume.max);
-        viamd::get(e, c("Color"), clip_volume_color);
+        viamd::get(e, c("Color"), cut_color);
+        int ncut = 0;
+        viamd::get_count(e, c("Cut"), ncut, DENSITY_MAX_CUTS);
+        cut_count = 0;
+        for (int k = 0; k < ncut; ++k) {
+            viamd::PathPrefix q = c.sub("Cut", k);
+            Cut cut;
+            viamd::get(e, q("Normal"), cut.plane.normal);
+            viamd::get(e, q("D"), cut.plane.d);
+            viamd::get(e, q("Enabled"), cut.enabled);
+            const float l = md_float3_length(cut.plane.normal);
+            if (!(l > 0.0f)) continue;
+            cut.plane.normal = md_float3_mul1(cut.plane.normal, 1.0f / l);
+            cut.plane.d /= l;
+            cuts[cut_count++] = cut;
+        }
+        // A clip box (of workspaces from before the cuts): its sides made cuts once the box is known
+        md_float3_t lo = {0, 0, 0}, hi = {1, 1, 1};
+        viamd::get(e, c("Min"), lo);
+        viamd::get(e, c("Max"), hi);
+        if (lo.x > 0 || lo.y > 0 || lo.z > 0 || hi.x < 1 || hi.y < 1 || hi.z < 1) {
+            clip_pending = true;
+            clip_min = lo;
+            clip_max = hi;
+        }
         // Workspaces from before the two were exclusive can have both on: DVR wins, as it did by default
         if (dvr.enabled && iso.enabled) iso.enabled = false;
     }
@@ -2138,6 +2200,19 @@ struct DensityVolume : viamd::EventHandler {
 #endif
     } field;
 
+    // The cut picked for the gizmo (plane_gizmo.h): of a dataset or a comparison, by id; the drag of it, and where the
+    // last drag left its anchor (kept while it is within the box)
+    struct {
+        bool     comparison = false;
+        uint32_t id = 0;
+        int      cut = -1;
+    } cut_sel;
+    PlaneGizmoDrag cut_drag;
+    struct {
+        uint64_t    key = 0;
+        md_float3_t point = {};
+    } cut_anchor;
+
     MdRenderPanels* view = nullptr;     // The view: one panel (md_render_bridge.h)
     Camera camera = {};
     ViewTransform target = {};
@@ -2412,6 +2487,274 @@ struct DensityVolume : viamd::EventHandler {
         L.draw_section_rendering(counts ? &hist : nullptr, have ? lo : 0.0f, have ? hi : 0.0f);
     }
 
+    // ## Cuts
+
+    // A look's frame (to the window's space: local_to_world) and its box in it (its texture space to that frame): a
+    // dataset's own, before its base; a comparison's dataset A's. False when it has none yet.
+    bool look_frame(const DensityDataset& d, md_float4x4_t* local_to_world, md_float4x4_t* box_to_local) const {
+        if (!d.has_extent) return false;
+        *local_to_world = d.base;
+        *box_to_local = d.model_mat;
+        return true;
+    }
+    bool look_frame(const DensityComparison& c, md_float4x4_t* local_to_world, md_float4x4_t* box_to_local) const {
+        const DensityDataset* A = nullptr;
+        for (size_t i = 0; i < md_array_size(datasets) && !A; ++i) if (datasets[i].id == c.a) A = &datasets[i];
+        if (!A || !A->has_extent || !c.has_extent) return false;
+        *local_to_world = A->base;
+        *box_to_local = A->model_mat;
+        return true;
+    }
+
+    static uint64_t cut_key(bool comparison, uint32_t id, int cut) {
+        return ((uint64_t)(comparison ? 1 : 0) << 63) | ((uint64_t)id << 16) | (uint64_t)(uint16_t)cut;
+    }
+
+    // The look picked, its frame and box; null when there is none (or no frame yet)
+    DensityLook* cut_sel_look(md_float4x4_t* local_to_world, md_float4x4_t* box_to_local) {
+        if (cut_sel.cut < 0) return nullptr;
+        if (cut_sel.comparison) {
+            for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+                DensityComparison& c = comparisons[i];
+                if (c.id == cut_sel.id) return c.visible && cut_sel.cut < c.cut_count && look_frame(c, local_to_world, box_to_local) ? &c : nullptr;
+            }
+            return nullptr;
+        }
+        DensityDataset* d = find_dataset(cut_sel.id);
+        return d && d->visible && d->show_volume && cut_sel.cut < d->cut_count && look_frame(*d, local_to_world, box_to_local) ? d : nullptr;
+    }
+
+    // The Clipping section of a look: its cuts, each enabled or not, where it is across the box along its normal, turned
+    // over, picked for the gizmo, removed; a cut more through the middle facing away from the view, or the box's six
+    void draw_look_clipping(DensityLook& L, bool comparison, uint32_t id, bool has_frame, const md_float4x4_t& local_to_world, const md_float4x4_t& box_to_local) {
+        if (!prop::section("Clipping", false)) return;
+        prop::row("cuts", "Half spaces the volume is drawn in, the side the normal points to kept. Picked (its row's target, or a click "
+                          "on its outline in the view), a cut is turned by the ring and slid by the arrow; with shift, it snaps to the box's "
+                          "faces as it turns and to steps of 5% of the box as it slides. Delete removes the picked one.");
+        ImGui::BeginDisabled(!has_frame || L.cut_count >= DENSITY_MAX_CUTS);
+        if (ImGui::Button(ICON_FA_PLUS " cut")) {
+            // through the middle of the box, facing away from the view: the half in front removed
+            const md_float3_t fwd = md_quat_mul_float3(camera.orientation, md_float3_set(0, 0, -1));
+            const md_float3_t mid = md_float4x4_mul_float3(local_to_world * box_to_local, md_float3_set(0.5f, 0.5f, 0.5f), 1.0f);
+            const md_float4_t world = plane_vec4(plane_from_point_normal(mid, fwd));
+            const md_float4_t local = density_volume::plane_transform(world, md_float4x4_inverse(local_to_world));
+            if (L.add_cut(Plane{{local.x, local.y, local.z}, local.w})) {
+                cut_sel.comparison = comparison;
+                cut_sel.id = id;
+                cut_sel.cut = L.cut_count - 1;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("A cut through the middle of the box, facing away from the view: the half in front is removed");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!has_frame || L.cut_count + 6 > DENSITY_MAX_CUTS);
+        if (ImGui::Button(ICON_FA_PLUS " box")) L.add_box(box_to_local);
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("The box's six sides as cuts, facing in, to be slid in from each side (at most %d cuts)", DENSITY_MAX_CUTS);
+        ImGui::SameLine();
+        ImGui::ColorEdit4("##cut_color", L.cut_color.elem, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_NoAlpha);
+        ImGui::SetItemTooltip("The colour of the cuts' outlines in the view");
+        if (L.clip_pending) prop::hint("The workspace's clip box becomes cuts once the volume is there");
+        int remove = -1;
+        const float btn = ImGui::GetFrameHeight();
+        for (int k = 0; k < L.cut_count; ++k) {
+            DensityLook::Cut& cut = L.cuts[k];
+            ImGui::PushID(k);
+            char label[32];
+            snprintf(label, sizeof(label), "cut %d", k + 1);
+            prop::row(label);
+            ImGui::Checkbox("##enabled", &cut.enabled);
+            ImGui::SetItemTooltip("Whether it cuts");
+            ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
+            const bool picked = cut_sel.comparison == comparison && cut_sel.id == id && cut_sel.cut == k;
+            if (picked) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+            if (ImGui::Button(ICON_FA_CROSSHAIRS, ImVec2(btn, btn))) {
+                if (picked) {
+                    cut_sel.cut = -1;
+                } else {
+                    cut_sel.comparison = comparison;
+                    cut_sel.id = id;
+                    cut_sel.cut = k;
+                }
+                cut_drag.part = PlaneGizmoPart_None;
+            }
+            if (picked) ImGui::PopStyleColor();
+            ImGui::SetItemTooltip(picked ? "Let go of it" : "Pick it for the gizmo in the view");
+            ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
+            if (ImGui::Button(ICON_FA_RIGHT_LEFT, ImVec2(btn, btn))) plane_flip(&cut.plane);
+            ImGui::SetItemTooltip("Turn it over: the other side kept");
+            ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
+            if (ImGui::DeleteButton(ICON_FA_XMARK, ImVec2(btn, btn))) remove = k;
+            ImGui::SetItemTooltip("Remove it");
+            ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
+            // where it is across the box along its normal, as the gizmo snaps it
+            float f = has_frame ? plane_box_fraction(cut.plane, box_to_local) : NAN;
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            ImGui::BeginDisabled(f != f);
+            float pct = f == f ? 100.0f * f : 0.0f;
+            if (ImGui::SliderFloat("##at", &pct, 0.0f, 100.0f, "%.0f%%") && f == f) {
+                cut.plane = plane_at_box_fraction(cut.plane.normal, pct / 100.0f, box_to_local);
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Where it is across the box along its normal: 0%% where it meets the box's first corner, 100%% its last");
+            ImGui::PopID();
+        }
+        if (remove >= 0) remove_look_cut(L, comparison, id, remove);
+        prop::section_end();
+    }
+
+    // A look's cut removed, the pick and the gizmo's drag and anchor kept on the cuts they were on
+    void remove_look_cut(DensityLook& L, bool comparison, uint32_t id, int k) {
+        L.remove_cut(k);
+        if (cut_sel.comparison == comparison && cut_sel.id == id) {
+            if (cut_sel.cut == k) cut_sel.cut = -1;
+            else if (cut_sel.cut > k) cut_sel.cut -= 1;
+        }
+        cut_drag.part = PlaneGizmoPart_None;
+        cut_anchor.key = 0;
+    }
+
+    // A look's cuts' outlines where they cut its box, in the window's space: into the scene's edges, but the picked one's
+    // (drawn over the view by draw_cuts_gizmo)
+    void look_cut_edges(md_array(PanelEdge)* edges, const DensityLook& L, bool comparison, uint32_t id, const md_float4x4_t& local_to_world,
+                        const md_float4x4_t& box_to_local, md_allocator_i* alloc) const {
+        const md_float4x4_t box = local_to_world * box_to_local;
+        for (int k = 0; k < L.cut_count; ++k) {
+            if (cut_sel.comparison == comparison && cut_sel.id == id && cut_sel.cut == k) continue;
+            const md_float4_t w = density_volume::plane_transform(plane_vec4(L.cuts[k].plane), local_to_world);
+            md_float3_t poly[6];
+            const int n = plane_box_polygon(poly, Plane{{w.x, w.y, w.z}, w.w}, box);
+            md_float4_t col = L.cut_color;
+            if (!L.cuts[k].enabled) {
+                // a cut that does not cut: greyed
+                for (int c = 0; c < 3; ++c) col.elem[c] = 0.35f * col.elem[c] + 0.65f * 0.55f;
+            }
+            for (int q = 0; q < n; ++q) {
+                PanelEdge e;
+                e.p0 = poly[q];
+                e.p1 = poly[(q + 1) % n];
+                e.color = col;
+                md_array_push(*edges, e, alloc);
+            }
+        }
+    }
+
+    // Over the view: the picked cut's outline and its gizmo, the picking of a cut by a click on its outline, Delete.
+    // True when the mouse is the cuts' this frame (the view then neither turns nor picks with it).
+    bool draw_cuts_gizmo(const PlaneGizmoCamera& cam, bool window_hovered, bool window_focused) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImGuiIO& io = ImGui::GetIO();
+        const bool dragging = plane_gizmo_dragging(cut_drag);
+        const bool mouse_taken = ImGui::GetActiveID() != 0 && !dragging;
+        const md_float2_t mouse = md_float2_set(ImGui::GetMousePos().x, ImGui::GetMousePos().y);
+        const bool in_canvas = mouse.x >= cam.canvas_min.x && mouse.y >= cam.canvas_min.y && mouse.x < cam.canvas_min.x + cam.canvas_size.x &&
+                               mouse.y < cam.canvas_min.y + cam.canvas_size.y;
+        const bool mouse_free = window_hovered && in_canvas && !mouse_taken;
+
+        md_float4x4_t sel_l2w, sel_b2l;
+        DensityLook* sel = cut_sel_look(&sel_l2w, &sel_b2l);
+        if (!sel) {
+            cut_sel.cut = -1;
+            if (dragging) cut_drag.part = PlaneGizmoPart_None;
+        }
+        // Delete (backspace, as macOS calls it) removes the picked cut, the window focused and no text being typed
+        if (sel && window_focused && !dragging && !io.WantTextInput && ImGui::GetActiveID() == 0 &&
+            (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) {
+            remove_look_cut(*sel, cut_sel.comparison, cut_sel.id, cut_sel.cut);
+            sel = nullptr;
+        }
+
+        // The outlines on the screen, and the one the mouse is on
+        bool hover_cmp = false;
+        uint32_t hover_id = 0;
+        int hover_cut = -1;
+        float hover_dist = 6.0f;
+        auto outlines = [&](const DensityLook& L, bool comparison, uint32_t id, const md_float4x4_t& l2w, const md_float4x4_t& b2l) {
+            const md_float4x4_t box = l2w * b2l;
+            for (int k = 0; k < L.cut_count; ++k) {
+                const md_float4_t w = density_volume::plane_transform(plane_vec4(L.cuts[k].plane), l2w);
+                md_float3_t poly[6];
+                const int n = plane_box_polygon(poly, Plane{{w.x, w.y, w.z}, w.w}, box);
+                md_float2_t sp[6];
+                bool all = n > 0;
+                for (int q = 0; q < n && all; ++q) all = plane_gizmo_project(&sp[q], cam, poly[q]);
+                if (!all) continue;
+                const bool picked = cut_sel.comparison == comparison && cut_sel.id == id && cut_sel.cut == k;
+                if (picked) {
+                    // a light line on a dark halo, over the view
+                    for (int q = 0; q < n; ++q) dl->AddLine(ImVec2(sp[q].x, sp[q].y), ImVec2(sp[(q + 1) % n].x, sp[(q + 1) % n].y), IM_COL32(0, 0, 0, 110), 4.0f);
+                    for (int q = 0; q < n; ++q) dl->AddLine(ImVec2(sp[q].x, sp[q].y), ImVec2(sp[(q + 1) % n].x, sp[(q + 1) % n].y), IM_COL32(255, 200, 40, 255), 2.0f);
+                }
+                for (int q = 0; q < n; ++q) {
+                    const float d = plane_gizmo_segment_distance(mouse, sp[q], sp[(q + 1) % n]);
+                    if (d < hover_dist) {
+                        hover_dist = d;
+                        hover_cmp = comparison;
+                        hover_id = id;
+                        hover_cut = k;
+                    }
+                }
+            }
+        };
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            const DensityDataset& d = datasets[i];
+            md_float4x4_t l, b;
+            if (d.visible && d.show_volume && d.cut_count && look_frame(d, &l, &b)) outlines(d, false, d.id, l, b);
+        }
+        for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+            const DensityComparison& c = comparisons[i];
+            md_float4x4_t l, b;
+            if (c.visible && c.cut_count && look_frame(c, &l, &b)) outlines(c, true, c.id, l, b);
+        }
+
+        // The gizmo on the picked one, at the middle of where it cuts the box (or where its last drag left it)
+        bool capture = false;
+        if (sel) {
+            DensityLook::Cut& cut = sel->cuts[cut_sel.cut];
+            const md_float4x4_t box = sel_l2w * sel_b2l;
+            const md_float4_t w = density_volume::plane_transform(plane_vec4(cut.plane), sel_l2w);
+            Plane plane = Plane{{w.x, w.y, w.z}, w.w};
+            md_float3_t poly[6];
+            const int n = plane_box_polygon(poly, plane, box);
+            const uint64_t key = cut_key(cut_sel.comparison, cut_sel.id, cut_sel.cut);
+            if (n > 0 || plane_gizmo_dragging(cut_drag, key)) {
+                md_float3_t anchor = md_float3_zero();
+                for (int q = 0; q < n; ++q) anchor = md_float3_add(anchor, poly[q]);
+                if (n > 0) anchor = md_float3_mul1(anchor, 1.0f / (float)n);
+                if (cut_anchor.key == key) {
+                    const md_float3_t p = plane_project(plane, cut_anchor.point);
+                    const md_float3_t u = md_float4x4_mul_float3(md_float4x4_inverse(box), p, 1.0f);
+                    if (u.x >= 0.0f && u.x <= 1.0f && u.y >= 0.0f && u.y <= 1.0f && u.z >= 0.0f && u.z <= 1.0f) anchor = p;
+                }
+                PlaneGizmoSnap snap;
+                snap.box_to_world = box;
+                const PlaneGizmoResult r = plane_gizmo(&cut_drag, key, cam, &plane, nullptr, anchor, snap, mouse_free);
+                if (r.moved) {
+                    const md_float4_t l = density_volume::plane_transform(plane_vec4(plane), md_float4x4_inverse(sel_l2w));
+                    cut.plane = Plane{{l.x, l.y, l.z}, l.w};
+                }
+                if (r.released) {
+                    cut_anchor.key = key;
+                    cut_anchor.point = r.anchor;
+                }
+                capture = r.capture;
+            }
+        }
+
+        // A click on an outline picks its cut
+        if (!capture && mouse_free && hover_cut >= 0) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                cut_sel.comparison = hover_cmp;
+                cut_sel.id = hover_id;
+                cut_sel.cut = hover_cut;
+                cut_drag.part = PlaneGizmoPart_None;
+                capture = true;
+            }
+        }
+        return capture;
+    }
+
     // ## The field of the point clouds
 
     void field_free() {
@@ -2648,10 +2991,6 @@ struct DensityVolume : viamd::EventHandler {
 #endif
     }
 
-    uint32_t clip_planes(md_float4_t out[6], const md_float4x4_t& box_to_world, md_float3_t lo, md_float3_t hi) const {
-        return density_volume::clip_planes(out, field.model, box_to_world, lo, hi);
-    }
-
     void remove_all_datasets() {
         remove_all_comparisons();
         while (md_array_size(datasets) > 0) remove_dataset(md_array_size(datasets) - 1);
@@ -2886,6 +3225,15 @@ struct DensityVolume : viamd::EventHandler {
             update_comparison(state, comparisons[i]);
         }
         update_ranges(state);
+        // The clip boxes of an old workspace made cuts, once their boxes are known
+        for (size_t i = 0; i < md_array_size(datasets); ++i) {
+            md_float4x4_t l, b;
+            if (datasets[i].clip_pending && look_frame(datasets[i], &l, &b)) datasets[i].convert_clip(b);
+        }
+        for (size_t i = 0; i < md_array_size(comparisons); ++i) {
+            md_float4x4_t l, b;
+            if (comparisons[i].clip_pending && look_frame(comparisons[i], &l, &b)) comparisons[i].convert_clip(b);
+        }
         // Where the datasets shown are, all of them: the view looks at that, and goes there when it is asked to
         md_float3_t lo = {}, hi = {};
         bool any = false;
@@ -3148,7 +3496,11 @@ struct DensityVolume : viamd::EventHandler {
                 }
             }
             draw_look_rendering(state, d, look_values(d));
-            d.draw_section_clipping();
+            {
+                md_float4x4_t l = md_float4x4_ident(), b = md_float4x4_ident();
+                const bool has = look_frame(d, &l, &b);
+                draw_look_clipping(d, false, d.id, has, l, b);
+            }
             prop::end();
             ImGui::TreePop();
         }
@@ -3335,7 +3687,11 @@ struct DensityVolume : viamd::EventHandler {
             if (c.has_extent && !isnan(c.covered)) prop::hint("B reaches %.0f%% of A's voxels", 100.0 * c.covered);
             if (c.msg[0]) prop::hint("%s", c.msg);
             draw_look_rendering(state, c, look_values(c));
-            c.draw_section_clipping();
+            {
+                md_float4x4_t l = md_float4x4_ident(), b = md_float4x4_ident();
+                const bool has = look_frame(c, &l, &b);
+                draw_look_clipping(c, true, c.id, has, l, b);
+            }
             prop::end();
             ImGui::TreePop();
         }
@@ -3422,16 +3778,10 @@ struct DensityVolume : viamd::EventHandler {
             const bool in_field = ds.channel >= 0 && field.volume_gpu;
             if (ds.show_volume && (ds.volume_gpu || in_field) && (ds.dvr.enabled || ds.iso.enabled) && vol_count < DENSITY_VOLUME_MAX_DATASETS) {
                 PanelVolume& vol = vols[vol_count++];
-                if (in_field) {
-                    // Its channel of the field, cut to its clip box where that is within its box
-                    vol.volume = field.volume_gpu;
-                    vol.mix[ds.channel] = ds.relative_to_bulk && ds.volume_bulk > 0.0 ? (float)(1.0 / ds.volume_bulk) : 1.0f;
-                    vol.plane_count = clip_planes(vol.planes, ds.world_model(), ds.clip_volume.min, ds.clip_volume.max);
-                } else {
-                    vol.volume = ds.volume_gpu;
-                    vol.clip_min = ds.clip_volume.min;
-                    vol.clip_max = ds.clip_volume.max;
-                }
+                // Its cuts in the space of the texture it is drawn from: its own, or its channel of the field's
+                vol.volume = in_field ? field.volume_gpu : ds.volume_gpu;
+                if (in_field) vol.mix[ds.channel] = ds.relative_to_bulk && ds.volume_bulk > 0.0 ? (float)(1.0 / ds.volume_bulk) : 1.0f;
+                vol.plane_count = ds.texture_planes(vol.planes, ds.base, in_field ? field.model : ds.world_model());
                 if (ds.dvr.enabled) {
                     vol.transfer = ds.dvr.lut;
                     vol.transfer_range[0] = ds.dvr.tf.range_beg;
@@ -3442,10 +3792,9 @@ struct DensityVolume : viamd::EventHandler {
                     vol.iso_colors = ds.iso.colors;
                 }
             }
-            if (show_bounding_box) {
-                ds.box_edges(&edges, {0, 0, 0}, {1, 1, 1}, bounding_box_color, temp);
-                ds.box_edges(&edges, ds.clip_volume.min, ds.clip_volume.max, ds.clip_volume_color, temp);
-            }
+            if (show_bounding_box) ds.box_edges(&edges, {0, 0, 0}, {1, 1, 1}, bounding_box_color, temp);
+            md_float4x4_t l2w, b2l;
+            if (ds.show_volume && look_frame(ds, &l2w, &b2l)) look_cut_edges(&edges, ds, false, ds.id, l2w, b2l, temp);
         }
 
         for (size_t k = 0; k < md_array_size(comparisons); ++k) {
@@ -3453,15 +3802,12 @@ struct DensityVolume : viamd::EventHandler {
             if (!c.visible || !c.has_extent || !(c.mixed ? field.volume_gpu : c.volume_gpu) || !(c.dvr.enabled || c.iso.enabled)) continue;
             if (vol_count < DENSITY_VOLUME_MAX_DATASETS) {
                 PanelVolume& vol = vols[vol_count++];
+                vol.volume = c.mixed ? field.volume_gpu : c.volume_gpu;
                 if (c.mixed) {
-                    vol.volume = field.volume_gpu;
                     for (int q = 0; q < 4; ++q) vol.mix[q] = c.mix[q];
-                    vol.plane_count = clip_planes(vol.planes, c.volume_model, c.clip_volume.min, c.clip_volume.max);
-                } else {
-                    vol.volume = c.volume_gpu;
-                    vol.clip_min = c.clip_volume.min;
-                    vol.clip_max = c.clip_volume.max;
                 }
+                md_float4x4_t l2w, b2l;
+                if (look_frame(c, &l2w, &b2l)) vol.plane_count = c.texture_planes(vol.planes, l2w, c.mixed ? field.model : c.volume_model);
                 if (c.dvr.enabled) {
                     vol.transfer = c.dvr.lut;
                     vol.transfer_range[0] = c.dvr.tf.range_beg;
@@ -3472,10 +3818,9 @@ struct DensityVolume : viamd::EventHandler {
                     vol.iso_colors = c.iso.colors;
                 }
             }
-            if (show_bounding_box) {
-                box_edges(&edges, c.volume_model, {0, 0, 0}, {1, 1, 1}, bounding_box_color, temp);
-                box_edges(&edges, c.volume_model, c.clip_volume.min, c.clip_volume.max, c.clip_volume_color, temp);
-            }
+            if (show_bounding_box) box_edges(&edges, c.volume_model, {0, 0, 0}, {1, 1, 1}, bounding_box_color, temp);
+            md_float4x4_t l2w, b2l;
+            if (look_frame(c, &l2w, &b2l)) look_cut_edges(&edges, c, true, c.id, l2w, b2l, temp);
         }
 
         PanelSurfaces surfaces = {};
@@ -3592,11 +3937,44 @@ struct DensityVolume : viamd::EventHandler {
                 .max_distance = 1000.0,
             };
 
-            const InteractionSurfaceFlags surface_flags = InteractionSurfaceFlags_NoRegionSelect;
-            InteractionSurfaceState surface_state = interaction_surface(interaction_surface_density_vol, vec_cast(canvas_sz), surface_flags);
-            const ImVec2 canvas_p0 = ImGui::GetItemRectMin();
-            const ImVec2 canvas_p1 = ImGui::GetItemRectMax();
+            // The view's place: where its surface goes next
+            const ImVec2 canvas_p0 = ImGui::GetCursorScreenPos();
+            const ImVec2 canvas_p1 = canvas_p0 + canvas_sz;
             const ImRect canvas_rect = ImRect(canvas_p0, canvas_p1);
+            const bool window_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            const bool window_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+
+            // The view, drawn before it goes into the draw list: it records the image's texture, which a size changed
+            // later in the frame would replace
+            draw_view(state, world_to_view, view_to_clip, (uint32_t)width, (uint32_t)height);
+
+            // The view, or its background while there is none, and a border
+            ImDrawList* draw_list = ImGui::GetWindowDrawList();
+            {
+                md_gpu_texture_t tex = nullptr;
+                md_float2_t uv0, uv1;
+                if (md_render_bridge_panels_image(view, 0, &tex, &uv0, &uv1)) {
+                    draw_list->AddImage(ImGui_ImplMdGpu_TextureID(tex), canvas_p0, canvas_p1, vec_cast(uv0), vec_cast(uv1));
+                } else {
+                    const md_float3_t bg = state->visuals.background.color;
+                    draw_list->AddRectFilled(canvas_p0, canvas_p1, ImGui::ColorConvertFloat4ToU32(ImVec4(bg.x, bg.y, bg.z, 1.0f)));
+                }
+            }
+            draw_list->AddRect(canvas_p0, canvas_p1, IM_COL32(50, 50, 50, 255));
+
+            // The cuts' gizmo over it, first: while the mouse is theirs, the view neither turns nor picks
+            PlaneGizmoCamera gizmo_cam;
+            gizmo_cam.view = world_to_view;
+            gizmo_cam.proj = view_to_clip;
+            gizmo_cam.orthographic = false;
+            gizmo_cam.canvas_min = md_float2_set(canvas_p0.x, canvas_p0.y);
+            gizmo_cam.canvas_size = md_float2_set(canvas_sz.x, canvas_sz.y);
+            const bool cuts_capture = draw_cuts_gizmo(gizmo_cam, window_hovered, window_focused);
+
+            const InteractionSurfaceFlags surface_flags = InteractionSurfaceFlags_NoRegionSelect;
+            if (cuts_capture) ImGui::BeginDisabled();
+            InteractionSurfaceState surface_state = interaction_surface(interaction_surface_density_vol, vec_cast(canvas_sz), surface_flags);
+            if (cuts_capture) ImGui::EndDisabled();
             PickingHit hit = {};
 
             // A volume dragged here (from its mark in the script editor) is shown, by a dataset of its own where there is room
@@ -3606,10 +3984,6 @@ struct DensityVolume : viamd::EventHandler {
                 }
                 ImGui::EndDragDropTarget();
             }
-
-            // The view, drawn before it goes into the draw list: it records the image's texture, which a size changed
-            // later in the frame would replace
-            draw_view(state, world_to_view, view_to_clip, (uint32_t)width, (uint32_t)height);
 
             if (surface_state.hovered) {
                 md_render_bridge_panels_surface_hit(&hit, state, view, 0, surface_state, interaction_surface_density_vol, clip_to_world, width, height);
@@ -3640,20 +4014,6 @@ struct DensityVolume : viamd::EventHandler {
                 }
                 target = reset_transform;
             }
-
-            // The view, or its background while there is none, and a border
-            ImDrawList* draw_list = ImGui::GetWindowDrawList();
-            {
-                md_gpu_texture_t tex = nullptr;
-                md_float2_t uv0, uv1;
-                if (md_render_bridge_panels_image(view, 0, &tex, &uv0, &uv1)) {
-                    draw_list->AddImage(ImGui_ImplMdGpu_TextureID(tex), canvas_p0, canvas_p1, vec_cast(uv0), vec_cast(uv1));
-                } else {
-                    const md_float3_t bg = state->visuals.background.color;
-                    draw_list->AddRectFilled(canvas_p0, canvas_p1, ImGui::ColorConvertFloat4ToU32(ImVec4(bg.x, bg.y, bg.z, 1.0f)));
-                }
-            }
-            draw_list->AddRect(canvas_p0, canvas_p1, IM_COL32(50, 50, 50, 255));
 
             if (!any_selected()) {
                 // Nothing shown: where to get something to show
