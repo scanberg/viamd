@@ -1316,6 +1316,8 @@ struct SystemInference {
     // The default representations wait for it: a placeholder shows the atoms meanwhile, replaced unless it was changed
     bool                defaults_pending = false;
     char                placeholder_name[64] = "";
+    // Where what is inferred is cached (md_system_infer_cache_read): beside the file that built the system, empty for none
+    char                cache_path[1100] = "";
 };
 
 struct ApplicationState {

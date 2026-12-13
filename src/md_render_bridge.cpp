@@ -698,11 +698,17 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         std::sort(runs.begin(), runs.end());
         std::vector<uint32_t> tatoms(R.t.empty() ? 0 : first, 0);
         for (const auto& T : R.t) for (uint32_t k = 0; k < T.base.size(); ++k) tatoms[T.first + k] = T.atoms;
+        // the unit of an atom, UINT32_MAX for none: the last one found first, which the next bond's atoms are nearly
+        // always in (82M bonds of the mitochondrion: 5 s of searches, else)
+        uint32_t last_lo = 1, last_hi = 0, last_m = UINT32_MAX;
         auto mol_of = [&](uint32_t a) -> uint32_t {
+            if (a >= last_lo && a < last_hi) return last_m;
             auto it = std::upper_bound(runs.begin(), runs.end(), std::make_pair(a, UINT32_MAX));
             if (it == runs.begin()) return UINT32_MAX;
             --it;
-            return a < it->first + tatoms[it->second] ? it->second : UINT32_MAX;
+            if (a >= it->first + tatoms[it->second]) return UINT32_MAX;
+            last_lo = it->first; last_hi = it->first + tatoms[it->second]; last_m = it->second;
+            return last_m;
         };
         const size_t na = sys->atom.count, nb = sys->bond.count + sys->bond.interaction_count;
         std::vector<uint64_t> words((na + 63) / 64, 0);

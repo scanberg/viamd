@@ -1705,10 +1705,29 @@ void system_inference_start(ApplicationState* app, const md_system_state_t* stat
     inf.restart = false;
     inf.held = false;
 
+    // The cache beside the file that built the system (VIAMD_INFER_CACHE=0: none): of the key of everything inference
+    // reads and of its code, so one of another system, other coordinates or another build is not read
+    inf.cache_path[0] = '\0';
+    const char* cache_env = getenv("VIAMD_INFER_CACHE");
+    const FileEntry* sys_file = file_list_system_file(&app->files.list);
+    if (sys_file && sys_file->path[0] && !(cache_env && cache_env[0] == '0')) {
+        snprintf(inf.cache_path, sizeof(inf.cache_path), "%s.infer.cache", sys_file->path);
+    }
+
     SystemInference* p = &inf;
     inf.job.start(MD_STR_LIT("Inferring structure"),
         [p]() {
-            md_system_infer_run(&p->work, task_system::executor());
+            const md_str_t cache = md_str_from_cstr(p->cache_path);
+            const md_tick_t t0 = md_tick_now();
+            const uint64_t key = cache.len ? md_system_infer_cache_key(&p->work) : 0;
+            const md_tick_t t1 = md_tick_now();
+            if (key && md_system_infer_cache_read(&p->work, key, cache)) {
+                MD_LOG_DEBUG("Inference read from its cache '%s' in %.0f ms (key %.0f ms)", p->cache_path, md_tick_to_milliseconds(md_tick_now() - t0), md_tick_to_milliseconds(t1 - t0));
+            } else if (md_system_infer_run(&p->work, task_system::executor()) && key && !task_system::cancelled()) {
+                const md_tick_t t2 = md_tick_now();
+                const bool written = md_system_infer_cache_write(&p->work, key, cache);
+                MD_LOG_DEBUG("Inference %s its cache '%s' in %.0f ms (inferred in %.0f ms)", written ? "wrote" : "could not write", p->cache_path, md_tick_to_milliseconds(md_tick_now() - t2), md_tick_to_milliseconds(t2 - t1));
+            }
             // Inference leaves its scratch committed in the arenas of this thread and the pool's workers (rewinding keeps
             // the pages up to the retain limit): given back on every thread, as this was large and is done
             md_temp_trim_all();
