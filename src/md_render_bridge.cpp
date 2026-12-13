@@ -3513,6 +3513,7 @@ struct MdRenderPanels {
     bool     too_many_logged = false;
     md_array(md_render_batch_t) batches = nullptr;
     md_float4x4_t mesh_model = {};              // the meshes' bohr to the world
+    uint32_t composed = 0;                      // frames composed: md_compose's running count (its volumes' jitter)
     // The edges (PanelsDesc::edges) on the GPU, two points each, and what they hold
     md_gpu_addr_t edge_pos = 0, edge_col = 0;
     uint32_t edge_cap = 0;                      // points
@@ -3854,7 +3855,7 @@ static bool panel_make(MdRenderBridge* b, MdRenderPanels* p, uint32_t i, md_rend
     cd.shading = sh;
     cd.volumes = vols;
     cd.volume_count = nv;
-    cd.frame = st.sample;
+    cd.frame = p->composed++;      // the volumes' steps' jitter: another every frame made, moving or still
     cd.jitter[0] = st.jitter[0];
     cd.jitter[1] = st.jitter[1];
     cd.target = p->scene;

@@ -46,8 +46,8 @@ constexpr size_t DENSITY_VOLUME_MAX_SHOWN_STRUCTURES = 256;
 
 // The datasets shown together in the window: as many volumes as a panel composites (PanelSurfaces, md_compose)
 constexpr size_t DENSITY_VOLUME_MAX_DATASETS = 4;
-// The most voxels of the field of the point clouds (DensityVolume::field): about 32 bytes each on the GPU (its RGBA32F
-// texture and what a deposit works in), 512 MB
+// The most voxels of the field of the point clouds (DensityVolume::field): about 36 bytes each on the GPU (its RGBA16F
+// texture, its channels in 32-bit floats and what a deposit works in), 600 MB
 constexpr size_t DENSITY_FIELD_MAX_VOXELS = (size_t)1 << 24;
 
 // A representation of the reference structures. Its settings, name, filter and colours are those of a representation of
@@ -2158,10 +2158,8 @@ struct DensityVolume : viamd::EventHandler {
 
     float resolution_scale = 2.0f;
     // The volumes' quality against their cost: the steps along a ray per voxel (md_compose; the field's voxel is a third
-    // of the narrowest smoothing, so 0.5 is a step of two thirds of it), and the field of the point clouds sampled in
-    // 16-bit floats (half the bytes, at the filtering rate of half floats; its values kept in 32 bits)
+    // of the narrowest smoothing, so 0.5 is a step of two thirds of it)
     float volume_steps = 0.5f;
-    bool  field_half = true;
     md_float4_t bounding_box_color = {0,0,0,1};
 
     bool show_bounding_box = true;
@@ -2864,7 +2862,9 @@ struct DensityVolume : viamd::EventHandler {
         const float vx = (float)voxel, step = 16.0f * vx;
         md_point_cloud_field_desc_t want = {};
         want.voxel = vx;
-        want.format = field_half ? MD_GPU_FORMAT_RGBA16_FLOAT : MD_GPU_FORMAT_RGBA32_FLOAT;
+        // Sampled in 16-bit floats: half the bytes, at the filtering rate of half floats, as precise as densities need
+        // (its values, which the histograms read, kept in 32 bits)
+        want.format = MD_GPU_FORMAT_RGBA16_FLOAT;
         want.origin = md_float3_t{floorf(lo.x / step) * step, floorf(lo.y / step) * step, floorf(lo.z / step) * step};
         for (int k = 0; k < 3; ++k) {
             const float top = ceilf(hi.elem[k] / step) * step;
@@ -2872,7 +2872,7 @@ struct DensityVolume : viamd::EventHandler {
         }
         // Kept while it holds what it must, at the same voxel, and is not more than twice what it needs
         const md_point_cloud_field_desc_t& cur = field.desc;
-        bool keep = field.field && cur.voxel == want.voxel && cur.format == want.format;
+        bool keep = field.field && cur.voxel == want.voxel;
         const double n_cur = (double)cur.dims[0] * cur.dims[1] * cur.dims[2];
         const double n_want = (double)want.dims[0] * want.dims[1] * want.dims[2];
         for (int k = 0; k < 3 && keep; ++k) {
@@ -3035,7 +3035,6 @@ struct DensityVolume : viamd::EventHandler {
         legend.colormap_mode = LegendColorMapMode_Split;
         resolution_scale = 2.0f;
         volume_steps = 0.5f;
-        field_half = true;
         bounding_box_color = {0,0,0,1};
         show_bounding_box = true;
         show_coordinate_system_widget = true;
@@ -3054,7 +3053,6 @@ struct DensityVolume : viamd::EventHandler {
         viamd::write_enum(s, l("ColormapMode"), legend.colormap_mode, viamd::enum_names(legend_mode_names));
         viamd::write_flt(s, p("ResolutionScale"), resolution_scale);
         viamd::write_flt(s, p("VolumeSteps"), volume_steps);
-        viamd::write_bool(s, p("FieldHalf"), field_half);
         viamd::write_vec4(s, p("BoundingBoxColor"), bounding_box_color);
         viamd::write_bool(s, p("ShowBoundingBox"), show_bounding_box);
         viamd::write_bool(s, p("ShowCoordinateSystem"), show_coordinate_system_widget);
@@ -3074,7 +3072,6 @@ struct DensityVolume : viamd::EventHandler {
         viamd::get(e, p("ResolutionScale"), resolution_scale);
         viamd::get(e, p("VolumeSteps"), volume_steps);
         volume_steps = MD_CLAMP(volume_steps, 0.1f, 4.0f);
-        viamd::get(e, p("FieldHalf"), field_half);
         viamd::get(e, p("BoundingBoxColor"), bounding_box_color);
         viamd::get(e, p("ShowBoundingBox"), show_bounding_box);
         viamd::get(e, p("ShowCoordinateSystem"), show_coordinate_system_widget);
@@ -3270,9 +3267,6 @@ struct DensityVolume : viamd::EventHandler {
                                      "the noise out). The field of the point clouds has voxels a third of the narrowest smoothing.");
         ImGui::SliderFloat("##volume_steps", &volume_steps, 0.1f, 4.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
         volume_steps = MD_CLAMP(volume_steps, 0.1f, 4.0f);
-        prop::row("16-bit field", "The field of the point clouds sampled in 16-bit floats: half the bytes a voxel, filtered at the rate "
-                                  "of half floats; its values, which the histograms read, kept in 32 bits");
-        ImGui::Checkbox("##field_half", &field_half);
         prop::section_end();
     }
 
