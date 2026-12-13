@@ -4011,6 +4011,16 @@ struct DensityVolume : viamd::EventHandler {
                 event.clip_to_world = clip_to_world;
                 event.world_to_clip = world_to_clip;
 
+                // A click on nothing (no outline or handle of a cut, which would have taken the mouse, and nothing of the
+                // scene: the background, or a volume, which is not picked) lets go of the cut picked, as the main view
+                // lets go of a representation's plane
+                if (surface_state.deactivated && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                    ImGui::GetIO().MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 9.0f &&
+                    hit.raw_idx == INVALID_PICKING_IDX && hit.depth >= 1.0f) {
+                    cut_sel.cut = -1;
+                    cut_drag.part = PlaneGizmoPart_None;
+                }
+
                 if (event.kind != InteractionSurfaceEventKind::RegionSelect) {
                     viamd::event_system_broadcast_event(viamd::EventType_ViamdInteractionSurface, viamd::EventPayloadType_InteractionSurfaceEvent, &event);
                 }
