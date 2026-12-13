@@ -1624,7 +1624,9 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
         mr->params.cartoon.band_radius = MD_MAX(rep.nucleic_band_radius, 0.01f) * w;
         mr->params.cartoon.ring_radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * w;
         mr->params.cartoon.ring_plate  = 0.6f;
-        mr->params.cartoon.lipid_scale = w;
+        // the lipids 1.3 times md_render_mol's: the heads close up into a surface the depth pyramid holds (their gaps
+        // let it see through: the mitochondrion's membrane hid nothing behind it), 46 -> 28 ms at its zoom 30
+        mr->params.cartoon.lipid_scale = 1.3f * w;
         mr->params.cartoon.split_heads = rep.two_head_spheres;
         {   // the lipids' tubes and the protein backbone as spheres far away (a tube 3 pixels across to 1.5:
             // md_render_mol's cartoon lod);
