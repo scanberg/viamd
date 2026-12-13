@@ -365,8 +365,8 @@ struct DensityLook {
     }
 };
 
-// The edges of a box of a volume's texture space ([lo, hi] of [0, 1]^3), placed by W, in the colour, over the view
-static void box_edges(md_array(OverlayItem)* out, const md_float4x4_t& W, md_float3_t lo, md_float3_t hi, md_float4_t color, float half_px, md_allocator_i* alloc) {
+// The edges of a box of a volume's texture space ([lo, hi] of [0, 1]^3), placed by W, in the colour, in the view's scene
+static void box_edges(md_array(PanelEdge)* out, const md_float4x4_t& W, md_float3_t lo, md_float3_t hi, md_float4_t color, md_allocator_i* alloc) {
     md_float3_t c[8];
     for (int k = 0; k < 8; ++k) {
         const md_float3_t t = {(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z};
@@ -376,15 +376,11 @@ static void box_edges(md_array(OverlayItem)* out, const md_float4x4_t& W, md_flo
     for (int k = 0; k < 8; ++k) {
         for (int a = 1; a < 8; a <<= 1) {
             if (k & a) continue;
-            OverlayItem it = {};
-            it.shape  = OverlayShape::Segment;
-            it.p[0]   = c[k];
-            it.p[1]   = c[k | a];
-            it.size   = half_px;
-            it.color  = convert_color(color);
-            it.pixels = true;
-            it.depth  = true;
-            md_array_push(*out, it, alloc);
+            PanelEdge e;
+            e.p0 = c[k];
+            e.p1 = c[k | a];
+            e.color = color;
+            md_array_push(*out, e, alloc);
         }
     }
 }
@@ -2045,8 +2041,8 @@ struct DensityDataset : DensityLook {
     }
 
     // The edges of a box of the volume's texture space, in the colour, over the view, where its base puts it
-    void box_edges(md_array(OverlayItem)* out, md_float3_t lo, md_float3_t hi, md_float4_t color, float half_px, md_allocator_i* alloc) const {
-        ::box_edges(out, world_model(), lo, hi, color, half_px, alloc);
+    void box_edges(md_array(PanelEdge)* out, md_float3_t lo, md_float3_t hi, md_float4_t color, md_allocator_i* alloc) const {
+        ::box_edges(out, world_model(), lo, hi, color, alloc);
     }
 
 };
@@ -3398,7 +3394,7 @@ struct DensityVolume : viamd::EventHandler {
         md_array(PanelRep) panel_reps = nullptr;
         PanelVolume vols[DENSITY_VOLUME_MAX_DATASETS] = {};
         uint32_t vol_count = 0;
-        md_array(OverlayItem) overlay = nullptr;
+        md_array(PanelEdge) edges = nullptr;
         const float half_px = 0.5f * ImGui::GetIO().DisplayFramebufferScale.x;
 
         for (size_t k = 0; k < md_array_size(datasets); ++k) {
@@ -3447,8 +3443,8 @@ struct DensityVolume : viamd::EventHandler {
                 }
             }
             if (show_bounding_box) {
-                ds.box_edges(&overlay, {0, 0, 0}, {1, 1, 1}, bounding_box_color, half_px, temp);
-                ds.box_edges(&overlay, ds.clip_volume.min, ds.clip_volume.max, ds.clip_volume_color, half_px, temp);
+                ds.box_edges(&edges, {0, 0, 0}, {1, 1, 1}, bounding_box_color, temp);
+                ds.box_edges(&edges, ds.clip_volume.min, ds.clip_volume.max, ds.clip_volume_color, temp);
             }
         }
 
@@ -3477,8 +3473,8 @@ struct DensityVolume : viamd::EventHandler {
                 }
             }
             if (show_bounding_box) {
-                box_edges(&overlay, c.volume_model, {0, 0, 0}, {1, 1, 1}, bounding_box_color, half_px, temp);
-                box_edges(&overlay, c.volume_model, c.clip_volume.min, c.clip_volume.max, c.clip_volume_color, half_px, temp);
+                box_edges(&edges, c.volume_model, {0, 0, 0}, {1, 1, 1}, bounding_box_color, temp);
+                box_edges(&edges, c.volume_model, c.clip_volume.min, c.clip_volume.max, c.clip_volume_color, temp);
             }
         }
 
@@ -3500,8 +3496,9 @@ struct DensityVolume : viamd::EventHandler {
         d.color_count = (uint32_t)md_array_size(colors);
         d.reps = panel_reps;
         d.rep_count = (uint32_t)md_array_size(panel_reps);
-        d.overlay = overlay;
-        d.overlay_count = (uint32_t)md_array_size(overlay);
+        d.edges = edges;
+        d.edge_count = (uint32_t)md_array_size(edges);
+        d.edge_radius_px = half_px;
         d.settings = &settings;
         md_render_bridge_panels_draw(state, &view, d);
     }

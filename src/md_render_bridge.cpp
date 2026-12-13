@@ -3479,6 +3479,7 @@ static constexpr uint32_t PANEL_SAMPLES  = 16;               // a still panel's:
 static constexpr uint64_t PANEL_REP_BASE = 0xFF0001;         // a representation's key: (base + its index) << 16, of no
                                                              // representation of the main view's, of no part
 static constexpr uint64_t PANEL_MESH     = 0xFEull << 56;    // the meshes' (their low byte none of md_render_mol's)
+static constexpr uint64_t PANEL_EDGES    = PANEL_MESH | (0xFFFFull << 32);   // the edges' (not picked, as the meshes)
 static_assert(PANEL_TRANSFER_RES == LUT_RES, "a transfer function's texels");
 
 struct MdRenderPanels {
@@ -3512,6 +3513,12 @@ struct MdRenderPanels {
     bool     too_many_logged = false;
     md_array(md_render_batch_t) batches = nullptr;
     md_float4x4_t mesh_model = {};              // the meshes' bohr to the world
+    // The edges (PanelsDesc::edges) on the GPU, two points each, and what they hold
+    md_gpu_addr_t edge_pos = 0, edge_col = 0;
+    uint32_t edge_cap = 0;                      // points
+    md_array(md_float3_t) edge_pos_cpu = nullptr;
+    md_array(uint32_t)    edge_col_cpu = nullptr;
+    float    edge_radius = 0.0f;
     // The view asked about last (PANEL_MAX: none) and its newest answer
     uint32_t pick_view = PANEL_MAX;
     bool     has_pick = false;
@@ -3749,6 +3756,59 @@ static void panel_meshes(MdRenderBridge* b, MdRenderPanels* p, const PanelSurfac
     }
 }
 
+// The edges into the panels' batches, as the cell's edges are drawn (capsules as wide on screen all along): uploaded when
+// they changed, every view told
+static void panel_edges(MdRenderBridge* b, MdRenderPanels* p, const PanelsDesc& d, md_allocator_i* alloc, md_allocator_i* temp) {
+    const uint32_t n = d.edges ? d.edge_count : 0;
+    const uint32_t np = 2 * n;
+    const float radius = MD_MAX(d.edge_radius_px, 0.6f);
+    md_float3_t* pos = (md_float3_t*)md_alloc(temp, MD_MAX(np, 1u) * sizeof(md_float3_t));
+    uint32_t* col = (uint32_t*)md_alloc(temp, MD_MAX(np, 1u) * sizeof(uint32_t));
+    for (uint32_t i = 0; i < n; ++i) {
+        const PanelEdge& e = d.edges[i];
+        pos[2 * i + 0] = e.p0;
+        pos[2 * i + 1] = e.p1;
+        col[2 * i + 0] = col[2 * i + 1] = convert_color(md_float4_set(e.color.x, e.color.y, e.color.z, 1.0f));
+    }
+    bool geo = md_array_size(p->edge_pos_cpu) != np || (np && memcmp(p->edge_pos_cpu, pos, np * sizeof(md_float3_t))) || radius != p->edge_radius;
+    bool app = md_array_size(p->edge_col_cpu) != np || (np && memcmp(p->edge_col_cpu, col, np * sizeof(uint32_t)));
+    if (np > p->edge_cap) {
+        p->edge_pos = realloc_gpu(b, p->edge_pos, (size_t)np * sizeof(md_float3_t));
+        p->edge_col = realloc_gpu(b, p->edge_col, (size_t)np * sizeof(uint32_t));
+        p->edge_cap = p->edge_pos && p->edge_col ? np : 0;
+        geo = app = true;
+    }
+    if (np && p->edge_cap >= np) {
+        if (geo) md_gpu_upload(b->stream, p->edge_pos, pos, np * sizeof(md_float3_t));
+        if (app) md_gpu_upload(b->stream, p->edge_col, col, np * sizeof(uint32_t));
+    }
+    if (geo) {
+        md_array_resize(p->edge_pos_cpu, np, alloc);
+        if (np) md_memcpy(p->edge_pos_cpu, pos, np * sizeof(md_float3_t));
+        p->edge_radius = radius;
+    }
+    if (app) {
+        md_array_resize(p->edge_col_cpu, np, alloc);
+        if (np) md_memcpy(p->edge_col_cpu, col, np * sizeof(uint32_t));
+    }
+    for (uint32_t v = 0; v < PANEL_MAX; ++v) {
+        if (geo) p->content[v][MD_RENDER_CONTENT_GEOMETRY] += 1;
+        if (app) p->content[v][MD_RENDER_CONTENT_APPEARANCE] += 1;
+    }
+    if (!np || p->edge_cap < np) return;
+    md_render_batch_t bt = {};
+    bt.key   = PANEL_EDGES;
+    bt.kind  = MD_RENDER_CAPSULES;
+    bt.count = n;
+    bt.points.count      = np;
+    bt.points.position   = p->edge_pos;
+    bt.points.color.data = p->edge_col;
+    bt.color.mode      = MD_RENDER_COLOR_POINTS;
+    bt.color.sharpness = 1.0f;
+    bt.style.capsules.radius_px = radius;
+    md_array_push(p->batches, bt, alloc);
+}
+
 // Panel i composed over the raster of its view as it is (st), displayed and settled into its history: a sample more,
 // or the first
 static bool panel_make(MdRenderBridge* b, MdRenderPanels* p, uint32_t i, md_render_view_t view, const md_render_camera_t& cam,
@@ -3930,6 +3990,7 @@ bool md_render_bridge_panels_draw(ApplicationState* state, MdRenderPanels** pp, 
             ++i;
         }
     }
+    panel_edges(b, p, d, alloc, temp_alloc);
     const size_t mol_count = md_array_size(p->batches);
 
     // One view for all of them, unless they have meshes of their own
@@ -4090,7 +4151,11 @@ void md_render_bridge_panels_destroy(ApplicationState* state, MdRenderPanels** p
         for (size_t i = 0; i < md_array_size(p->colors); ++i) if (p->colors[i].color) md_gpu_free(b->stream, p->colors[i].color);
         for (size_t i = 0; i < md_array_size(p->reps); ++i) if (p->reps[i].visible) md_gpu_free(b->stream, p->reps[i].visible);
         for (size_t i = 0; i < md_array_size(p->profiles); ++i) if (p->profiles[i].addr) md_gpu_free(b->stream, p->profiles[i].addr);
+        if (p->edge_pos) md_gpu_free(b->stream, p->edge_pos);
+        if (p->edge_col) md_gpu_free(b->stream, p->edge_col);
     }
+    md_array_free(p->edge_pos_cpu, alloc);
+    md_array_free(p->edge_col_cpu, alloc);
     for (size_t i = 0; i < md_array_size(p->colors); ++i) md_array_free(p->colors[i].shown, alloc);
     md_array_free(p->colors, alloc);
     md_array_free(p->reps, alloc);

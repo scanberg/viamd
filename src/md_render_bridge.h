@@ -138,6 +138,12 @@ struct PanelSurfaces {
     uint32_t           sheet_count = 0;
 };
 
+// An edge in the panels: a line between two points of the world, in a colour (its alpha left out)
+struct PanelEdge {
+    md_float3_t p0 = {}, p1 = {};
+    md_float4_t color = {0.0f, 0.0f, 0.0f, 1.0f};
+};
+
 // A representation of the molecule in the panels: of the atoms of `atoms` (null: all) those not transparent in its
 // colours (PanelsDesc::colors[colors]), under a transform (null: none). Of rep its type and parameters (spacefill,
 // licorice, ball and stick, ribbons, cartoon), not its colours nor its filter.
@@ -160,6 +166,12 @@ struct PanelsDesc {
     uint32_t rep_count = 0;
     const OverlayItem* overlay = nullptr;       // over every panel (viamd.h), not picked
     uint32_t overlay_count = 0;
+    // Edges in every panel's scene, as wide on screen all along (edge_radius_px, a panel's pixels; at least 0.6) and
+    // lit as a cell's edges are: hidden by what is in front of them and seen through what is not opaque in front of
+    // them (a volume, a transparent surface) as the rest of the scene is. Not picked.
+    const PanelEdge* edges = nullptr;
+    uint32_t edge_count = 0;
+    float edge_radius_px = 0.5f;
     const postprocess_pipeline::Settings* settings = nullptr;  // the shading, tone mapping, background; the marks
     bool  marks = true;                         // shown
 };
