@@ -127,5 +127,11 @@ ViewTransform camera_compute_default_view(const md_float3_t* xyz, size_t num_ato
 // height).
 float camera_fit_distance(const md_float3_t* xyz, const int32_t* indices, size_t count, md_float3_t look_at, md_quat_t orientation, float fov_y, float aspect_ratio = 1.0f);
 
-// Lazy stupid procedure on top of interpolate_look_at
-void camera_animate(ViewTransform* current, const ViewTransform& target, double dt, double target_factor = 0.12f);
+// The rate (per second) at which an animated view closes on its target: what is left of the way shrinks by e each
+// 1 / rate seconds. At 30, a tenth is left after 77 ms, and the view is at its target (snapped, within a fraction of
+// a pixel) after about 0.4 s.
+#define CAMERA_ANIMATE_RATE 30.0
+
+// current a step of dt seconds closer to target (camera_interpolate_look_at): by 1 - exp(-rate dt) of the way, so
+// that how far it goes in a second is the same at any frame rate
+void camera_animate(ViewTransform* current, const ViewTransform& target, double dt, double rate = CAMERA_ANIMATE_RATE);
