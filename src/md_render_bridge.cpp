@@ -1715,8 +1715,8 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
         // let it see through: the mitochondrion's membrane hid nothing behind it), 46 -> 28 ms at its zoom 30
         mr->params.cartoon.lipid_scale = 1.3f * w;
         mr->params.cartoon.split_heads = rep.two_head_spheres;
-        {   // the lipids' tubes and the protein backbone as spheres far away (a tube 3 pixels across to 1.5:
-            // md_render_mol's cartoon lod);
+        {   // the lipids' tubes as spheres far away (a tube 3 pixels across to 1.5: md_render_mol's cartoon lod;
+            // the protein backbone's tube goes on to the coarse level);
             // VIAMD_CARTOON_LOD=start,end in pixels per Angstrom, 0,0 none (PROTOTYPE)
             float l0 = 1.4f, l1 = 0.7f;
             if (const char* e = getenv("VIAMD_CARTOON_LOD")) sscanf(e, "%f,%f", &l0, &l1);
