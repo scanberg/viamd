@@ -2899,6 +2899,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
     f.height = height;
     camera_of(&f.camera, f.jitter_offset, *state, width, height);
     f.jitter = MD_RENDER_JITTER_GIVEN;
+    f.redraw = !state->settings.lazy_rendering;     /* the application's laziness the only one */
     f.time   = b->time;
     f.batches = b->batches;
     f.batch_count = (uint32_t)md_array_size(b->batches);
