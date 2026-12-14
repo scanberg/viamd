@@ -2459,13 +2459,14 @@ static md_gpu_addr_t mesh_colors(MdRenderBridge* b, uint32_t rep_id, uint64_t ke
     return ok ? mc->color : 0;
 }
 
-struct FieldColors { const float* values; float beg, inv_ext; uint32_t lut[LUT_RES]; };
-static void fill_field_colors(uint32_t* out, uint32_t count, const void* user) {
-    const FieldColors& f = *(const FieldColors*)user;
-    for (uint32_t i = 0; i < count; ++i) {
-        const float t = MD_CLAMP((f.values[i] - f.beg) * f.inv_ext, 0.0f, 1.0f);
-        out[i] = f.lut[(int)(t * (float)(LUT_RES - 1) + 0.5f)];
-    }
+// A mesh coloured by its field: the vertices' values (md_render maps them per pixel, COLOR_VALUES), then the colour
+// map's LUT_RES colours, in one array
+struct FieldValues { const float* values; uint32_t num_vertices; uint32_t lut[LUT_RES]; };
+static void fill_field_values(uint32_t* out, uint32_t count, const void* user) {
+    const FieldValues& f = *(const FieldValues*)user;
+    MD_ASSERT(count == f.num_vertices + LUT_RES);
+    md_memcpy(out, f.values, sizeof(float) * f.num_vertices);
+    md_memcpy(out + f.num_vertices, f.lut, sizeof(f.lut));
 }
 
 struct AtomColors { const float* xyz; const uint32_t* vol; int dim[3]; md_float4x4_t world_to_texture; };
@@ -2482,12 +2483,15 @@ static void fill_atom_colors(uint32_t* out, uint32_t count, const void* user) {
 }
 
 // The isosurfaces of the electronic structure representations drawn as meshes (es_mesh_mode): transparent triangles
-// of md_render's, an isovalue's sheet a batch, of its colour and coverage; by a field, its colour map's colour at each
-// vertex (the coverage the surface's); by atom, the colour volume's there times the surface's colour. Without their
-// optical density inside, and the field's isolines.
+// of md_render's, an isovalue's sheet a batch, of its colour and coverage; by a field, the field's value at each vertex
+// through its colour map, mapped per pixel by md_render, with the field's isolines (COLOR_VALUES; the coverage the
+// surface's); by atom, the colour volume's there times the surface's colour. Without their optical density inside.
 static void emit_meshes(MdRenderBridge* b, ApplicationState* state, md_allocator_i* alloc) {
     // read when the frame is drawn
     b->mesh_model = iso_meshes_model_matrix();
+    // a point of the GUI in the target's pixels: an isoline's width (as collect_electronic_structure's)
+    const float h_pt = ImGui::GetIO().DisplaySize.y;
+    const float px_per_point = h_pt > 0.0f ? (float)b->height / h_pt : 1.0f;
     uint64_t drawn = 0;
     for (size_t i = 0; i < md_array_size(b->mesh_colors); ++i) b->mesh_colors[i].used = false;
     for (size_t r = 0; r < md_array_size(state->representation.reps); ++r) {
@@ -2499,24 +2503,21 @@ static void emit_meshes(MdRenderBridge* b, ApplicationState* state, md_allocator
         if (!electronic_structure_mesh_draw(&d, es)) continue;
         md_gpu_stream_wait(b->stream, d.ready);
 
-        // The vertices' colours: by the field, by atom, or none (the surfaces' own)
-        md_gpu_addr_t colors = 0;
+        // The vertices' colours: by the field (its values and map: values), by atom, or none (the surfaces' own)
+        md_gpu_addr_t colors = 0, values = 0;
         bool tinted = false;
         if (d.values) {
-            FieldColors fc;
-            fc.values = d.values;
-            fc.beg = es.field_map.range_beg;
-            const float ext = es.field_map.range_end - es.field_map.range_beg;
-            fc.inv_ext = ext != 0.0f ? 1.0f / ext : 0.0f;
+            FieldValues fv;
+            fv.values = d.values;
+            fv.num_vertices = d.num_vertices;
             for (int i = 0; i < LUT_RES; ++i) {
                 ImVec4 c = ImPlot::SampleColormap((float)i / (float)(LUT_RES - 1), es.field_map.colormap);
                 c.w = 1.0f;
-                fc.lut[i] = ImGui::ColorConvertFloat4ToU32(c);
+                fv.lut[i] = ImGui::ColorConvertFloat4ToU32(c);
             }
             uint64_t key = md_hash64(&d.values_version, sizeof(d.values_version), 0xf1e1d);
-            const float m[3] = {(float)es.field_map.colormap, es.field_map.range_beg, es.field_map.range_end};
-            key = md_hash64(m, sizeof(m), key);
-            colors = mesh_colors(b, rep.node.id, key, d.num_vertices, alloc, fill_field_colors, &fc);
+            key = md_hash64(&es.field_map.colormap, sizeof(es.field_map.colormap), key);
+            values = mesh_colors(b, rep.node.id, key, d.num_vertices + LUT_RES, alloc, fill_field_values, &fv);
         } else if (es.coloring == SurfaceColoring::AtomColors && es.color_rgba && d.xyz) {
             AtomColors ac;
             ac.xyz = d.xyz;
@@ -2530,6 +2531,22 @@ static void emit_meshes(MdRenderBridge* b, ApplicationState* state, md_allocator
         }
         drawn = md_hash64(&d.version, sizeof(d.version), drawn);
         drawn = md_hash64(&colors, sizeof(colors), drawn);
+        drawn = md_hash64(&values, sizeof(values), drawn);
+        // the field's range and isolines: the batches' own (md_render compares them), not the arrays'
+        md_render_values_t vals = {};
+        if (values) {
+            vals.value     = values;
+            vals.map       = values + (md_gpu_addr_t)d.num_vertices * sizeof(float);
+            vals.map_count = LUT_RES;
+            vals.range[0]  = es.field_map.range_beg;
+            vals.range[1]  = es.field_map.range_end;
+            const IsolineDesc il = color_scale_isoline_desc(es.field_isolines, px_per_point);
+            vals.isoline_count = MD_MIN(il.count, (uint32_t)MD_RENDER_MAX_ISOLINES);
+            for (uint32_t k = 0; k < vals.isoline_count; ++k) vals.isoline_values[k] = il.values[k];
+            vals.isoline_hover       = il.hover;
+            vals.isoline_hover_value = il.hover_value;
+            vals.isoline_width       = il.width;
+        }
 
         for (uint32_t i = 0; i < d.num_parts; ++i) {
             const EsMeshDraw::Part& p = d.parts[i];
@@ -2545,7 +2562,10 @@ static void emit_meshes(MdRenderBridge* b, ApplicationState* state, md_allocator
             bt.index = d.index + (md_gpu_addr_t)p.index_offset * sizeof(uint32_t);
             bt.style.triangles.normal = d.normal;
             bt.style.triangles.normal_stride = 16;
-            if (colors) {
+            if (values) {
+                bt.color.mode   = MD_RENDER_COLOR_VALUES;
+                bt.color.values = vals;
+            } else if (colors) {
                 bt.points.color.data = colors;
                 bt.color.mode = MD_RENDER_COLOR_POINTS;
                 if (tinted) {
