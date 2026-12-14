@@ -774,7 +774,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         if (global) {
             for (size_t w = 0; w < words.size(); ++w) {
                 for (uint64_t m = words[w]; m; m &= m - 1) {
-                    const uint32_t a = (uint32_t)(w * 64 + md_clz64(m));
+                    const uint32_t a = (uint32_t)(w * 64 + md_ctz64(m));
                     G.atom.push_back(a);
                     G.mol.push_back(mol_of(a));
                 }
@@ -813,7 +813,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         for (const auto& u : rest_units) for (uint32_t a = u.first; a < u.first + u.second && a < na; ++a) words[a >> 6] |= 1ull << (a & 63);
         for (size_t w = 0; w < words.size(); ++w) {
             for (uint64_t m = words[w]; m; m &= m - 1) {
-                Q.atom.push_back((uint32_t)(w * 64 + md_clz64(m)));
+                Q.atom.push_back((uint32_t)(w * 64 + md_ctz64(m)));
                 Q.mol.push_back(UINT32_MAX);
             }
         }
