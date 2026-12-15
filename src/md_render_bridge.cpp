@@ -887,7 +887,13 @@ static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz) {
             for (uint32_t i = 0; i < na; ++i) { const md_float3_t d = {xyz[tm[i]].x - c0.x, xyz[tm[i]].y - c0.y, xyz[tm[i]].z - c0.z}; r2 = MD_MAX(r2, d.x * d.x + d.y * d.y + d.z * d.z); }
             T.radius = sqrtf(r2);
         }
-        for (size_t k = 0; k < T.base.size(); ++k) {
+        // the first molecule the template's own (its positions the template's): the identity, exactly, unfitted
+        {
+            float* o = &R.xf[(size_t)T.first * 16];
+            for (int e = 0; e < 16; ++e) o[e] = (e % 5 == 0) ? 1.0f : 0.0f;
+            R.center[T.first] = c0;
+        }
+        for (size_t k = 1; k < T.base.size(); ++k) {
             for (uint32_t i = 0; i < na; ++i) im[i] = (int32_t)(T.base[k] + i);
             md_float3_t c1 = {0, 0, 0};
             for (uint32_t i = 0; i < na; ++i) { c1.x += xyz[im[i]].x; c1.y += xyz[im[i]].y; c1.z += xyz[im[i]].z; }
@@ -1046,7 +1052,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             const uint64_t t1 = (uint64_t)it->second + 1;
             MdRenderBridge::Replica::Tmpl& T = R.t[t1 - 1];
             const uint32_t k = R.asked[j].instance;
-            if (k >= T.base.size() || T.mark[k]) continue;
+            if (k == 0 || k >= T.base.size() || T.mark[k]) continue;      // (the first: the template's own, as itself)
             if (!T.resident[k] && newly >= RESIDENT_MAKE) continue;
             newly += !T.resident[k];
             T.mark[k] = 1;
@@ -1865,8 +1871,9 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             // costing its atoms against the budget (VIAMD_RESIDENT_ATOMS: atoms, not each batch's elements again)
             if (T.cand_pass != R.pass) {
                 T.cand_pass = R.pass;
-                o[at].resident_px   = REPLICA_RESIDENT_PX;
-                o[at].resident_cost = T.atoms;
+                o[at].resident_px    = REPLICA_RESIDENT_PX;
+                o[at].resident_cost  = T.atoms;
+                o[at].resident_first = 1;       // its first molecule the template's own: drawn as itself already
             }
             for (size_t k = at; k < md_array_size(o); ++k) R.key_tmpl[o[k].key] = t;
             // an instance's atoms, past its offset: the template's (the view's state lists: those marked by their pages)
