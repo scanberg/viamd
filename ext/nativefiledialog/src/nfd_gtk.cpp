@@ -695,6 +695,8 @@ void NFD_ClearError(void) {
 /* public */
 
 nfdresult_t NFD_Init(void) {
+    gtk_disable_setlocale();
+    
     // Init GTK
     if (!gtk_init_check(NULL, NULL)) {
         NFDi_SetError("Failed to initialize GTK+ with gtk_init_check.");

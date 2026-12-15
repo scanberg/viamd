@@ -26,15 +26,6 @@
 #include <nfd.h>
 #include <nfd_glfw3.h>
 
-// NFD's GTK backend: on Linux, unless it is built for the xdg-desktop-portal, which defines NFD_PORTAL. GTK is linked
-// in through nfd; the one function used here is declared rather than gtk.h included, which takes GTK's include paths.
-#if MD_PLATFORM_LINUX && !defined(NFD_PORTAL)
-#define VIAMD_NFD_GTK 1
-extern "C" void gtk_disable_setlocale(void);
-#else
-#define VIAMD_NFD_GTK 0
-#endif
-
 #include <imgui.h>
 #include <implot.h>
 #include <implot3d.h>
@@ -424,14 +415,9 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
     SendMessage(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
 #endif
 
-#if VIAMD_NFD_GTK
-    // gtk_init, in NFD_Init, would call setlocale(LC_ALL, "") and take LC_NUMERIC with it. GTK is kept from touching
-    // the locale at all, and VIAMD sets it: the user's in every category but the numbers, so the dialog keeps its
-    // language, its sorting of names and its dates. This holds whenever GTK gets initialized, not only in NFD_Init.
-    gtk_disable_setlocale();
     setlocale(LC_ALL, "");
     setlocale(LC_NUMERIC, "C");
-#endif
+
     if (NFD_Init() != NFD_OKAY) {
         MD_LOG_ERROR("Failed to initialize NativeFileDialog: %s", NFD_GetError());
     }
