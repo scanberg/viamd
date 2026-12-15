@@ -1795,8 +1795,6 @@ static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const
     return l.addr;
 }
 
-// The replicas' templates' groups of 64 molecules drawn as their aggregates below this size on screen (pixels)
-static constexpr float REPLICA_AGGREGATE_PX = 16.0f;
 static constexpr float REPLICA_RESIDENT_PX  = 4.0f;     // a molecule so many pixels across a residency candidate (md_render's)
 
 static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol_atoms_t& atoms, const md_render_mol_rep_t& mr_in, md_allocator_i* alloc,
@@ -1858,9 +1856,6 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             const size_t at = md_array_size(o);
             if (!put(T, m, T.dynamic, T.attr_off)) continue;
             any = true;
-            // a group of 64 of its molecules under so many pixels across drawn as one flat ellipsoid of their
-            // statistics (md_render's aggregates: splats, of no ids; a pick finds what is behind them)
-            for (size_t k = at; k < md_array_size(o); ++k) o[k].aggregate_px = REPLICA_AGGREGATE_PX;
             // and one at least so many across a candidate to be drawn as itself, the view choosing (replica_residency)
             for (size_t k = at; k < md_array_size(o); ++k) { o[k].resident_px = REPLICA_RESIDENT_PX; R.key_tmpl[o[k].key] = t; }
             // an instance's atoms, past its offset: the template's (the view's state lists: those marked by their pages)
