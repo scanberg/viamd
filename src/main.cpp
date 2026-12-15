@@ -1042,6 +1042,9 @@ int main(int argc, char** argv) {
         // For measuring in motion (the Profiler's, the bench's): the same turn every frame, whatever the frame's time
         if (const float spin = bench.on ? (bench.phase == 1 || bench.phase == 2 ? bench.spin : 0.0f) : profiler_spin; spin != 0.0f) view_spin(&state.view.target, spin);
         camera_animate(&state.view.camera, state.view.target, state.app.timing.delta_s);
+        // The bench's camera at its target, frame for frame: not eased by the frames' time, so that runs of different
+        // frame times draw the same views (their images compare)
+        if (bench.on) static_cast<ViewTransform&>(state.view.camera) = state.view.target;
 
         ImGuiWindow* win = ImGui::GetCurrentContext()->HoveredWindow;
         if (win && strcmp(win->Name, "Main interaction window") == 0) {
