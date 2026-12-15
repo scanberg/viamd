@@ -1,4 +1,5 @@
 #include "md_render_bridge.h"
+#include <core/md_geom.h>
 #include <core/md_sort.h>
 #include <vector>
 #include <map>
@@ -530,6 +531,23 @@ static void upload_set(MdRenderBridge* b, md_gpu_addr_t dst, uint32_t count, md_
 }
 
 // The topology of the system shown, made again when it changed
+// A unit whole: its atoms at their images nearest its first, into out (the data's may be split across the cell, as
+// GROMACS writes them: a template, a fit of such would be of nothing, a water 133 A across). Without a periodic cell as
+// they are. True: one moved
+static bool unit_whole(md_float3_t* out, const md_float3_t* xyz, uint32_t base, uint32_t n, const md_unitcell_t* cell) {
+    if (!n) return false;
+    const md_float3_t r = xyz[base];
+    for (uint32_t i = 0; i < n; ++i) out[i] = { xyz[base + i].x - r.x, xyz[base + i].y - r.y, xyz[base + i].z - r.z };
+    md_geom_min_image(&out[0].x, sizeof(md_float3_t), n, cell);
+    bool moved = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        const md_float3_t o = xyz[base + i];
+        out[i] = { out[i].x + r.x, out[i].y + r.y, out[i].z + r.z };
+        moved |= fabsf(out[i].x - o.x) + fabsf(out[i].y - o.y) + fabsf(out[i].z - o.z) > 1.0e-3f;
+    }
+    return moved;
+}
+
 // PROTOTYPE (VIAMD_REPLICA): the templates, each the first molecule of its type as a system of its own, inferred
 // from its coordinates, planned and written; the molecules of each type, by their first atom
 // The system's protein backbone segment of an atom's residue, -1 for none (the segments in the order of their residues)
@@ -553,7 +571,7 @@ static bool tmpl_make(MdRenderBridge* b, const md_system_t* sys, const md_system
     md_system_state_t ts = {};
     ts.alloc = T.arena;
     if (!md_system_state_init(&ts, T.atoms)) return false;
-    md_memcpy(ts.xyz, st->xyz + T.base[0], (size_t)T.atoms * sizeof(md_float3_t));
+    unit_whole((md_float3_t*)ts.xyz, (const md_float3_t*)st->xyz, T.base[0], T.atoms, &st->unitcell);     // whole (replica_fit)
     ts.unitcell = st->unitcell;
     if (!md_system_infer(&T.sys, &ts, nullptr)) return false;
     md_render_mol_plan_t plan = {};
@@ -788,7 +806,6 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
     return true;
 }
 
-// PROTOTYPE: each molecule's rigid transform, its template fitted onto it
 // The global bonds: every interaction, and a bond of the graph's range between two units (or of one of none). Made
 // when a representation draws them (licorice, ball and stick), not before: sticks alone
 static bool global_build(MdRenderBridge* b, const md_system_t* sys, md_temp_scope_t temp) {
@@ -878,21 +895,23 @@ static bool global_build(MdRenderBridge* b, const md_system_t* sys, md_temp_scop
     return true;
 }
 
-static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz) {
+// PROTOTYPE: each molecule's rigid transform, its template fitted onto it (both whole: unit_whole); the template's
+// own molecule the identity, exactly
+static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz, const md_unitcell_t* cell) {
     MdRenderBridge::Replica& R = b->rep;
-    const md_float3_t* x2[2] = { xyz, xyz };
     R.rmsd_sum = 0; R.rmsd_n = 0;
-    std::vector<int32_t> tm, im;
+    std::vector<md_float3_t> tw, iw;
     for (auto& T : R.t) {
         const uint32_t na = T.atoms;
-        tm.resize(na); im.resize(na);
-        for (uint32_t i = 0; i < na; ++i) tm[i] = (int32_t)(T.base[0] + i);
+
+        tw.resize(na); iw.resize(na);
+        unit_whole(tw.data(), xyz, T.base[0], na, cell);
         md_float3_t c0 = {0, 0, 0};
-        for (uint32_t i = 0; i < na; ++i) { c0.x += xyz[tm[i]].x; c0.y += xyz[tm[i]].y; c0.z += xyz[tm[i]].z; }
+        for (uint32_t i = 0; i < na; ++i) { c0.x += tw[i].x; c0.y += tw[i].y; c0.z += tw[i].z; }
         c0.x /= na; c0.y /= na; c0.z /= na;
         if (T.radius == 0.0f) {
             float r2 = 0.0f;
-            for (uint32_t i = 0; i < na; ++i) { const md_float3_t d = {xyz[tm[i]].x - c0.x, xyz[tm[i]].y - c0.y, xyz[tm[i]].z - c0.z}; r2 = MD_MAX(r2, d.x * d.x + d.y * d.y + d.z * d.z); }
+            for (uint32_t i = 0; i < na; ++i) { const md_float3_t d = {tw[i].x - c0.x, tw[i].y - c0.y, tw[i].z - c0.z}; r2 = MD_MAX(r2, d.x * d.x + d.y * d.y + d.z * d.z); }
             T.radius = sqrtf(r2);
         }
         // the first molecule the template's own (its positions the template's): the identity, exactly, unfitted
@@ -902,25 +921,25 @@ static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz) {
             R.center[T.first] = c0;
         }
         for (size_t k = 1; k < T.base.size(); ++k) {
-            for (uint32_t i = 0; i < na; ++i) im[i] = (int32_t)(T.base[k] + i);
+            unit_whole(iw.data(), xyz, T.base[k], na, cell);
             md_float3_t c1 = {0, 0, 0};
-            for (uint32_t i = 0; i < na; ++i) { c1.x += xyz[im[i]].x; c1.y += xyz[im[i]].y; c1.z += xyz[im[i]].z; }
+            for (uint32_t i = 0; i < na; ++i) { c1.x += iw[i].x; c1.y += iw[i].y; c1.z += iw[i].z; }
             c1.x /= na; c1.y /= na; c1.z /= na;
             R.center[T.first + k] = c1;
-            const int32_t* idx[2] = { tm.data(), im.data() };
+            const md_float3_t* x2[2] = { tw.data(), iw.data() };
             const md_float3_t com[2] = { c0, c1 };
-            md_float3x3_t M = md_float3x3_optimal_rotation(x2, nullptr, idx, na, com);
+            md_float3x3_t M = md_float3x3_optimal_rotation(x2, nullptr, nullptr, na, com);
             auto rmsd = [&](const md_float3x3_t& A) {
                 double s2 = 0;
                 for (uint32_t i = 0; i < na; ++i) {
-                    md_float3_t d = { xyz[tm[i]].x - c0.x, xyz[tm[i]].y - c0.y, xyz[tm[i]].z - c0.z };
+                    md_float3_t d = { tw[i].x - c0.x, tw[i].y - c0.y, tw[i].z - c0.z };
                     md_float3_t r = md_float3x3_mul_float3(A, d);
-                    const double dx = r.x + c1.x - xyz[im[i]].x, dy = r.y + c1.y - xyz[im[i]].y, dz = r.z + c1.z - xyz[im[i]].z;
+                    const double dx = r.x + c1.x - iw[i].x, dy = r.y + c1.y - iw[i].y, dz = r.z + c1.z - iw[i].z;
                     s2 += dx * dx + dy * dy + dz * dz;
                 }
                 return sqrt(s2 / na);
             };
-            if (!R.fitted && k > 0) {
+            if (!R.fitted) {
                 R.transpose = rmsd(md_float3x3_transpose(M)) < rmsd(M);
                 R.fitted = true;
             }
@@ -1159,6 +1178,22 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         md_gpu_upload(b->stream, PG.pool + (uint64_t)sl * page * 12, st.xyz + beg, (size_t)cnt * 12);
         PG.loaded[sl] = R.pos_version + 1;
         uploaded++;
+    }
+    // The residents whole, as their fits (unit_whole): a unit split across the cell its atoms written again over its
+    // pages' (where pages were written: its own, or others' new beside it)
+    if (uploaded && st.xyz) {
+        std::vector<md_float3_t> w;
+        for (const auto& wn : want) {
+            const MdRenderBridge::Replica::Tmpl& T = R.t[wn.first];
+            const uint32_t lo = T.base[wn.second];
+            w.resize(T.atoms);
+            if (!unit_whole(w.data(), (const md_float3_t*)st.xyz, lo, T.atoms, &st.unitcell)) continue;
+            for (uint32_t a = 0; a < T.atoms;) {
+                const uint32_t g = lo + a, p = g >> sh, run = MD_MIN(T.atoms - a, ((p + 1) << sh) - g);
+                if (PG.slot[p] != UINT32_MAX) md_gpu_upload(b->stream, PG.pool + ((uint64_t)PG.slot[p] * page + (g & (page - 1u))) * 12, w.data() + a, (size_t)run * 12);
+                a += run;
+            }
+        }
     }
     if (PG.table_dirty && PG.table) {
         md_gpu_upload(b->stream, PG.table, PG.slot.data(), PG.slot.size() * 4);
@@ -1414,7 +1449,7 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         if (b->rep.on) {
             // PROTOTYPE: the molecules' fits, and each template from its own molecule's positions; at rest (the
             // motion is the transforms')
-            replica_fit(b, (const md_float3_t*)st.xyz);
+            replica_fit(b, (const md_float3_t*)st.xyz, &st.unitcell);
             if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: mean rmsd of the fits %.3f (%zu sampled)\n", b->rep.rmsd_n ? b->rep.rmsd_sum / b->rep.rmsd_n : 0.0, b->rep.rmsd_n);
             // a motion (new positions after others, not a jump: a seek, another trajectory) the velocities derived,
             // as the exact path's; else at rest
@@ -1425,7 +1460,7 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
                 const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
                 const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)T.atoms * 12);
                 if (!pos.gpu || !pos.cpu) { md_gpu_temp_end(temp); return false; }
-                md_memcpy(pos.cpu, st.xyz + T.base[0], (size_t)T.atoms * 12);
+                unit_whole((md_float3_t*)pos.cpu, (const md_float3_t*)st.xyz, T.base[0], T.atoms, &st.unitcell);     // (as its fits)
                 md_render_mol_atoms_t atoms = atoms_of(b, state);
                 atoms.velocity_dt = b->rep.moving ? 1.0f : 0.0f;
                 atoms.position = pos.gpu;
