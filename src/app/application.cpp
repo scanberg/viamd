@@ -58,11 +58,11 @@ static struct {
 // "1,5" and a typed "1.5" reads as 1. So LC_NUMERIC stays "C", while the other categories follow the user (see
 // initialize()).
 //
-// GTK, which NFD initializes on Linux, would switch it: gtk_init calls setlocale(LC_ALL, "") unless it is told not
-// to, and it is. Nothing else is known to, and this check, once a frame, is for whatever does: loud, as that is a
-// bug to find rather than something to put right in silence. It is put back as well, so numbers stay readable
-// meanwhile. setlocale is process wide and not synchronized with the worker threads; it is only called here once
-// something else has already switched the locale under them.
+// GTK, which NFD initializes on Linux, switches it once, in NFD_Init, and initialize() puts it back right after.
+// Nothing else is known to, and this check, once a frame, is for whatever does: loud, as that is a bug to find
+// rather than something to put right in silence. It is put back as well, so numbers stay readable meanwhile.
+// setlocale is process wide and not synchronized with the worker threads; it is only called here once something
+// else has already switched the locale under them.
 static void check_c_numeric_locale() {
     const char* cur = setlocale(LC_NUMERIC, NULL);
     if (cur && strcmp(cur, "C") == 0) {
@@ -415,10 +415,12 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
     SendMessage(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
 #endif
 
-    setlocale(LC_ALL, "");
+    const nfdresult_t nfd_result = NFD_Init();
+    // With NFD's GTK backend, NFD_Init switches every locale category to the user's: gtk_init calls setlocale(LC_ALL, ""),
+    // once per process, also when it fails. That is wanted for the dialog (its language, sorting, dates), but not for the
+    // numbers. No worker threads run yet.
     setlocale(LC_NUMERIC, "C");
-
-    if (NFD_Init() != NFD_OKAY) {
+    if (nfd_result != NFD_OKAY) {
         MD_LOG_ERROR("Failed to initialize NativeFileDialog: %s", NFD_GetError());
     }
 
