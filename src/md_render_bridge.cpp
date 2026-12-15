@@ -206,7 +206,8 @@ struct MdRenderBridge {
             uint32_t      t = 0, k = 0;
             uint64_t      version = 0;            // of the positions it was updated from (pos_version)
             md_gpu_addr_t dynamic = 0;
-            uint64_t      made = 0;               // the frame it was made in (frame): kept RESIDENT_KEEP frames at least
+            uint64_t      seen = 0;               // the last frame the view asked for it (or it was made): kept
+                                                  // RESIDENT_KEEP frames past it
         };
         std::vector<Resident>    res;
         // What spans units, or differs between the units of a template, is in no template: the interactions
@@ -1052,11 +1053,12 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     } else {
         for (const auto& r : R.res) { R.t[r.t].mark[r.k] = 1; want.push_back({r.t, r.k}); }
     }
-    // (those made under RESIDENT_KEEP frames ago stay, asked for or not: a choice that wavers at its edge, or a raster
-    // late, does not take them out and back)
+    // (those asked for under RESIDENT_KEEP frames ago stay: the view's choice late a raster, or wavering at its edge
+    // as the camera moves, does not take them out and back)
     R.frame++;
-    for (const auto& r : R.res) {
-        if (R.t[r.t].mark[r.k] || R.frame - r.made >= RESIDENT_KEEP) continue;
+    for (auto& r : R.res) {
+        if (R.t[r.t].mark[r.k]) { r.seen = R.frame; continue; }
+        if (R.frame - r.seen >= RESIDENT_KEEP) continue;
         R.t[r.t].mark[r.k] = 1;
         want.push_back({r.t, r.k});
     }
@@ -1090,7 +1092,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         if (T.resident[w.second]) continue;
         MdRenderBridge::Replica::Resident r;
         r.t = w.first; r.k = w.second;
-        r.made = R.frame;
+        r.seen = R.frame;
         r.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
         if (!r.dynamic) continue;
         T.resident[w.second] = 1;
