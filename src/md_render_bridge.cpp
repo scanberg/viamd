@@ -170,9 +170,7 @@ struct MdRenderBridge {
     // attr_offset past them, so its atoms must be one run in the same order)
     struct Replica {
         bool on = false;
-        // Built for a trajectory (run_num_frames > 1): its small molecules (under VIAMD_REPLICA_SMALL atoms, 64) no
-        // templates but the rest's, their coordinates as they are: a copy's transform and fit cost what its
-        // coordinates would, and each resident an update of its own a frame
+        // Built for a trajectory (run_num_frames > 1)
         bool traj = false;
         // The per-frame blocks with room for the velocities when built for a trajectory (the motion, md_render's
         // motion blur and its reprojection): the derived displacement since the last update, as the exact path's
@@ -723,7 +721,11 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         std::vector<uint8_t> keep(R.t.size(), 0);
         size_t kept = 0;
         const char* ms = getenv("VIAMD_REPLICA_SMALL");
-        const uint32_t small = traj ? (ms ? (uint32_t)atoi(ms) : 64u) : 0u;     // (Replica::traj)
+        // The small molecules (under VIAMD_REPLICA_SMALL atoms, 64) no templates but the rest's, drawn exactly as
+        // md_render_mol draws them (regrouped into grid cells, their points packed in their blocks' boxes): a copy's
+        // transform, fit and state cost more than its coordinates (a water's 72 bytes against 13), and a resident of
+        // one a block, pages and an update of its own
+        const uint32_t small = ms ? (uint32_t)atoi(ms) : 64u;
         for (uint32_t t : order) if (R.t[t].base.size() >= min_copies && kept < max_tmpl && R.t[t].atoms >= small) { keep[t] = 1; kept++; }
         std::vector<MdRenderBridge::Replica::Tmpl> kt;
         size_t rest_atoms = 0;
