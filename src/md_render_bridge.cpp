@@ -1422,6 +1422,19 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         }
         md_render_mol_atoms_t atoms = atoms_of(b, state);
         atoms.position = pos.gpu;
+        // The types' radii, edited (the dataset window: a radius, an element and its defaults): the topology holds a
+        // radius per type from when it was written and md_render draws from that table, so a change is a copy of it
+        // (MD_RENDER_MOL_UPDATE_RADII). Without it a type keeps the radius it was loaded with: a virtual site's 0,
+        // drawn as nothing whatever it is given. The same types as the topology's or none: a new type is a new topology
+        const md_particle_type_data_t& types = state->mold.sys.atom.type;
+        if ((dirty & MolBit_DirtyRadius) && types.radius && b->topo.type_count && b->topo.type_count == types.count) {
+            const md_gpu_mem_t tab = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)b->topo.type_count * 4);
+            if (tab.gpu && tab.cpu) {
+                md_memcpy(tab.cpu, types.radius, (size_t)b->topo.type_count * 4);
+                atoms.radius_table = tab.gpu;
+                flags |= MD_RENDER_MOL_UPDATE_RADII;
+            }
+        }
         const bool ok = md_render_mol_update(b->mol, b->stream, &b->topo, b->dynamic, &atoms, flags, b->content);
         md_gpu_temp_end(temp);
         if (!ok) {
