@@ -173,6 +173,10 @@ struct MdRenderBridge {
         // templates but the rest's, their coordinates as they are: a copy's transform and fit cost what its
         // coordinates would, and each resident an update of its own a frame
         bool traj = false;
+        // The per-frame blocks with room for the velocities when built for a trajectory (the motion, md_render's
+        // motion blur and its reprojection): the derived displacement since the last update, as the exact path's
+        uint64_t dyn(const md_render_mol_topo_t& t) const { return traj ? t.dynamic_size_velocity : t.dynamic_size; }
+        bool moving = false;                      // the last update a motion (velocities derived), not a jump
         struct Tmpl {
             md_allocator_i*      arena = nullptr;
             md_system_t          sys = {};
@@ -257,6 +261,8 @@ struct MdRenderBridge {
         md_gpu_addr_t            xf_gpu = 0;      // xf_draw on the device, read there by md_render (transform_gpu)
         size_t                   xf_gpu_bytes = 0;
         uint64_t                 xf_version = ~0ull;  // the positions (pos_version) xf_gpu was fitted to
+        md_gpu_addr_t            xf_prev_gpu = 0;     // the transforms before (traj): the instances' motion
+        uint64_t                 xf_moved_pass = 0;   // the emission (pass) whose transforms moved from xf_prev_gpu
         uint64_t pos_version = 0;
         uint64_t atom_budget = 0;
         std::vector<md_render_resident_t> asked;  // the view's choice as read (md_render_view_residents)
@@ -492,6 +498,8 @@ static void free_system(MdRenderBridge* b) {
     for (auto& e : b->rep.rest_profiles) if (e.second) md_gpu_free(b->stream, e.second);
     if (b->rep.pg.pool)     md_gpu_free(b->stream, b->rep.pg.pool);
     if (b->rep.pg.table)    md_gpu_free(b->stream, b->rep.pg.table);
+    if (b->rep.xf_gpu)      md_gpu_free(b->stream, b->rep.xf_gpu);
+    if (b->rep.xf_prev_gpu) md_gpu_free(b->stream, b->rep.xf_prev_gpu);
     b->rep = MdRenderBridge::Replica{};
     b->has_topo = false;
     b->topo = {};
@@ -553,7 +561,7 @@ static bool tmpl_make(MdRenderBridge* b, const md_system_t* sys, const md_system
     const md_gpu_addr_t base = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu;
     if (!base || !md_render_mol_write(b->stream, &T.topo, &plan, base, b->content)) { if (base) md_gpu_free(b->stream, base); return false; }
     T.topo_bytes = plan.size;
-    T.dynamic  = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
+    T.dynamic  = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->rep.dyn(T.topo)).gpu;
     T.attr_off = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.base.size() * 4).gpu;
     if (!T.dynamic || !T.attr_off) return false;
     md_gpu_upload(b->stream, T.attr_off, T.base.data(), T.base.size() * 4);
@@ -764,7 +772,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
             return false;
         }
         topo_bytes += plan.size;
-        Q.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, Q.topo.dynamic_size).gpu;
+        Q.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, R.dyn(Q.topo)).gpu;
         if (!Q.dynamic) return false;
         dyn_bytes += Q.topo.dynamic_size;
         Q.slot.assign((na >> Q.shift) + 1, UINT32_MAX);
@@ -845,7 +853,7 @@ static bool global_build(MdRenderBridge* b, const md_system_t* sys, md_temp_scop
             return false;
         }
         b->topo_bytes += plan.size;
-        G.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, G.topo.dynamic_size).gpu;
+        G.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, R.dyn(G.topo)).gpu;
         if (!G.dynamic) return false;
         // its pages: those of its atoms, in slots in order; their size the least bytes, its table's (a word a page
         // of the system's, once) and its pages' (each write: interactions all over a system, 480K atoms of
@@ -994,7 +1002,7 @@ static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const Application
     // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
     // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
     // (at rest) while the per-frame block has no room for them: nothing has moved
-    a.velocity_dt = !b->rep.on && b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;   // replicas: at rest
+    a.velocity_dt = !b->rep.on && b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;   // replicas: each update its own (Replica::moving)
     a.bonds = b->frame_bonds && !b->rep.on ? &b->bonds : nullptr;     // replicas: the system's bonds, no frame's
     return a;
 }
@@ -1101,7 +1109,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         MdRenderBridge::Replica::Resident r;
         r.t = w.first; r.k = w.second;
         r.seen = R.frame;
-        r.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, T.topo.dynamic_size).gpu;
+        r.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, R.dyn(T.topo)).gpu;
         if (!r.dynamic) continue;
         T.resident[w.second] = 1;
         R.res.push_back(std::move(r));
@@ -1191,10 +1199,14 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
                 }
                 md_memset(a.cell, 0, sizeof(a.cell));       // (a unit whole: no images; the cell not the template's frame)
             }
-            const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
             // A new resident's block is new to md_render by its set table: the content as it was (no state
-            // lists or joints redone); an existing one's positions moved: the content changed
+            // lists or joints redone); an existing one's positions moved: the content changed. Its velocities the
+            // displacement in its template's frame (the instance's own motion its transforms'), where it was updated
+            // the positions before
             const bool fresh = r.version == 0;
+            const bool moved = R.moving && !fresh && r.version + 1 == R.pos_version;
+            a.velocity_dt = moved ? 1.0f : 0.0f;
+            const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_BACKBONE | (moved ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
             if (md_render_mol_update(b->mol, b->stream, &T.topo, r.dynamic, &a, flags, fresh ? nullptr : b->content)) r.version = R.pos_version;
             updated |= !fresh;
         }
@@ -1227,11 +1239,12 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             md_float3_t* pool = (md_float3_t*)pos.cpu;
             for (uint32_t a : G.atom) pool[((size_t)G.slot[a >> G.shift] << G.shift) | (a & gm)] = st.xyz[a];      // its place in its page
             md_render_mol_atoms_t a = atoms_of(b, state);
-            a.velocity_dt = 0.0f;
+            const bool moved = R.moving && G.drawn == R.pos_version;      // (drawn at the positions before)
+            a.velocity_dt = moved ? 1.0f : 0.0f;
             a.position   = pos.gpu;
             a.page_table = G.table;
             a.page_shift = G.shift;
-            const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
+            const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_BACKBONE | (moved ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
             if (md_render_mol_update(b->mol, b->stream, &G.topo, G.dynamic, &a, flags, b->content)) G.drawn = R.pos_version + 1;
         }
         md_gpu_temp_end(temp);
@@ -1245,6 +1258,8 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     // The fits of new positions (a trajectory's frames): the transforms anew where they are
     if (!all && R.xf_version != R.pos_version) {
         R.xf_draw = R.xf;
+        // the transforms before kept, the instances' motion this frame's (a jump none)
+        if (R.moving && R.xf_prev_gpu && md_gpu_copy(b->stream, R.xf_prev_gpu, R.xf_gpu, xf_bytes)) R.xf_moved_pass = R.pass;
         md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
         R.xf_version = R.pos_version;
         b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
@@ -1258,7 +1273,9 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         }
         if (xf_bytes > R.xf_gpu_bytes) {
             if (R.xf_gpu) md_gpu_free(b->stream, R.xf_gpu);
+            if (R.xf_prev_gpu) md_gpu_free(b->stream, R.xf_prev_gpu);
             R.xf_gpu = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, xf_bytes).gpu;
+            R.xf_prev_gpu = R.traj ? md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, xf_bytes).gpu : 0;
             R.xf_gpu_bytes = R.xf_gpu ? xf_bytes : 0;
         }
         if (R.xf_gpu && xf_bytes) md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
@@ -1399,7 +1416,10 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
             // motion is the transforms')
             replica_fit(b, (const md_float3_t*)st.xyz);
             if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: mean rmsd of the fits %.3f (%zu sampled)\n", b->rep.rmsd_n ? b->rep.rmsd_sum / b->rep.rmsd_n : 0.0, b->rep.rmsd_n);
-            md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY;
+            // a motion (new positions after others, not a jump: a seek, another trajectory) the velocities derived,
+            // as the exact path's; else at rest
+            b->rep.moving = b->rep.traj && b->updated && (dirty & MolBit_DirtyPosition) && !(dirty & (MolBit_ClearVelocity | MolBit_ResetBackboneHistory));
+            md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | (b->rep.moving ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
             if (dirty & MolBit_ResetBackboneHistory) flags |= MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
             for (auto& T : b->rep.t) {
                 const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
@@ -1407,7 +1427,7 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
                 if (!pos.gpu || !pos.cpu) { md_gpu_temp_end(temp); return false; }
                 md_memcpy(pos.cpu, st.xyz + T.base[0], (size_t)T.atoms * 12);
                 md_render_mol_atoms_t atoms = atoms_of(b, state);
-                atoms.velocity_dt = 0.0f;
+                atoms.velocity_dt = b->rep.moving ? 1.0f : 0.0f;
                 atoms.position = pos.gpu;
                 const bool ok = md_render_mol_update(b->mol, b->stream, &T.topo, T.dynamic, &atoms, flags, b->content);
                 md_gpu_temp_end(temp);
@@ -1859,7 +1879,11 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             md_render_mol_rep_t m = mr;
             if (m.bond_kinds) m.bond_kinds &= ~interactions;
             m.key = (mr.key & ~0xFFFFull) | (uint64_t)(t + 1);
-            if (R.xf_gpu) m.transform_gpu = R.xf_gpu + (md_gpu_addr_t)T.draw_first * 64u;    // no motion of the instances (prev 0)
+            if (R.xf_gpu) {
+                m.transform_gpu = R.xf_gpu + (md_gpu_addr_t)T.draw_first * 64u;
+                // the instances' motion: the frame their transforms moved, from those before (else prev 0: at rest)
+                if (R.xf_prev_gpu && R.xf_moved_pass == R.pass) m.transform_gpu_prev = R.xf_prev_gpu + (md_gpu_addr_t)T.draw_first * 64u;
+            }
             else          m.transform = &R.xf_draw[(size_t)T.draw_first * 16];
             m.transform_count = (uint32_t)T.base.size();
             m.lod_color = lod_colors(b, r, t, T.topo, m, T.base[0]);     // a molecule's attributes: base[k] past the template's
@@ -1883,7 +1907,7 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
                 o[k].coord_set       = T.set_of.data();
                 o[k].coord_set_base  = T.set_base.data();
                 o[k].coord_set_count = (uint32_t)T.set_base.size();
-                o[k].coord_set_bytes = T.topo.dynamic_size;
+                o[k].coord_set_bytes = R.dyn(T.topo);       // (the velocities' part too: each set's own)
             }
         }
         // the rest: as they are, once, of the system's indices (no template's: replica_hit)
