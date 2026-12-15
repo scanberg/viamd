@@ -1288,6 +1288,9 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     // The instances: every molecule's transform (the residents' none) and coordinate set
     // (every molecule's transform the fit, a resident's too (its block in its template's frame): uploaded once; a
     // residency a change of the sets alone, their places kept: md_render's bounds by them, its refit of the sets)
+    // (none without templates: everything the rest's, and nothing to upload; else every frame was a first one, its
+    // content new and md_render's bounds refitted: the cell all of it the rest 90 ms against 77)
+    if (R.t.empty()) return;
     const size_t xf_bytes = R.xf.size() * sizeof(float);
     const bool all = R.xf_draw.empty() || !R.xf_gpu || xf_bytes > R.xf_gpu_bytes;
     // The fits of new positions (a trajectory's frames): the transforms anew where they are
