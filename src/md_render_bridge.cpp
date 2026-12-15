@@ -169,6 +169,10 @@ struct MdRenderBridge {
     // attr_offset past them, so its atoms must be one run in the same order)
     struct Replica {
         bool on = false;
+        // Built for a trajectory (run_num_frames > 1): its small molecules (under VIAMD_REPLICA_SMALL atoms, 64) no
+        // templates but the rest's, their coordinates as they are: a copy's transform and fit cost what its
+        // coordinates would, and each resident an update of its own a frame
+        bool traj = false;
         struct Tmpl {
             md_allocator_i*      arena = nullptr;
             md_system_t          sys = {};
@@ -250,6 +254,7 @@ struct MdRenderBridge {
         std::vector<float>       xf_draw;         // the instances' transforms, by template (first + k): the residents' identity
         md_gpu_addr_t            xf_gpu = 0;      // xf_draw on the device, read there by md_render (transform_gpu)
         size_t                   xf_gpu_bytes = 0;
+        uint64_t                 xf_version = ~0ull;  // the positions (pos_version) xf_gpu was fitted to
         uint64_t pos_version = 0;
         uint64_t atom_budget = 0;
         std::vector<md_render_resident_t> asked;  // the view's choice as read (md_render_view_residents)
@@ -559,8 +564,9 @@ static bool tmpl_make(MdRenderBridge* b, const md_system_t* sys, const md_system
     return true;
 }
 
-static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, md_temp_scope_t temp) {
+static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, bool traj, md_temp_scope_t temp) {
     MdRenderBridge::Replica& R = b->rep;
+    R.traj = traj;
     // The units replicated: the molecules, each cut where a bond joins two polymer strands (a disulfide between
     // chains, a user's bond); the bonds cut are global. A unit is a run of atoms (the attribute offsets), else its
     // molecule is kept whole. Units of the same atoms (particle types) and bonds within are one template.
@@ -687,7 +693,9 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return R.t[x].base.size() > R.t[y].base.size(); });
         std::vector<uint8_t> keep(R.t.size(), 0);
         size_t kept = 0;
-        for (uint32_t t : order) if (R.t[t].base.size() >= min_copies && kept < max_tmpl) { keep[t] = 1; kept++; }
+        const char* ms = getenv("VIAMD_REPLICA_SMALL");
+        const uint32_t small = traj ? (ms ? (uint32_t)atoi(ms) : 64u) : 0u;     // (Replica::traj)
+        for (uint32_t t : order) if (R.t[t].base.size() >= min_copies && kept < max_tmpl && R.t[t].atoms >= small) { keep[t] = 1; kept++; }
         std::vector<MdRenderBridge::Replica::Tmpl> kt;
         size_t rest_atoms = 0;
         for (uint32_t t = 0; t < R.t.size(); ++t) {
@@ -897,7 +905,8 @@ static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz) {
 static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     const md_system_t& sys = state->mold.sys;
     const uint32_t n = (uint32_t)sys.atom.count;
-    if (b->has_topo && b->atom_count == n && b->topo.topology_version == sys.topology_version) return true;
+    const bool traj = run_num_frames(state) > 1;
+    if (b->has_topo && b->atom_count == n && b->topo.topology_version == sys.topology_version && (!b->rep.on || b->rep.traj == traj)) return true;
     free_system(b);
     if (n == 0) return false;
 
@@ -906,7 +915,7 @@ static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     md_render_mol_plan_t plan = {};
     if (getenv("VIAMD_REPLICA")) {
         // the templates alone: no topology of the system
-        const bool ok = replica_build(b, &sys, &state->mold.state, temp);
+        const bool ok = replica_build(b, &sys, &state->mold.state, traj, temp);
         md_temp_end(temp);
         if (!ok) {
             set_status(b, "replica: the templates could not be made%s");
@@ -1218,6 +1227,13 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     // residency a change of the sets alone, their places kept: md_render's bounds by them, its refit of the sets)
     const size_t xf_bytes = R.xf.size() * sizeof(float);
     const bool all = R.xf_draw.empty() || !R.xf_gpu || xf_bytes > R.xf_gpu_bytes;
+    // The fits of new positions (a trajectory's frames): the transforms anew where they are
+    if (!all && R.xf_version != R.pos_version) {
+        R.xf_draw = R.xf;
+        md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
+        R.xf_version = R.pos_version;
+        b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
+    }
     if (!changed && !all) return;
     if (all) {
         R.xf_draw = R.xf;
@@ -1231,6 +1247,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             R.xf_gpu_bytes = R.xf_gpu ? xf_bytes : 0;
         }
         if (R.xf_gpu && xf_bytes) md_gpu_upload(b->stream, R.xf_gpu, R.xf_draw.data(), xf_bytes);
+        R.xf_version = R.pos_version;
     }
     // (their sets' places kept: a resident's never renumbered, its bounds md_render's by it; those freed taken last)
     if (all) {
