@@ -179,6 +179,7 @@ struct MdRenderBridge {
             md_render_mol_topo_t topo = {};
             md_gpu_addr_t        dynamic = 0, attr_off = 0;
             uint32_t             atoms = 0;       // per molecule
+            uint64_t             cand_pass = 0;   // the emission (Replica::pass) whose batch of it is its candidates'
             uint32_t             first = 0;       // its molecules' first transform
             std::vector<uint32_t> base;           // each molecule's first atom (the template's first)
             // Its cartoons': the secondary structure of its own molecule (the system's of its segments; that of
@@ -260,6 +261,7 @@ struct MdRenderBridge {
         uint64_t atom_budget = 0;
         std::vector<md_render_resident_t> asked;  // the view's choice as read (md_render_view_residents)
         uint64_t frame = 0;                       // replica_residency's calls
+        uint64_t pass = 0;                        // the frames' emissions (md_render_bridge_render's)
         std::unordered_map<uint64_t, uint32_t> key_tmpl;   // a template's batches' keys (as emitted): its index
         std::vector<Tmpl> t;
         std::vector<float> xf;                    // column-major 4x4 per molecule, by template
@@ -1858,8 +1860,15 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             const size_t at = md_array_size(o);
             if (!put(T, m, T.dynamic, T.attr_off)) continue;
             any = true;
-            // and one at least so many across a candidate to be drawn as itself, the view choosing (replica_residency)
-            for (size_t k = at; k < md_array_size(o); ++k) { o[k].resident_px = REPLICA_RESIDENT_PX; R.key_tmpl[o[k].key] = t; }
+            // and one at least so many across a candidate to be drawn as itself, the view choosing (replica_residency):
+            // of one batch of the template's this frame, its first (of the representations', the levels of detail's),
+            // costing its atoms against the budget (VIAMD_RESIDENT_ATOMS: atoms, not each batch's elements again)
+            if (T.cand_pass != R.pass) {
+                T.cand_pass = R.pass;
+                o[at].resident_px   = REPLICA_RESIDENT_PX;
+                o[at].resident_cost = T.atoms;
+            }
+            for (size_t k = at; k < md_array_size(o); ++k) R.key_tmpl[o[k].key] = t;
             // an instance's atoms, past its offset: the template's (the view's state lists: those marked by their pages)
             for (size_t k = at; k < md_array_size(o); ++k) { o[k].attr_first = 0; o[k].attr_span = T.atoms; }
             if (T.set_base.size() < 2) continue;
@@ -2847,6 +2856,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
     if (md_render_view_stats(b->view, &b->stats)) b->has_stats = true;    // asynchronous: a raster that has completed
     b->has_last = false;
     md_array_shrink(b->batches, 0);
+    b->rep.pass++;
     const uint32_t width = state->target.width, height = state->target.height;
     const uint32_t out_width = state->target.out_width ? state->target.out_width : width;
     const uint32_t out_height = state->target.out_height ? state->target.out_height : height;
