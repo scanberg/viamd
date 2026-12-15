@@ -217,9 +217,8 @@ struct MdRenderBridge {
         struct Global {
             md_render_mol_topo_t  topo = {};
             md_gpu_addr_t         dynamic = 0;
-            std::vector<uint32_t> atom;           // its atoms (system indices), and each's molecule (first + k), or
-            std::vector<uint32_t> mol;            // UINT32_MAX of none (its own coordinates)
-            uint64_t              drawn = 0;      // of the positions it was updated from: pos_version and its residents
+            std::vector<uint32_t> atom;           // its atoms (system indices)
+            uint64_t              drawn = 0;      // the positions it was updated from: pos_version + 1
             // its atoms' positions in pages of 1 << shift (the update's page table): those of its atoms' pages alone,
             // written whole when drawn changes (slot[p]: page p's, UINT32_MAX none)
             uint32_t              shift = 8;
@@ -227,10 +226,11 @@ struct MdRenderBridge {
             uint32_t              slots = 0;
             md_gpu_addr_t         table = 0;
         } g;
+        bool g_built = false;                    // g made (global_build): a representation drew sticks
         // Past VIAMD_REPLICA_TEMPLATES templates, the molecules of those of few copies (VIAMD_REPLICA_MIN) and of
         // the fewest copies past so many: no template, a topology of the system with their atoms alone resident, its per-frame block from
         // their own coordinates, drawn once as they are (a template's batches each, md_render's 4095 at most a
-        // frame: Bentopy's cell, of 2268 templates). System indices, as the global bonds'. Its mol all UINT32_MAX.
+        // frame: Bentopy's cell, of 2268 templates). System indices, as the global bonds'.
         Global rest;
         md_gpu_addr_t rest_secondary = 0;         // the system's secondary structure, of its cartoons' profiles
         uint32_t      rest_secondary_count = 0;
@@ -739,79 +739,6 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         topo_bytes += T.topo_bytes;
         dyn_bytes  += T.topo.dynamic_size;
     }
-    // The global bonds: every interaction, and a bond of the graph's range between two units (or of one of none)
-    {
-        std::vector<std::pair<uint32_t, uint32_t>> runs;       // each molecule's first atom, its index (first + k)
-        for (const auto& T : R.t) for (uint32_t k = 0; k < T.base.size(); ++k) runs.push_back({T.base[k], T.first + k});
-        std::sort(runs.begin(), runs.end());
-        std::vector<uint32_t> tatoms(R.t.empty() ? 0 : first, 0);
-        for (const auto& T : R.t) for (uint32_t k = 0; k < T.base.size(); ++k) tatoms[T.first + k] = T.atoms;
-        // the unit of an atom, UINT32_MAX for none: the last one found first, which the next bond's atoms are nearly
-        // always in (82M bonds of the mitochondrion: 5 s of searches, else)
-        uint32_t last_lo = 1, last_hi = 0, last_m = UINT32_MAX;
-        auto mol_of = [&](uint32_t a) -> uint32_t {
-            if (a >= last_lo && a < last_hi) return last_m;
-            auto it = std::upper_bound(runs.begin(), runs.end(), std::make_pair(a, UINT32_MAX));
-            if (it == runs.begin()) return UINT32_MAX;
-            --it;
-            if (a >= it->first + tatoms[it->second]) return UINT32_MAX;
-            last_lo = it->first; last_hi = it->first + tatoms[it->second]; last_m = it->second;
-            return last_m;
-        };
-        const size_t na = sys->atom.count, nb = sys->bond.count + sys->bond.interaction_count;
-        std::vector<uint64_t> words((na + 63) / 64, 0);
-        size_t global = 0, global_first = 0;
-        std::vector<md_atom_pair_t> gp;
-        std::vector<md_bond_flags_t> gf;
-        md_atom_pair_t bp;
-        md_bond_flags_t bf;
-        for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, nb); md_bond_walk_next(&w, &bp, &bf);) {
-            const size_t i = w.idx - 1;
-            const uint32_t a = (uint32_t)bp.idx[0], e = (uint32_t)bp.idx[1];
-            if (a >= na || e >= na) continue;
-            const uint32_t ma = mol_of(a), me = mol_of(e);
-            if (i < sys->bond.count && ma == me) continue;      // (of a molecule of none: not drawn, as its atoms)
-            words[a >> 6] |= 1ull << (a & 63);
-            words[e >> 6] |= 1ull << (e & 63);
-            global++;
-            gp.push_back(bp);
-            gf.push_back(bf);
-            if (i < sys->bond.count) global_first++;
-        }
-        MdRenderBridge::Replica::Global& G = R.g;
-        if (global) {
-            for (size_t w = 0; w < words.size(); ++w) {
-                for (uint64_t m = words[w]; m; m &= m - 1) {
-                    const uint32_t a = (uint32_t)(w * 64 + md_ctz64(m));
-                    G.atom.push_back(a);
-                    G.mol.push_back(mol_of(a));
-                }
-            }
-            const md_bitset_t resident = { 0, (uint32_t)na, words.data() };
-            // the system with these bonds alone (no connectivity): no bond within a unit drawn twice
-            md_system_t gs = *sys;
-            gs.bond = {};
-            gs.bond.explicit_pairs = gp.data(); gs.bond.explicit_flags = gf.data();
-            gs.bond.count = global_first; gs.bond.interaction_count = global - global_first;
-            md_render_mol_plan_t plan = {};
-            const md_gpu_addr_t gb = md_render_mol_plan(&plan, &gs, &resident, temp) ? md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu : 0;
-            if (!gb || !md_render_mol_write(b->stream, &G.topo, &plan, gb, b->content)) {
-                if (gb) md_gpu_free(b->stream, gb);
-                return false;
-            }
-            topo_bytes += plan.size;
-            G.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, G.topo.dynamic_size).gpu;
-            if (!G.dynamic) return false;
-            dyn_bytes += G.topo.dynamic_size;
-            // its pages: those of its atoms, in slots in order
-            G.slot.assign((na >> G.shift) + 1, UINT32_MAX);
-            for (uint32_t a : G.atom) if (G.slot[a >> G.shift] == UINT32_MAX) G.slot[a >> G.shift] = G.slots++;
-            G.table = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, G.slot.size() * 4).gpu;
-            if (!G.table) return false;
-            md_gpu_upload(b->stream, G.table, G.slot.data(), G.slot.size() * 4);
-        }
-        fprintf(stderr, "replica: %zu global bonds over %zu atoms\n", global, G.atom.size());
-    }
     // The rest: the system with their atoms alone resident, its bonds but the interactions (the global bonds')
     if (!rest_units.empty()) {
         MdRenderBridge::Replica::Global& Q = R.rest;
@@ -822,7 +749,6 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         for (size_t w = 0; w < words.size(); ++w) {
             for (uint64_t m = words[w]; m; m &= m - 1) {
                 Q.atom.push_back((uint32_t)(w * 64 + md_ctz64(m)));
-                Q.mol.push_back(UINT32_MAX);
             }
         }
         const md_bitset_t resident = { 0, (uint32_t)na, words.data() };
@@ -852,6 +778,95 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
 }
 
 // PROTOTYPE: each molecule's rigid transform, its template fitted onto it
+// The global bonds: every interaction, and a bond of the graph's range between two units (or of one of none). Made
+// when a representation draws them (licorice, ball and stick), not before: sticks alone
+static bool global_build(MdRenderBridge* b, const md_system_t* sys, md_temp_scope_t temp) {
+    MdRenderBridge::Replica& R = b->rep;
+    uint32_t first = 0;
+    for (const auto& T : R.t) first += (uint32_t)T.base.size();
+    std::vector<std::pair<uint32_t, uint32_t>> runs;       // each molecule's first atom, its index (first + k)
+    for (const auto& T : R.t) for (uint32_t k = 0; k < T.base.size(); ++k) runs.push_back({T.base[k], T.first + k});
+    std::sort(runs.begin(), runs.end());
+    std::vector<uint32_t> tatoms(first, 0);
+    for (const auto& T : R.t) for (uint32_t k = 0; k < T.base.size(); ++k) tatoms[T.first + k] = T.atoms;
+    // the unit of an atom, UINT32_MAX for none: the last one found first, which the next bond's atoms are nearly
+    // always in (82M bonds of the mitochondrion: 5 s of searches, else)
+    uint32_t last_lo = 1, last_hi = 0, last_m = UINT32_MAX;
+    auto mol_of = [&](uint32_t a) -> uint32_t {
+        if (a >= last_lo && a < last_hi) return last_m;
+        auto it = std::upper_bound(runs.begin(), runs.end(), std::make_pair(a, UINT32_MAX));
+        if (it == runs.begin()) return UINT32_MAX;
+        --it;
+        if (a >= it->first + tatoms[it->second]) return UINT32_MAX;
+        last_lo = it->first; last_hi = it->first + tatoms[it->second]; last_m = it->second;
+        return last_m;
+    };
+    const size_t na = sys->atom.count, nb = sys->bond.count + sys->bond.interaction_count;
+    std::vector<uint64_t> words((na + 63) / 64, 0);
+    size_t global = 0, global_first = 0;
+    std::vector<md_atom_pair_t> gp;
+    std::vector<md_bond_flags_t> gf;
+    md_atom_pair_t bp;
+    md_bond_flags_t bf;
+    for (md_bond_walk_t w = md_bond_walk(&sys->bond, 0, nb); md_bond_walk_next(&w, &bp, &bf);) {
+        const size_t i = w.idx - 1;
+        const uint32_t a = (uint32_t)bp.idx[0], e = (uint32_t)bp.idx[1];
+        if (a >= na || e >= na) continue;
+        const uint32_t ma = mol_of(a), me = mol_of(e);
+        if (i < sys->bond.count && ma == me) continue;      // (of a molecule of none: not drawn, as its atoms)
+        words[a >> 6] |= 1ull << (a & 63);
+        words[e >> 6] |= 1ull << (e & 63);
+        global++;
+        gp.push_back(bp);
+        gf.push_back(bf);
+        if (i < sys->bond.count) global_first++;
+    }
+    MdRenderBridge::Replica::Global& G = R.g;
+    if (global) {
+        for (size_t w = 0; w < words.size(); ++w) {
+            for (uint64_t m = words[w]; m; m &= m - 1) {
+                const uint32_t a = (uint32_t)(w * 64 + md_ctz64(m));
+                G.atom.push_back(a);
+            }
+        }
+        const md_bitset_t resident = { 0, (uint32_t)na, words.data() };
+        // the system with these bonds alone (no connectivity): no bond within a unit drawn twice
+        md_system_t gs = *sys;
+        gs.bond = {};
+        gs.bond.explicit_pairs = gp.data(); gs.bond.explicit_flags = gf.data();
+        gs.bond.count = global_first; gs.bond.interaction_count = global - global_first;
+        md_render_mol_plan_t plan = {};
+        const md_gpu_addr_t gb = md_render_mol_plan(&plan, &gs, &resident, temp) ? md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu : 0;
+        if (!gb || !md_render_mol_write(b->stream, &G.topo, &plan, gb, b->content)) {
+            if (gb) md_gpu_free(b->stream, gb);
+            return false;
+        }
+        b->topo_bytes += plan.size;
+        G.dynamic = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, G.topo.dynamic_size).gpu;
+        if (!G.dynamic) return false;
+        // its pages: those of its atoms, in slots in order; their size the least bytes, its table's (a word a page
+        // of the system's, once) and its pages' (each write: interactions all over a system, 480K atoms of
+        // aerosol's 53M, touch nearly every page: 400 MB a write in pages of 256)
+        {
+            uint64_t best = UINT64_MAX;
+            for (uint32_t sh = 2; sh <= 10; ++sh) {
+                uint64_t pages = 0;
+                uint32_t last = UINT32_MAX;
+                for (uint32_t a : G.atom) if ((a >> sh) != last) { pages++; last = a >> sh; }
+                const uint64_t bytes = ((uint64_t)(na >> sh) + 1) * 4 + (pages << sh) * 12;
+                if (bytes < best) { best = bytes; G.shift = sh; }
+            }
+        }
+        G.slot.assign((na >> G.shift) + 1, UINT32_MAX);
+        for (uint32_t a : G.atom) if (G.slot[a >> G.shift] == UINT32_MAX) G.slot[a >> G.shift] = G.slots++;
+        G.table = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, G.slot.size() * 4).gpu;
+        if (!G.table) return false;
+        md_gpu_upload(b->stream, G.table, G.slot.data(), G.slot.size() * 4);
+    }
+    MD_LOG_DEBUG("replica: %zu global bonds over %zu atoms", global, G.atom.size());
+    return true;
+}
+
 static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz) {
     MdRenderBridge::Replica& R = b->rep;
     const md_float3_t* x2[2] = { xyz, xyz };
@@ -1008,6 +1023,7 @@ static void update_frame_bonds(MdRenderBridge* b, ApplicationState* state) {
 // the copies' transforms and sets where they changed
 static constexpr uint32_t RESIDENT_MAKE = 1024;        // new residents a frame at most (the supplier's rate)
 static constexpr uint32_t RESIDENT_KEEP = 30;          // frames a resident stays at least, asked for or not (no flicker)
+static bool draws(const ApplicationState& state, const Representation& rep);
 static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     MdRenderBridge::Replica& R = b->rep;
     if (!R.on) return;
@@ -1174,52 +1190,41 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         }
     }
     if (updated) b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-    // The global bonds' atoms where their molecules are drawn, when that changed: the positions, or which of their
-    // molecules are residents (a change of the geometry's content, as the positions': rare, and the set is small)
+    // The global bonds: made when a representation draws sticks (licorice, ball and stick), and kept; written only
+    // while one does
+    bool sticks = false;
+    for (size_t i = 0; i < md_array_size(state->representation.reps) && !sticks; ++i) {
+        const Representation& rep = state->representation.reps[i];
+        sticks = (rep.type == RepresentationType::Licorice || rep.type == RepresentationType::BallAndStick) && draws(*state, rep);
+    }
+    if (sticks && !R.g_built) {
+        R.g_built = true;
+        md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
+        if (!global_build(b, &state->mold.sys, temp)) MD_LOG_ERROR("replica: the global bonds could not be made");
+        md_temp_end(temp);
+    }
+    // Their atoms at their own positions, whatever their molecules are drawn as (a residency no change of them): a
+    // molecule not resident is far or unseen, its fit off by its rmsd (0.03 A static) there. Written when the
+    // positions change
     for (MdRenderBridge::Replica::Global* Gp : {&R.g, &R.rest}) {
     MdRenderBridge::Replica::Global& G = *Gp;
-    if (G.dynamic && !G.atom.empty() && st.xyz) {
-        uint64_t drawn = R.pos_version * 0x9E3779B97F4A7C15ull + 1;
-        for (uint32_t m : G.mol) {
-            if (m == UINT32_MAX) continue;
-            for (const auto& T : R.t) {
-                if (m < T.first || m >= T.first + T.base.size()) continue;
-                if (T.resident[m - T.first]) drawn = (drawn ^ m) * 0x100000001B3ull;
-                break;
-            }
+    if (Gp == &R.g && !sticks) continue;
+    if (G.dynamic && !G.atom.empty() && st.xyz && G.drawn != R.pos_version + 1) {
+        const uint32_t gm = (1u << G.shift) - 1u;
+        const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
+        const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, ((size_t)G.slots << G.shift) * 12);   // its pages: its atoms' entries alone written
+        if (pos.gpu && pos.cpu) {
+            md_float3_t* pool = (md_float3_t*)pos.cpu;
+            for (uint32_t a : G.atom) pool[((size_t)G.slot[a >> G.shift] << G.shift) | (a & gm)] = st.xyz[a];      // its place in its page
+            md_render_mol_atoms_t a = atoms_of(b, state);
+            a.velocity_dt = 0.0f;
+            a.position   = pos.gpu;
+            a.page_table = G.table;
+            a.page_shift = G.shift;
+            const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
+            if (md_render_mol_update(b->mol, b->stream, &G.topo, G.dynamic, &a, flags, b->content)) G.drawn = R.pos_version + 1;
         }
-        if (drawn != G.drawn) {
-            const uint32_t gm = (1u << G.shift) - 1u;
-            const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
-            const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, ((size_t)G.slots << G.shift) * 12);   // its pages: its atoms' entries alone written
-            if (pos.gpu && pos.cpu) {
-                md_float3_t* pool = (md_float3_t*)pos.cpu;
-                for (size_t i = 0; i < G.atom.size(); ++i) {
-                    const uint32_t a = G.atom[i], m = G.mol[i];
-                    md_float3_t& out = pool[((size_t)G.slot[a >> G.shift] << G.shift) | (a & gm)];      // its place in its page
-                    out = st.xyz[a];
-                    if (m == UINT32_MAX) continue;
-                    for (const auto& T : R.t) {
-                        if (m < T.first || m >= T.first + T.base.size()) continue;
-                        const uint32_t k = m - T.first;
-                        if (T.resident[k]) break;
-                        const md_float3_t p = st.xyz[T.base[0] + (a - T.base[k])];
-                        const float* o = &R.xf[(size_t)m * 16];
-                        out = md_float3_t{o[0] * p.x + o[4] * p.y + o[8] * p.z + o[12], o[1] * p.x + o[5] * p.y + o[9] * p.z + o[13],
-                                             o[2] * p.x + o[6] * p.y + o[10] * p.z + o[14]};
-                        break;
-                    }
-                }
-                md_render_mol_atoms_t a = atoms_of(b, state);
-                a.velocity_dt = 0.0f;
-                a.position   = pos.gpu;
-                a.page_table = G.table;
-                a.page_shift = G.shift;
-                const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_VELOCITY | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
-                if (md_render_mol_update(b->mol, b->stream, &G.topo, G.dynamic, &a, flags, b->content)) G.drawn = drawn;
-            }
-            md_gpu_temp_end(temp);
-        }
+        md_gpu_temp_end(temp);
     }
     }
     // The instances: every molecule's transform (the residents' none) and coordinate set
