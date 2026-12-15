@@ -720,6 +720,7 @@ void representation_atom_colors(uint32_t* colors, size_t num_atoms, ApplicationS
         break;
     case ColorMapping::SecondaryStructure: {
         SecondaryStructurePalette palette = {
+            .unknown = convert_color(rep->secondary_structure.color_unknown),
             .coil  = convert_color(rep->secondary_structure.color_coil),
             .helix = convert_color(rep->secondary_structure.color_helix),
             .sheet = convert_color(rep->secondary_structure.color_sheet),

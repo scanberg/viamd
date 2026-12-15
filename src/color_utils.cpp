@@ -192,6 +192,8 @@ void color_atoms_secondary_structure(uint32_t* colors, size_t count, const md_sy
     const uint32_t color_helix   = palette.helix;
     const uint32_t color_sheet   = palette.sheet;
 
+    // the atoms of no protein segment (lipids, glycans, solvent, ligands) the unknown colour: none left as they were
+    set_colors(colors, count, color_unknown);
     if (secondary_structure) {
         for (size_t i = 0; i < sys.protein_backbone.range.count; ++i) {
             uint32_t range_beg = sys.protein_backbone.range.offset[i];
@@ -244,8 +246,6 @@ void color_atoms_secondary_structure(uint32_t* colors, size_t count, const md_sy
                 }
             }
         }
-    } else {
-        set_colors(colors, count, color_unknown);
     }
 }
 
