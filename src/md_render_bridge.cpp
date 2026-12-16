@@ -87,6 +87,10 @@ struct BridgeRep {
     struct LodColor { md_gpu_addr_t addr; size_t bytes; md_gpu_addr_t topo; bool alike, dirty; };
     LodColor*     lod = nullptr;
     uint32_t      lod_count = 0;
+    // Replicas: per template, whether it shows any atom of its molecules (of the visibility last written): one it
+    // hides whole is not drawn, rather than its every copy culled
+    uint8_t*      shown = nullptr;
+    uint32_t      shown_count = 0;
 };
 
 // r->lod as n entries, those past its count none
@@ -114,6 +118,9 @@ static void free_rep(md_gpu_stream_t s, BridgeRep* r) {
     free(r->lod);
     r->lod = nullptr;
     r->lod_count = 0;
+    free(r->shown);
+    r->shown = nullptr;
+    r->shown_count = 0;
 }
 
 // The driver's statistics of md_compose's and md_post's kernels: theirs, kept out of their headers (md_render_bench's too)
@@ -1669,7 +1676,21 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
     for (uint32_t i = 0; i < r->lod_count; ++i) r->lod[i].dirty = true;
     // What it shows is geometry: rasterised again only when it changed
     const uint64_t hash = md_bitset_hash64(rep.atom_mask, count) | 1;
-    if (hash != r->visible_hash && b->rep.on) {     // in pages: all shown one slot, all hidden another
+    if ((hash != r->visible_hash || r->shown_count != b->rep.t.size()) && b->rep.on) {     // in pages: all shown one slot, all hidden another
+        const auto& tmpls = b->rep.t;
+        uint8_t* sh = (uint8_t*)realloc(r->shown, tmpls.size() + 1);
+        if (sh) {
+            for (size_t t = 0; t < tmpls.size(); ++t) {
+                bool any = false;
+                for (size_t k = 0; k < tmpls[t].base.size() && !any; ++k) {
+                    md_bitset_iter_t it = md_bitset_iter_range(rep.atom_mask, tmpls[t].base[k], tmpls[t].base[k] + tmpls[t].atoms);
+                    any = md_bitset_iter_next(&it);
+                }
+                sh[t] = any;
+            }
+            r->shown = sh;
+            r->shown_count = (uint32_t)tmpls.size();
+        }
         if (!r->vpg) r->vpg = md_render_pager_create(nullptr);
         const auto t0 = std::chrono::steady_clock::now();
         md_render_pager_write_set(r->vpg, b->stream, rep.atom_mask, (uint32_t)count, MD_MAX(b->rep.pg.shift, 5u), &r->vis);
@@ -1917,6 +1938,7 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
         for (uint32_t t = 0; t < R.t.size(); ++t) {
             MdRenderBridge::Replica::Tmpl& T = R.t[t];
             if (T.base.empty() || R.xf_draw.empty()) continue;
+            if (r && r->shown_count == R.t.size() && !r->shown[t]) continue;      // hidden whole
             md_render_mol_rep_t m = mr;
             if (m.bond_kinds) m.bond_kinds &= ~interactions;
             m.key = (mr.key & ~0xFFFFull) | (uint64_t)(t + 1);
