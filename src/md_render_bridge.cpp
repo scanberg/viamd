@@ -60,34 +60,30 @@ static void free_pairs(md_gpu_stream_t s, PairSet* p) {
     *p = {};
 }
 
-// PROTOTYPE (replicas): the marks and the representations' visibility in pages (md_render_pager_t), their constant
-// pages shared, the pages that changed alone written
-// pages of the residency's size (rep.pg.shift): an attribute's page and a position's the same atoms
+// The marks and the representations' colours and visibility in pages (md_render_pager_t), their constant pages
+// shared, the pages that changed alone written; pages of the residency's size (rep.pg.shift): an attribute's page and
+// a position's the same atoms
 
 // A representation's arrays on the GPU: its atoms' colours and which it shows, as md_gl has them (rep_colors), and the
 // profile of its cartoon
 struct BridgeRep {
     uint32_t      id = 0;               // Representation::node.id
-    md_gpu_addr_t color = 0;            // uint32 RGBA8 per atom
-    md_render_pager_t* cpg = nullptr;   // replicas: instead, in pages (col), alike pages shared
+    md_render_pager_t* cpg = nullptr;   // its colours, uint32 RGBA8 per atom in pages (col), alike pages shared
     md_render_paged_t  col = {};
-    md_gpu_addr_t visible = 0;          // bitset over the atoms, uint32 words
-    md_render_pager_t* vpg = nullptr;   // replicas: instead, in pages (vis)
+    md_render_pager_t* vpg = nullptr;   // what it shows, a set over the atoms in pages (vis; none: all)
     md_render_paged_t  vis = {};
     uint64_t      visible_hash = 0;     // of what it holds
     uint32_t      atom_count = 0;
     bool          seen = false;         // still a representation (render)
-    md_gpu_addr_t profile = 0;          // Cartoon: md_render_mol_cartoon_profile's, of profile_key
-    uint64_t      profile_key = 0;
     PairSet       pairs;                // Bonds: its pairs, each one's id its index in the representation's bond_pairs
-    // Spacefill's level of detail's colours, each point its atoms' mean (md_render_mol_lod_colors), per topology: [0]
-    // the system's; replicas: per template, where all its molecules are coloured alike (else none: each point its
-    // first atom's, the molecule's own). Made when drawn, again after the colours change (dirty)
+    // Spacefill's level of detail's colours, each point its atoms' mean (md_render_mol_lod_colors), per topology: per
+    // template, where all its molecules are coloured alike (else none: each point its first atom's, the molecule's
+    // own), then the rest's. Made when drawn, again after the colours change (dirty)
     // (plain memory: the representations are an md_array's, moved as bytes)
     struct LodColor { md_gpu_addr_t addr; size_t bytes; md_gpu_addr_t topo; bool alike, dirty; };
     LodColor*     lod = nullptr;
     uint32_t      lod_count = 0;
-    // Replicas: per template, whether it shows any atom of its molecules (of the visibility last written): one it
+    // Per template, whether it shows any atom of its molecules (of the visibility last written): one it
     // hides whole is not drawn, rather than its every copy culled
     uint8_t*      shown = nullptr;
     uint32_t      shown_count = 0;
@@ -106,13 +102,10 @@ static bool lod_resize(BridgeRep* r, uint32_t n) {
 }
 
 static void free_rep(md_gpu_stream_t s, BridgeRep* r) {
-    if (r->color)   md_gpu_free(s, r->color);
-    if (r->visible) md_gpu_free(s, r->visible);
     if (r->vpg) md_render_pager_destroy(r->vpg, s);
     if (r->cpg) md_render_pager_destroy(r->cpg, s);
-    r->visible = 0; r->vpg = nullptr; r->vis = {};
+    r->vpg = nullptr; r->vis = {};
     r->cpg = nullptr; r->col = {};
-    if (r->profile) md_gpu_free(s, r->profile);
     free_pairs(s, &r->pairs);
     for (uint32_t i = 0; i < r->lod_count; ++i) if (r->lod[i].addr) md_gpu_free(s, r->lod[i].addr);
     free(r->lod);
@@ -137,48 +130,51 @@ struct MdRenderBridge {
     md_render_mol_ctx_t  mol    = nullptr;
     md_render_view_t     view   = nullptr;
 
-    // The system: its topology, the per-frame block drawn, the positions, the marks (selection, highlight, its groups)
+    // The system (as rep, its templates and the rest), the marks (selection, highlight, its groups)
     bool                 has_topo = false;
-    md_render_mol_topo_t topo = {};
-    md_gpu_addr_t        dynamic = 0;
-    uint64_t             dynamic_bytes = 0;        // its size: topo.dynamic_size, dynamic_size_velocity once something moves
-    uint64_t             topo_bytes = 0;           // the topology block's size (the memory line, md_render_bridge_debug_text)
-    md_gpu_addr_t        marks = 0;            // uint8 per atom (md_render_marks_write)
-    md_render_pager_t*   marks_pager = nullptr; // replicas: instead, in pages (marks_paged)
+    uint64_t             topology_version = 0;     // the system's its topologies were made of
+    uint64_t             topo_bytes = 0;           // the topology blocks' size (the memory line, md_render_bridge_debug_text)
+    uint64_t             dynamic_bytes = 0;        // the per-frame blocks' size (the same)
+    md_render_pager_t*   marks_pager = nullptr; // uint8 per atom (md_render_marks_write) in pages (marks_paged)
     md_render_paged_t    marks_paged = {};
-    // (replicas: the selection and highlight the pages were last written from, and the groups' key: a change of
-    // either rewrites the pages it touches alone, not all the system's)
+    // (the selection and highlight the pages were last written from, and the groups' key: a change of either
+    // rewrites the pages it touches alone, not all the system's)
     md_bitset_t          marks_sel = {}, marks_hl = {};
     uint64_t             marks_groups = 0;
     bool                 marks_whole = false;
     uint32_t             atom_count = 0;
     uint32_t             pending = 0;          // MolBit_ flags not yet taken up
     bool                 updated = false;      // the per-frame block holds the positions
-    int64_t              regroup_frame = -1;   // the trajectory frame of the last regroup
     double               time = 0.0;           // md_render's: one per update of the positions, the velocities' unit
     // The bonds of the frame shown while they are tracked (md_bond_delta_t, md_chem_delta_t): md_render_mol's block
-    // of them (md_render_mol_bonds_write), the system's that are not the frame's hidden, the frame's own drawn
+    // of them (md_render_mol_bonds_write), the system's that are not the frame's hidden, the frame's own drawn; the
+    // rest's (the system all of it there while they are tracked: Replica::all_rest)
     md_gpu_addr_t        bonds_block = 0;
     uint64_t             bonds_cap = 0;
     md_render_mol_bonds_t bonds = {};
     bool                 frame_bonds = false;
-    md_gpu_addr_t        secondary = 0;        // int32 per protein backbone segment
-    uint32_t             secondary_count = 0;
-    uint64_t             secondary_hash = 0;
+    uint64_t             secondary_hash = 0;   // of the secondary structure shown (update_secondary)
     uint64_t             content[MD_RENDER_CONTENT_COUNT] = {};
 
     md_array(BridgeRep)         reps = nullptr;
     md_array(md_render_batch_t) batches = nullptr;
 
-    // PROTOTYPE (VIAMD_REPLICA): every molecule drawn as a rigid replica of the first of its type (its template),
-    // fitted onto it. Each template is a system of its own (md_system_extract), planned, written and updated alone;
-    // the representations emit it once, its batches drawn once per molecule of the type with the molecule's
+    // Every molecule of a type of many drawn as a rigid replica of the first of its type (its template), fitted onto
+    // it, but those near the camera, drawn as themselves (residents); the rest (small molecules, types of few
+    // copies) as they are. Each template is a system of its own (md_system_extract), planned, written and updated
+    // alone; the representations emit it once, its batches drawn once per molecule of the type with the molecule's
     // transform and its atoms' attributes (md_render_batch_t.attr_offset: a molecule is the template's atoms
     // attr_offset past them, so its atoms must be one run in the same order)
     struct Replica {
-        bool on = false;
         // Built for a trajectory (run_num_frames > 1)
         bool traj = false;
+        // Built with no templates, everything the rest's (system indices throughout): while the frame's bonds are
+        // tracked or a representation draws pairs of atoms (needs_rest)
+        bool all_rest = false;
+        // the rest's next update: regrouped (a new frame of the trajectory, not one between frames) and its
+        // backbones' history reset (a jump), as md_render_mol's flags
+        int64_t rest_frame = -1;
+        bool    rest_reset_backbone = true;
         // The per-frame blocks with room for the velocities when built for a trajectory (the motion, md_render's
         // motion blur and its reprojection): the derived displacement since the last update, as the exact path's
         uint64_t dyn(const md_render_mol_topo_t& t) const { return traj ? t.dynamic_size_velocity : t.dynamic_size; }
@@ -193,7 +189,7 @@ struct MdRenderBridge {
             uint32_t             first = 0;       // its molecules' first transform
             std::vector<uint32_t> base;           // each molecule's first atom (the template's first)
             // Its cartoons': the secondary structure of its own molecule (the system's of its segments; that of
-            // the other molecules of its type not shown), and the profiles of it, by cartoon_profile's key
+            // the other molecules of its type not shown), and the profiles of it, by their scales' and its structure's key
             std::vector<int32_t> seg;             // the system's segment of each of its, -1 for none
             md_gpu_addr_t        secondary = 0;
             uint64_t             secondary_hash = 0;
@@ -239,8 +235,8 @@ struct MdRenderBridge {
             md_gpu_addr_t         table = 0;
         } g;
         bool g_built = false;                    // g made (global_build): a representation drew sticks
-        // Past VIAMD_REPLICA_TEMPLATES templates, the molecules of those of few copies (VIAMD_REPLICA_MIN) and of
-        // the fewest copies past so many: no template, a topology of the system with their atoms alone resident, its per-frame block from
+        // The molecules of no template (small ones, past REPLICA_TEMPLATES templates those of few copies
+        // (REPLICA_MIN_COPIES) and of the fewest copies past so many; all of them while all_rest): no template, a topology of the system with their atoms alone resident, its per-frame block from
         // their own coordinates, drawn once as they are (a template's batches each, md_render's 4095 at most a
         // frame: Bentopy's cell, of 2268 templates). System indices, as the global bonds'.
         Global rest;
@@ -253,7 +249,7 @@ struct MdRenderBridge {
         // drawn exact from them; any other unit as a copy of its template); written per page, as they come in and
         // when the positions change. The pool grows (doubling) and holds what is present alone.
         struct Pages {
-            uint32_t              shift = 6;            // pages of 64 atoms (VIAMD_PAGE_SHIFT)
+            uint32_t              shift = 6;            // pages of 64 atoms (replica_build: PAGE_SHIFT)
             std::vector<uint32_t> slot;           // per page
             std::vector<uint32_t> free;           // the pool's free slots
             std::vector<uint64_t> loaded;         // per slot: the positions (pos_version) it holds, 0 none
@@ -279,7 +275,6 @@ struct MdRenderBridge {
         std::vector<float> xf;                    // column-major 4x4 per molecule, by template
         bool transpose = false, fitted = false;
         float cartoon_scale[3] = {};              // the cartoon being emitted's (mol_rep_params), for its profiles
-        double rmsd_sum = 0; size_t rmsd_n = 0;
         size_t skipped = 0;                       // molecules of no template (not drawn)
         size_t cut = 0;                           // molecules cut into units (by their strands)
     } rep;
@@ -476,15 +471,11 @@ static void tmpl_free(MdRenderBridge* b, MdRenderBridge::Replica::Tmpl& t) {
 }
 
 static void free_system(MdRenderBridge* b) {
-    if (b->has_topo) md_gpu_free(b->stream, b->topo.base);
-    if (b->dynamic)   md_gpu_free(b->stream, b->dynamic);
-    if (b->marks) md_gpu_free(b->stream, b->marks);
     if (b->marks_pager) md_render_pager_destroy(b->marks_pager, b->stream);
     b->marks_pager = nullptr; b->marks_paged = {};
     md_bitset_free(&b->marks_sel, md_get_heap_allocator());
     md_bitset_free(&b->marks_hl, md_get_heap_allocator());
     b->marks_whole = false;
-    if (b->secondary) md_gpu_free(b->stream, b->secondary);
     if (b->bonds_block) md_gpu_free(b->stream, b->bonds_block);
     b->bonds_block = 0;
     b->bonds_cap = 0;
@@ -508,34 +499,15 @@ static void free_system(MdRenderBridge* b) {
     if (b->rep.xf_prev_gpu) md_gpu_free(b->stream, b->rep.xf_prev_gpu);
     b->rep = MdRenderBridge::Replica{};
     b->has_topo = false;
-    b->topo = {};
-    b->dynamic = b->marks = b->secondary = 0;
-    b->dynamic_bytes = 0;
-    b->secondary_count = 0;
+    b->topology_version = 0;
+    b->topo_bytes = b->dynamic_bytes = 0;
     b->secondary_hash = 0;
     b->atom_count = 0;
     b->updated = false;
-    b->regroup_frame = -1;
 }
 
 static size_t bitset_words32(uint32_t count) { return ((size_t)count + 63) / 64 * 2; }
 
-// A set over [0, count) as words of 32 bits: those of 64 in the order they are stored
-static void dense_words(uint64_t* out, uint32_t count, md_bitset_t set) {
-    const size_t n = ((size_t)count + 63) / 64;
-    for (size_t k = 0; k < n; ++k) out[k] = md_bitset_word(set, (uint32_t)(k * 64));
-}
-
-static void upload_set(MdRenderBridge* b, md_gpu_addr_t dst, uint32_t count, md_bitset_t set, md_allocator_i* alloc) {
-    const size_t n = ((size_t)count + 63) / 64;
-    md_temp_scope_t temp = md_temp_begin_in(alloc);
-    uint64_t* words = (uint64_t*)md_vm_arena_push(alloc, n * sizeof(uint64_t));
-    dense_words(words, count, set);
-    md_gpu_upload(b->stream, dst, words, n * sizeof(uint64_t));
-    md_temp_end(temp);
-}
-
-// The topology of the system shown, made again when it changed
 // A unit whole: its atoms at their images nearest its first, into out (the data's may be split across the cell, as
 // GROMACS writes them: a template, a fit of such would be of nothing, a water 133 A across). Without a periodic cell as
 // they are. True: one moved
@@ -553,8 +525,6 @@ static bool unit_whole(md_float3_t* out, const md_float3_t* xyz, uint32_t base, 
     return moved;
 }
 
-// PROTOTYPE (VIAMD_REPLICA): the templates, each the first molecule of its type as a system of its own, inferred
-// from its coordinates, planned and written; the molecules of each type, by their first atom
 // The system's protein backbone segment of an atom's residue, -1 for none (the segments in the order of their residues)
 static int32_t system_segment_of(const md_system_t* sys, uint32_t atom) {
     const md_residue_idx_t r = md_system_residue_find_by_atom_idx(sys, atom);
@@ -565,7 +535,7 @@ static int32_t system_segment_of(const md_system_t* sys, uint32_t atom) {
     return lo < bb.segment.count && bb.segment.res_idx[lo] == r ? (int32_t)lo : -1;
 }
 
-// PROTOTYPE: a system of its own of the molecule at T.base[0] (T.atoms of them), inferred from its coordinates,
+// A system of its own of the molecule at T.base[0] (T.atoms of them), inferred from its coordinates,
 // planned and written; its per-frame block, its attribute offsets (T.base) and its segments' map to the system's
 static bool tmpl_make(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, MdRenderBridge::Replica::Tmpl& T, md_temp_scope_t temp) {
     std::vector<int32_t> atoms(T.atoms);
@@ -598,9 +568,19 @@ static bool tmpl_make(MdRenderBridge* b, const md_system_t* sys, const md_system
     return true;
 }
 
-static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, bool traj, md_temp_scope_t temp) {
+// The templates kept (past them the fewest copies' molecules the rest's), the copies a template has at least once past
+// that many, a molecule's atoms at least to be one's, the atoms drawn as themselves at most (the residents'), a page's
+// atoms (the positions' pages) as a shift
+static constexpr size_t   REPLICA_TEMPLATES  = 320;
+static constexpr size_t   REPLICA_MIN_COPIES = 4;
+static constexpr uint32_t REPLICA_SMALL      = 64;
+static constexpr uint64_t RESIDENT_ATOMS     = 250000;
+static constexpr uint32_t PAGE_SHIFT         = 6;
+
+static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_system_state_t* st, bool traj, bool all_rest, md_temp_scope_t temp) {
     MdRenderBridge::Replica& R = b->rep;
     R.traj = traj;
+    R.all_rest = all_rest;
     // The units replicated: the molecules, each cut where a bond joins two polymer strands (a disulfide between
     // chains, a user's bond); the bonds cut are global. A unit is a run of atoms (the attribute offsets), else its
     // molecule is kept whole. Units of the same atoms (particle types) and bonds within are one template.
@@ -715,25 +695,21 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
     // The templates of few copies, and past so many the fewest: their molecules the rest's (no template)
     std::vector<std::pair<uint32_t, uint32_t>> rest_units;
     {
-        const char* mn = getenv("VIAMD_REPLICA_MIN");
-        const char* mt = getenv("VIAMD_REPLICA_TEMPLATES");
         // only past so many templates: the rest's plan is of the system's size (its bonds explicit, a dozen
         // arrays per atom of the system: 7 GB of the mitochondrion's 121M atoms for a molecule of 8), as the global
-        // bonds' is; the few copies of a template then the rest's too (VIAMD_REPLICA_MIN, 4)
-        const size_t max_tmpl   = mt ? (size_t)atoll(mt) : 320;
-        const size_t min_copies = R.t.size() <= max_tmpl ? 0 : mn ? (size_t)atoll(mn) : 4;
+        // bonds' is; the few copies of a template then the rest's too (REPLICA_MIN_COPIES)
+        const size_t max_tmpl   = all_rest ? 0 : REPLICA_TEMPLATES;
+        const size_t min_copies = R.t.size() <= max_tmpl ? 0 : REPLICA_MIN_COPIES;
         std::vector<uint32_t> order(R.t.size());
         for (uint32_t t = 0; t < order.size(); ++t) order[t] = t;
         std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return R.t[x].base.size() > R.t[y].base.size(); });
         std::vector<uint8_t> keep(R.t.size(), 0);
         size_t kept = 0;
-        const char* ms = getenv("VIAMD_REPLICA_SMALL");
-        // The small molecules (under VIAMD_REPLICA_SMALL atoms, 64) no templates but the rest's, drawn exactly as
+        // The small molecules (under REPLICA_SMALL atoms) no templates but the rest's, drawn exactly as
         // md_render_mol draws them (regrouped into grid cells, their points packed in their blocks' boxes): a copy's
         // transform, fit and state cost more than its coordinates (a water's 72 bytes against 13), and a resident of
         // one a block, pages and an update of its own
-        const uint32_t small = ms ? (uint32_t)atoi(ms) : 64u;
-        for (uint32_t t : order) if (R.t[t].base.size() >= min_copies && kept < max_tmpl && R.t[t].atoms >= small) { keep[t] = 1; kept++; }
+        for (uint32_t t : order) if (R.t[t].base.size() >= min_copies && kept < max_tmpl && R.t[t].atoms >= REPLICA_SMALL) { keep[t] = 1; kept++; }
         std::vector<MdRenderBridge::Replica::Tmpl> kt;
         size_t rest_atoms = 0;
         for (uint32_t t = 0; t < R.t.size(); ++t) {
@@ -741,7 +717,7 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
             for (uint32_t lo : R.t[t].base) rest_units.push_back({lo, R.t[t].atoms});
             rest_atoms += (size_t)R.t[t].base.size() * R.t[t].atoms;
         }
-        fprintf(stderr, "replica: %zu templates kept, %zu as the rest (%zu molecules, %zu atoms)\n", kt.size(), R.t.size() - kt.size(), rest_units.size(), rest_atoms);
+        MD_LOG_DEBUG("replica: %zu templates kept, %zu as the rest (%zu molecules, %zu atoms)", kt.size(), R.t.size() - kt.size(), rest_units.size(), rest_atoms);
         R.t.swap(kt);
     }
     // each template's molecules in an order near in space (a Morton curve through their first atoms): md_render
@@ -764,9 +740,8 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
     R.xf.assign((size_t)first * 16, 0.0f);
     R.center.assign(first, md_float3_t{0, 0, 0});
     for (auto& T : R.t) { T.resident.assign(T.base.size(), 0); T.mark.assign(T.base.size(), 0); }
-    const char* budget = getenv("VIAMD_RESIDENT_ATOMS");
-    R.atom_budget = budget ? (uint64_t)atoll(budget) : 250000;
-    if (const char* ps = getenv("VIAMD_PAGE_SHIFT")) R.pg.shift = (uint32_t)MD_CLAMP(atoi(ps), 6, 20);
+    R.atom_budget = RESIDENT_ATOMS;
+    R.pg.shift = PAGE_SHIFT;
     R.pg.slot.assign(((sys->atom.count) >> R.pg.shift) + 1, UINT32_MAX);
     R.pg.table = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, R.pg.slot.size() * 4).gpu;
     if (!R.pg.table) return false;
@@ -809,9 +784,9 @@ static bool replica_build(MdRenderBridge* b, const md_system_t* sys, const md_sy
         md_gpu_upload(b->stream, Q.table, Q.slot.data(), Q.slot.size() * 4);
     }
     b->topo_bytes = topo_bytes;
-    fprintf(stderr, "replica: %zu templates, %u units (%zu molecules cut by strands, %zu of none), topologies %.1f MB, per-frame blocks %.1f MB\n",
-            R.t.size(), first, R.cut, R.skipped, topo_bytes / 1048576.0, dyn_bytes / 1048576.0);
-    R.on = true;
+    b->dynamic_bytes = dyn_bytes;
+    MD_LOG_DEBUG("replica: %zu templates, %u units (%zu molecules cut by strands, %zu of none), topologies %.1f MB, per-frame blocks %.1f MB",
+                 R.t.size(), first, R.cut, R.skipped, topo_bytes / 1048576.0, dyn_bytes / 1048576.0);
     return true;
 }
 
@@ -904,11 +879,10 @@ static bool global_build(MdRenderBridge* b, const md_system_t* sys, md_temp_scop
     return true;
 }
 
-// PROTOTYPE: each molecule's rigid transform, its template fitted onto it (both whole: unit_whole); the template's
+// Each molecule's rigid transform, its template fitted onto it (both whole: unit_whole); the template's
 // own molecule the identity, exactly
 static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz, const md_unitcell_t* cell) {
     MdRenderBridge::Replica& R = b->rep;
-    R.rmsd_sum = 0; R.rmsd_n = 0;
     std::vector<md_float3_t> tw, iw;
     for (auto& T : R.t) {
         const uint32_t na = T.atoms;
@@ -953,7 +927,6 @@ static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz, const md_unit
                 R.fitted = true;
             }
             if (R.transpose) M = md_float3x3_transpose(M);
-            if ((k & 63) == 1) { R.rmsd_sum += rmsd(M); R.rmsd_n++; }
             float* o = &R.xf[(size_t)(T.first + k) * 16];       // x' = M (x - c0) + c1
             for (int c = 0; c < 3; ++c) { o[c * 4 + 0] = M.elem[c][0]; o[c * 4 + 1] = M.elem[c][1]; o[c * 4 + 2] = M.elem[c][2]; o[c * 4 + 3] = 0.0f; }
             const md_float3_t mc = md_float3x3_mul_float3(M, c0);
@@ -962,77 +935,55 @@ static void replica_fit(MdRenderBridge* b, const md_float3_t* xyz, const md_unit
     }
 }
 
+// Whether the system wants all of it the rest's (Replica::all_rest): the frame's bonds tracked (md_render_mol's bonds
+// over the system's topology, its indices), or a representation of pairs of atoms (md_render_mol_points_of, the same)
+static bool needs_rest(const ApplicationState* state) {
+    if (state->operations.bond_tracking.enabled) return true;
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        const Representation& rep = state->representation.reps[i];
+        if (rep.type == RepresentationType::Bonds && !rep.sphere_fallback && rep.enabled) return true;
+    }
+    return false;
+}
+
 static bool ensure_system(MdRenderBridge* b, ApplicationState* state) {
     const md_system_t& sys = state->mold.sys;
     const uint32_t n = (uint32_t)sys.atom.count;
     const bool traj = run_num_frames(state) > 1;
-    if (b->has_topo && b->atom_count == n && b->topo.topology_version == sys.topology_version && (!b->rep.on || b->rep.traj == traj)) return true;
+    const bool all_rest = needs_rest(state);
+    if (b->has_topo && b->atom_count == n && b->topology_version == sys.topology_version && b->rep.traj == traj && b->rep.all_rest == all_rest) return true;
     free_system(b);
     if (n == 0) return false;
 
-    md_allocator_i* alloc = state->allocator.frame;
-    md_temp_scope_t temp = md_temp_begin_in(alloc);
-    md_render_mol_plan_t plan = {};
-    if (getenv("VIAMD_REPLICA")) {
-        // the templates alone: no topology of the system
-        const bool ok = replica_build(b, &sys, &state->mold.state, traj, temp);
-        md_temp_end(temp);
-        if (!ok) {
-            set_status(b, "replica: the templates could not be made%s");
-            free_system(b);
-            return false;
-        }
-        b->has_topo = true;
-        b->atom_count = n;
-        b->topo.topology_version = sys.topology_version;
-        b->topo.atom_count = n;
-        b->marks = 0;       // in pages (take_up)
-        b->pending |= MolBit_DirtyPosition | MolBit_DirtyFlags | MolBit_DirtyBonds | MolBit_ResetBackboneHistory;
-        flag_all_representations_as_dirty(state);
-        return true;
-    }
-    bool ok = md_render_mol_plan(&plan, &sys, nullptr, temp);
-    if (ok) {
-        const md_gpu_addr_t base = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, plan.size).gpu;
-        b->topo_bytes = plan.size;
-        ok = base && md_render_mol_write(b->stream, &b->topo, &plan, base, b->content);
-        if (!ok && base) md_gpu_free(b->stream, base);
-    }
+    md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
+    const bool ok = replica_build(b, &sys, &state->mold.state, traj, all_rest, temp);
     md_temp_end(temp);
     if (!ok) {
-        set_status(b, "md_render_mol could not plan the system (see the log)%s");
-        return false;
-    }
-    b->has_topo  = true;
-    b->atom_count = n;
-    // Without the velocities' part until something moves (take_up): a still system has none to hold
-    b->dynamic   = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->topo.dynamic_size).gpu;
-    b->dynamic_bytes = b->dynamic ? b->topo.dynamic_size : 0;
-    b->marks     = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, n).gpu;
-    if (!b->dynamic || !b->marks) {
-        set_status(b, "Out of GPU memory for the system%s");
+        set_status(b, "md_render could not make the system's topologies (see the log)%s");
         free_system(b);
         return false;
     }
-    md_gpu_memset(b->stream, b->marks, 0, n);
-    // All of it, then
+    b->has_topo = true;
+    b->atom_count = n;
+    b->topology_version = sys.topology_version;
+    // All of it, then; the representations' arrays are of the atoms: given again for the new system
     b->pending |= MolBit_DirtyPosition | MolBit_DirtyFlags | MolBit_DirtyBonds | MolBit_ResetBackboneHistory;
-    // The representations' arrays are of the atoms: given again for the new system
     flag_all_representations_as_dirty(state);
     return true;
 }
 
+// The atoms' marks and the cell, for the updates and emit. The positions only for an update, which reads them from
+// temp memory (take_up); its velocities its own (Replica::moving); the frame's bonds the rest's alone (rest_bonds)
 static md_render_mol_atoms_t atoms_of(const MdRenderBridge* b, const ApplicationState* state) {
     md_render_mol_atoms_t a = {};
-    // The positions only for the update, which reads them from temp memory (take_up); emit takes none
-    a.marks     = b->rep.on ? b->marks_paged : md_render_paged_t{ b->marks, 0, 0, 0 };     // replicas: none if no page has any
+    a.marks = b->marks_paged;       // (none if no page has any)
     md_render_mol_frame_cell(a.cell, &state->mold.state.unitcell);
-    // The velocities: the displacement since the last update at the minimum image, per update (time counts them),
-    // so that what moved across the cell moves by what is left of it rather than streaking over the system. None
-    // (at rest) while the per-frame block has no room for them: nothing has moved
-    a.velocity_dt = !b->rep.on && b->dynamic_bytes >= b->topo.dynamic_size_velocity ? 1.0f : 0.0f;   // replicas: each update its own (Replica::moving)
-    a.bonds = b->frame_bonds && !b->rep.on ? &b->bonds : nullptr;     // replicas: the system's bonds, no frame's
     return a;
+}
+
+// The frame's bonds, of the rest's topology (the system all of it there: Replica::all_rest), while they are drawn
+static const md_render_mol_bonds_t* rest_bonds(const MdRenderBridge* b) {
+    return b->frame_bonds && b->rep.all_rest ? &b->bonds : nullptr;
 }
 
 // The bonds of the frame shown while they are tracked (bond_tracking_delta, bond_tracking_chem), as md_gl gets them
@@ -1045,8 +996,8 @@ static void update_frame_bonds(MdRenderBridge* b, ApplicationState* state) {
     const md_chem_delta_t* chem = bond_tracking_chem(state);
     b->frame_bonds = false;
     b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-    // PROTOTYPE replicas: none (their indices the system's, not a template's; a detail past what replicas show)
-    if (b->rep.on || !delta || (delta->num_formed == 0 && md_bitset_empty(delta->broken))) return;
+    // (of the rest's topology, the system all of it there while they are tracked: needs_rest)
+    if (!b->rep.all_rest || !b->rep.rest.topo.base || !delta || (delta->num_formed == 0 && md_bitset_empty(delta->broken))) return;
     md_allocator_i* alloc = state->allocator.frame;
     md_temp_scope_t temp = md_temp_begin_in(alloc);
     md_render_mol_bonds_plan_t plan;
@@ -1056,14 +1007,13 @@ static void update_frame_bonds(MdRenderBridge* b, ApplicationState* state) {
             b->bonds_cap = b->bonds_block ? plan.size : 0;
         }
         b->frame_bonds = b->bonds_block && md_render_mol_bonds_write(b->stream, &b->bonds, &plan, b->bonds_block, b->content) &&
-                         (!b->topo.base || md_render_mol_bonds_points(b->mol, b->stream, &b->topo, &b->bonds));   // drawn as points (the updates keep them)
+                         md_render_mol_bonds_points(b->mol, b->stream, &b->rep.rest.topo, &b->bonds);   // drawn as points (the updates keep them)
     }
     md_temp_end(temp);
 }
 
-// What changed since the scene was last made: positions, the marks, the bonds of the frame
-// PROTOTYPE: the molecules drawn as themselves: the view's choice (the consumer's: md_render_view_residents, the
-// largest it saw on screen within the atom budget, VIAMD_RESIDENT_ATOMS; those already resident favoured by 1.25),
+// The molecules drawn as themselves: the view's choice (the consumer's: md_render_view_residents, the largest it saw
+// on screen within the atom budget, RESIDENT_ATOMS; those already resident favoured by 1.25),
 // supplied by this (the supplier's): their blocks and pages, each updated from its positions when they or it are new;
 // the copies' transforms and sets where they changed
 static constexpr uint32_t RESIDENT_MAKE = 1024;        // new residents a frame at most (the supplier's rate)
@@ -1071,7 +1021,6 @@ static constexpr uint32_t RESIDENT_KEEP = 30;          // frames a resident stay
 static bool draws(const ApplicationState& state, const Representation& rep);
 static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
     MdRenderBridge::Replica& R = b->rep;
-    if (!R.on) return;
     // The residents: the view's choice (md_render_view_residents: the consumer's, of what it drew, the largest on
     // screen within the budget), supplied as it asks, a frame or two late: at most RESIDENT_MAKE new a frame (their
     // blocks and pages written; the rest asked again next frame). None asked anew: as they are
@@ -1146,7 +1095,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         changed = true;
     }
     if (made) {
-        if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %u made resident in %.1f ms\n", made, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_make).count());
+        MD_LOG_DEBUG("replica: %u made resident in %.1f ms", made, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_make).count());
     }
     // The pages: out those no resident needs, in those needed (the pool grown, doubling, if it is full), each
     // written from the positions as it comes in and when they change
@@ -1209,7 +1158,6 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         PG.table_dirty = false;
     }
     PG.present = present;
-    if (uploaded && getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %u pages written (%zu present, pool %u slots, %.1f MB)\n", uploaded, present, PG.cap, (double)PG.cap * page * 12 / 1048576.0);
     // Each resident from its pages, at rest (as the templates)
     bool updated = false;
     for (auto& r : R.res) {
@@ -1288,8 +1236,23 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
             a.position   = pos.gpu;
             a.page_table = G.table;
             a.page_shift = G.shift;
-            const md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_BACKBONE | (moved ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
-            if (md_render_mol_update(b->mol, b->stream, &G.topo, G.dynamic, &a, flags, b->content)) G.drawn = R.pos_version + 1;
+            md_render_mol_update_flags_t flags = moved ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY;
+            if (Gp == &R.rest) {
+                // the rest as the system's own update: its small molecules regrouped on a new frame of the
+                // trajectory, not between frames; its backbones' history reset on a jump; the frame's bonds kept
+                const int64_t frame = md_state_has_frame(&st) ? (int64_t)md_state_frame_nearest(&st) : 0;
+                if (frame != R.rest_frame || G.drawn == 0) flags |= MD_RENDER_MOL_UPDATE_REGROUP;
+                if (R.rest_reset_backbone) flags |= MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
+                a.bonds = rest_bonds(b);
+                if (md_render_mol_update(b->mol, b->stream, &G.topo, G.dynamic, &a, flags, b->content)) {
+                    G.drawn = R.pos_version + 1;
+                    R.rest_frame = frame;
+                    R.rest_reset_backbone = false;
+                }
+            } else {
+                flags |= MD_RENDER_MOL_UPDATE_REGROUP | MD_RENDER_MOL_UPDATE_RESET_BACKBONE;      // (sticks alone)
+                if (md_render_mol_update(b->mol, b->stream, &G.topo, G.dynamic, &a, flags, b->content)) G.drawn = R.pos_version + 1;
+            }
         }
         md_gpu_temp_end(temp);
     }
@@ -1354,7 +1317,7 @@ static void replica_residency(MdRenderBridge* b, ApplicationState* state) {
         }
     }
     if (all) b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-    if (changed && getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: %zu resident units, %llu atoms, %llu pages\n", R.res.size(), (unsigned long long)atoms, (unsigned long long)pages);
+    if (changed) MD_LOG_DEBUG("replica: %zu resident units, %llu atoms, %llu pages", R.res.size(), (unsigned long long)atoms, (unsigned long long)pages);
 }
 
 // The marks of atoms [first, first + n) (first a multiple of 64) as md_render_marks_write and md_render_marks_tag
@@ -1421,8 +1384,8 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
     if (dirty & MolBit_DirtyBonds) update_frame_bonds(b, state);
     const uint32_t marks_shift = MD_MAX(b->rep.pg.shift, 6u);
     const auto t_marks = std::chrono::steady_clock::now();
-    if ((dirty & MolBit_DirtyFlags) && b->rep.on && marks_pages_update(b, state, marks_shift)) {
-        if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: marks pages, %u written, %.2f ms\n", md_render_pager_stats(b->marks_pager).written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_marks).count());
+    if ((dirty & MolBit_DirtyFlags) && marks_pages_update(b, state, marks_shift)) {
+        MD_LOG_DEBUG("replica: marks pages, %u written, %.2f ms", md_render_pager_stats(b->marks_pager).written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_marks).count());
         b->content[MD_RENDER_CONTENT_STATE] += 1;
     } else if (dirty & MolBit_DirtyFlags) {
         // The selection and the highlight, and the group of the highlight each atom is in (of the last group it is in,
@@ -1435,7 +1398,7 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
         for (size_t g = 0; g < groups.count; ++g) {
             md_render_marks_tag(marks, b->atom_count, groups.sets[g], (uint32_t)(g % HIGHLIGHT_GROUP_COLORS));
         }
-        if (b->rep.on) {      // in pages: those of no marks one slot
+        {     // in pages: those of no marks one slot
             const uint8_t none = 0;
             if (!b->marks_pager) b->marks_pager = md_render_pager_create(nullptr);
             const auto t0 = std::chrono::steady_clock::now();
@@ -1443,9 +1406,7 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
             md_bitset_assign(&b->marks_sel, md_bitmask_view(&state->selection.selection_mask), md_get_heap_allocator());
             md_bitset_assign(&b->marks_hl, md_bitmask_view(&state->selection.highlight_mask), md_get_heap_allocator());
             b->marks_groups = state->selection.highlight_groups.key ^ ((uint64_t)groups.count << 48);
-            if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(b->marks_pager); fprintf(stderr, "replica: marks in %u slots of %u pages, %u written, %.2f ms\n", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
-        } else {
-            md_gpu_upload(b->stream, b->marks, marks, b->atom_count);
+            { const md_render_pager_stats_t ps = md_render_pager_stats(b->marks_pager); MD_LOG_DEBUG("replica: marks in %u slots of %u pages, %u written, %.2f ms", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
         }
         md_temp_end(temp);
         b->content[MD_RENDER_CONTENT_STATE] += 1;
@@ -1458,75 +1419,31 @@ static bool take_up(MdRenderBridge* b, ApplicationState* state) {
             set_status(b, "md_render: the positions are not of the system's atoms%s");
             return false;
         }
-        if (b->rep.on) {
-            // PROTOTYPE: the molecules' fits, and each template from its own molecule's positions; at rest (the
-            // motion is the transforms')
-            replica_fit(b, (const md_float3_t*)st.xyz, &st.unitcell);
-            if (getenv("VIAMD_MEM_REPORT")) fprintf(stderr, "replica: mean rmsd of the fits %.3f (%zu sampled)\n", b->rep.rmsd_n ? b->rep.rmsd_sum / b->rep.rmsd_n : 0.0, b->rep.rmsd_n);
-            // a motion (new positions after others, not a jump: a seek, another trajectory) the velocities derived,
-            // as the exact path's; else at rest
-            b->rep.moving = b->rep.traj && b->updated && (dirty & MolBit_DirtyPosition) && !(dirty & (MolBit_ClearVelocity | MolBit_ResetBackboneHistory));
-            md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | (b->rep.moving ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
-            if (dirty & MolBit_ResetBackboneHistory) flags |= MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
-            for (auto& T : b->rep.t) {
-                const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
-                const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)T.atoms * 12);
-                if (!pos.gpu || !pos.cpu) { md_gpu_temp_end(temp); return false; }
-                unit_whole((md_float3_t*)pos.cpu, (const md_float3_t*)st.xyz, T.base[0], T.atoms, &st.unitcell);     // (as its fits)
-                md_render_mol_atoms_t atoms = atoms_of(b, state);
-                atoms.velocity_dt = b->rep.moving ? 1.0f : 0.0f;
-                atoms.position = pos.gpu;
-                const bool ok = md_render_mol_update(b->mol, b->stream, &T.topo, T.dynamic, &atoms, flags, b->content);
-                md_gpu_temp_end(temp);
-                if (!ok) { set_status(b, "replica: a template's update failed%s"); return false; }
-            }
-            b->rep.pos_version++;
-            b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-            b->updated = true;
-            b->time += 1.0;
-            return true;
-        }
-        const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
-        const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)b->atom_count * 12);
-        if (!pos.gpu || !pos.cpu) {
-            md_gpu_temp_end(temp);
-            set_status(b, "md_render could not allocate the positions' upload%s");
-            return false;
-        }
-        md_memcpy(pos.cpu, st.xyz, (size_t)b->atom_count * 12);
-        b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-        md_render_mol_update_flags_t flags = 0;
-        // The small molecules regrouped on a new frame of the trajectory, not between frames
-        const int64_t frame = md_state_has_frame(&state->mold.state) ? (int64_t)md_state_frame_nearest(&state->mold.state) : 0;
-        if (frame != b->regroup_frame || !b->updated) {
-            flags |= MD_RENDER_MOL_UPDATE_REGROUP;
-            b->regroup_frame = frame;
-        }
+        // The molecules' fits, and each template from its own molecule's positions (the residents' and the rest's
+        // after the residency: replica_residency)
+        replica_fit(b, (const md_float3_t*)st.xyz, &st.unitcell);
+        // a motion (new positions after others, not a jump: a seek, another trajectory) the velocities derived; else
+        // at rest
+        b->rep.moving = b->rep.traj && b->updated && (dirty & MolBit_DirtyPosition) && !(dirty & (MolBit_ClearVelocity | MolBit_ResetBackboneHistory));
+        md_render_mol_update_flags_t flags = MD_RENDER_MOL_UPDATE_REGROUP | (b->rep.moving ? 0 : MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
         if (dirty & MolBit_ResetBackboneHistory) flags |= MD_RENDER_MOL_UPDATE_RESET_BACKBONE;
-        // A jump (a seek, another trajectory) is not a motion: at rest
-        if (dirty & (MolBit_ClearVelocity | MolBit_ResetBackboneHistory)) flags |= MD_RENDER_MOL_UPDATE_RESET_VELOCITY;
-        // The first motion (new positions, not a jump): the per-frame block grown by the velocities' part, at its end.
-        // The copy of the last update (its points, its stamp) comes along, so this update's velocities are its motion
-        const bool moves = b->updated && (dirty & MolBit_DirtyPosition) && !(flags & MD_RENDER_MOL_UPDATE_RESET_VELOCITY);
-        if (moves && b->dynamic_bytes < b->topo.dynamic_size_velocity) {
-            const md_gpu_addr_t grown = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, b->topo.dynamic_size_velocity).gpu;
-            if (!grown || !md_gpu_copy(b->stream, grown, b->dynamic, b->topo.dynamic_size)) {
-                if (grown) md_gpu_free(b->stream, grown);
-                set_status(b, "md_render could not grow the per-frame block for the velocities%s");
-                return false;
-            }
-            md_gpu_free(b->stream, b->dynamic);
-            b->dynamic = grown;
-            b->dynamic_bytes = b->topo.dynamic_size_velocity;
+        for (auto& T : b->rep.t) {
+            const md_gpu_temp_t temp = md_gpu_temp_begin(b->stream);
+            const md_gpu_mem_t  pos  = md_gpu_temp_alloc(temp, MD_GPU_MEM_HOST_WRITE, (size_t)T.atoms * 12);
+            if (!pos.gpu || !pos.cpu) { md_gpu_temp_end(temp); return false; }
+            unit_whole((md_float3_t*)pos.cpu, (const md_float3_t*)st.xyz, T.base[0], T.atoms, &st.unitcell);     // (as its fits)
+            md_render_mol_atoms_t atoms = atoms_of(b, state);
+            atoms.velocity_dt = b->rep.moving ? 1.0f : 0.0f;
+            atoms.position = pos.gpu;
+            const bool ok = md_render_mol_update(b->mol, b->stream, &T.topo, T.dynamic, &atoms, flags, b->content);
+            md_gpu_temp_end(temp);
+            if (!ok) { set_status(b, "md_render_mol could not update a template's positions (see the log)%s"); return false; }
         }
-        md_render_mol_atoms_t atoms = atoms_of(b, state);
-        atoms.position = pos.gpu;
-        const bool ok = md_render_mol_update(b->mol, b->stream, &b->topo, b->dynamic, &atoms, flags, b->content);
-        md_gpu_temp_end(temp);
-        if (!ok) {
-            set_status(b, "md_render_mol could not update the positions (see the log)%s");
-            return false;
-        }
+        // The rest's next update, as md_render_mol's flags: its small molecules regrouped on a new frame of the
+        // trajectory, not between frames; its backbones' history reset on a jump
+        if (dirty & MolBit_ResetBackboneHistory) b->rep.rest_reset_backbone = true;
+        b->rep.pos_version++;
+        b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
         b->updated = true;
         b->time += 1.0;
     }
@@ -1540,8 +1457,8 @@ static uint64_t update_secondary(MdRenderBridge* b, ApplicationState* state) {
     const md_secondary_structure_t* ss = count ? displayed_secondary_structure(state) : nullptr;
     if (!ss) return 0;
     const uint64_t hash = md_hash64(ss, count * sizeof(md_secondary_structure_t), 1) | 1;
-    if (b->rep.on) {
-        // PROTOTYPE: each template's, of its own molecule
+    {
+        // each template's, of its own molecule
         if (hash == b->secondary_hash) return hash;
         std::vector<int32_t> h;
         std::vector<MdRenderBridge::Replica::Tmpl*> all;
@@ -1570,17 +1487,6 @@ static uint64_t update_secondary(MdRenderBridge* b, ApplicationState* state) {
         b->secondary_hash = hash;
         return hash;
     }
-    if (count != b->secondary_count) {
-        b->secondary = realloc_gpu(b, b->secondary, count * sizeof(int32_t));
-        b->secondary_count = count;
-        b->secondary_hash = 0;
-    }
-    if (hash != b->secondary_hash && b->secondary) {
-        static_assert(sizeof(md_secondary_structure_t) == sizeof(int32_t), "an int32 per segment");
-        md_gpu_upload(b->stream, b->secondary, ss, count * sizeof(int32_t));
-        b->secondary_hash = hash;
-    }
-    return b->secondary ? hash : 0;
 }
 
 // ---- The representations -----------------------------------------------------------------------------------------
@@ -1615,7 +1521,7 @@ static bool draws(const ApplicationState& state, const Representation& rep) {
     if (rep.type == RepresentationType::DipoleMoment || rep.type == RepresentationType::SimulationBox) return shape_shown(state, rep);
     if (!type_drawn(rep.type) || !rep.type_is_valid || !representation_shown(state, rep)) return false;
     const BridgeRep* r = find_rep(state.md_render_bridge, rep.node.id);
-    return r && (r->color || r->cpg) && (r->visible || r->vpg) && r->atom_count == state.md_render_bridge->atom_count;
+    return r && r->cpg && r->vpg && r->atom_count == state.md_render_bridge->atom_count;
 }
 
 static BridgeRep* find_or_add_rep(MdRenderBridge* b, uint32_t id, md_allocator_i* alloc) {
@@ -1643,26 +1549,19 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
     if (!b->has_topo || count != b->atom_count || !colors) return;
     BridgeRep* r = find_or_add_rep(b, rep.node.id, state->allocator.persistent);
     if (r->atom_count != count) {
-        if (!b->rep.on) {
-            r->color   = realloc_gpu(b, r->color, count * sizeof(uint32_t));
-            r->visible = realloc_gpu(b, r->visible, bitset_words32((uint32_t)count) * 4);
-        }
         r->visible_hash = 0;
         r->atom_count = (uint32_t)count;
     }
-    if (!b->rep.on && (!r->color || !r->visible)) return;
-    if (b->rep.on) {      // in pages: pages of the same colours (the molecules of a type, by most modes) one slot
+    {     // in pages: pages of the same colours (the molecules of a type, by most modes) one slot
         if (!r->cpg) r->cpg = md_render_pager_create(nullptr);
         const auto t0 = std::chrono::steady_clock::now();
         md_render_pager_write(r->cpg, b->stream, colors, (uint64_t)count * 4, 32, MD_MAX(b->rep.pg.shift, 5u), nullptr, 0, &r->col);
-        if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(r->cpg); fprintf(stderr, "replica: a representation's colours in %u slots of %u pages (%.1f MB), %u written, %.2f ms\n", ps.slots, ps.pages, (double)ps.slots * (4u << b->rep.pg.shift) / 1e6, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
-    } else {
-        md_gpu_upload(b->stream, r->color, colors, count * sizeof(uint32_t));
+        { const md_render_pager_stats_t ps = md_render_pager_stats(r->cpg); MD_LOG_DEBUG("replica: a representation's colours in %u slots of %u pages (%.1f MB), %u written, %.2f ms", ps.slots, ps.pages, (double)ps.slots * (4u << b->rep.pg.shift) / 1e6, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
     }
     b->content[MD_RENDER_CONTENT_APPEARANCE] += 1;
     // the level of detail's colours again (lod_colors); a template's where its molecules are all coloured alike
     for (uint32_t i = 0; i < r->lod_count; ++i) r->lod[i].alike = false;
-    if (b->rep.on && lod_resize(r, (uint32_t)b->rep.t.size())) {
+    if (lod_resize(r, (uint32_t)b->rep.t.size() + 1)) {
         for (size_t t = 0; t < b->rep.t.size(); ++t) {
             const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t];
             bool alike = !T.base.empty() && T.atoms > 0;
@@ -1670,13 +1569,12 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
                 alike = (size_t)T.base[k] + T.atoms <= count && memcmp(colors + T.base[k], colors + T.base[0], T.atoms * 4u) == 0;
             r->lod[t].alike = alike;
         }
-    } else if (!b->rep.on && lod_resize(r, 1)) {
-        r->lod[0].alike = true;
+        r->lod[b->rep.t.size()].alike = true;      // the rest's: the system's indices, its own colours
     }
     for (uint32_t i = 0; i < r->lod_count; ++i) r->lod[i].dirty = true;
     // What it shows is geometry: rasterised again only when it changed
     const uint64_t hash = md_bitset_hash64(rep.atom_mask, count) | 1;
-    if ((hash != r->visible_hash || r->shown_count != b->rep.t.size()) && b->rep.on) {     // in pages: all shown one slot, all hidden another
+    if (hash != r->visible_hash || r->shown_count != b->rep.t.size()) {     // in pages: all shown one slot, all hidden another
         const auto& tmpls = b->rep.t;
         uint8_t* sh = (uint8_t*)realloc(r->shown, tmpls.size() + 1);
         if (sh) {
@@ -1695,12 +1593,7 @@ void md_render_bridge_rep_colors(ApplicationState* state, const Representation& 
         const auto t0 = std::chrono::steady_clock::now();
         md_render_pager_write_set(r->vpg, b->stream, rep.atom_mask, (uint32_t)count, MD_MAX(b->rep.pg.shift, 5u), &r->vis);
         if (md_render_pager_stats(r->vpg).all_const == 1) r->vis = {};    // all shown: none read
-        if (getenv("VIAMD_MEM_REPORT")) { const md_render_pager_stats_t ps = md_render_pager_stats(r->vpg); fprintf(stderr, "replica: a representation's visibility in %u slots of %u pages, %u written, %.2f ms\n", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
-        r->visible_hash = hash;
-        b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
-    }
-    if (hash != r->visible_hash) {
-        upload_set(b, r->visible, (uint32_t)count, rep.atom_mask, state->allocator.frame);
+        { const md_render_pager_stats_t ps = md_render_pager_stats(r->vpg); MD_LOG_DEBUG("replica: a representation's visibility in %u slots of %u pages, %u written, %.2f ms", ps.slots, ps.pages, ps.written, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
         r->visible_hash = hash;
         b->content[MD_RENDER_CONTENT_GEOMETRY] += 1;
     }
@@ -1757,27 +1650,11 @@ static uint32_t bond_kinds(const Representation& rep) {
     return kinds;
 }
 
-// The profile of a cartoon: of the secondary structure shown and its scales
-static md_gpu_addr_t cartoon_profile(MdRenderBridge* b, md_gpu_addr_t* profile, uint64_t* profile_key, const Representation& rep, uint64_t secondary) {
-    const float scale[3] = {rep.scale.x, rep.scale.z, rep.scale.y};     // coil, helix, sheet
-    uint64_t key = md_hash64(scale, sizeof(scale), secondary) | 1;
-    if (!*profile) {
-        *profile = md_gpu_malloc(b->stream, MD_GPU_MEM_DEVICE, md_render_mol_cartoon_size(&b->topo)).gpu;
-        *profile_key = 0;
-        if (!*profile) return 0;
-    }
-    if (key != *profile_key) {
-        if (!md_render_mol_cartoon_profile(b->mol, b->stream, &b->topo, *profile, secondary ? b->secondary : 0, scale, b->content)) return 0;
-        *profile_key = key;
-    }
-    return *profile;
-}
-
 // A representation of atoms as md_render_mol's: its type, its parameters and its bonds' styles (into styles, which emit
-// reads), its cartoon's profile (in *profile, of *profile_key). False of a type of something else, and of Bonds (the
-// pairs of the main view's: md_render_bridge_rep_pairs). Its key, colours and visibility are the caller's.
+// reads). False of a type of something else, and of Bonds (the pairs of the main view's: md_render_bridge_rep_pairs).
+// Its key, colours and visibility are the caller's; a cartoon's profiles each template's (emit).
 static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t styles[MD_RENDER_MOL_BOND_KIND_COUNT], MdRenderBridge* b,
-                           const Representation& rep, md_gpu_addr_t* profile, uint64_t* profile_key, uint64_t secondary) {
+                           const Representation& rep) {
     mr->color.sharpness = rep.bond_color == BondColorMode::SmoothAtom ? 1.0f - MD_CLAMP(rep.bond_sharpness, 0.0f, 1.0f) : 1.0f;
     mr->chain_gaps = rep.chain_gaps;
     // While the system's bonds are being inferred, every type as spheres (representation_draw_op)
@@ -1813,14 +1690,9 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
     case RepresentationType::Cartoon: {
         mr->type = MD_RENDER_MOL_REP_CARTOON;
         const float w = rep.scale.w > 0.0f ? rep.scale.w : 1.0f;
-        if (b->rep.on) {
-            // PROTOTYPE: each template's (emit)
-            b->rep.cartoon_scale[0] = rep.scale.x; b->rep.cartoon_scale[1] = rep.scale.z; b->rep.cartoon_scale[2] = rep.scale.y;
-            mr->params.cartoon.profile = 0;
-        } else {
-            // without a secondary structure the round tube throughout (profile 0)
-            mr->params.cartoon.profile = secondary ? cartoon_profile(b, profile, profile_key, rep, secondary) : 0;
-        }
+        // the profiles each template's of these scales (emit)
+        b->rep.cartoon_scale[0] = rep.scale.x; b->rep.cartoon_scale[1] = rep.scale.z; b->rep.cartoon_scale[2] = rep.scale.y;
+        mr->params.cartoon.profile = 0;
         mr->params.cartoon.band_radius = MD_MAX(rep.nucleic_band_radius, 0.01f) * w;
         mr->params.cartoon.ring_radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * w;
         mr->params.cartoon.ring_plate  = 0.6f;
@@ -1893,9 +1765,9 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
                  BridgeRep* r = nullptr) {
     md_render_batch_t*& o = *out;
     md_render_mol_rep_t mr = mr_in;
-    if (b->rep.on) {
-        // PROTOTYPE: each template's, drawn once per molecule of its type but the residents, with its atoms'
-        // attributes; then each resident, its template's over its own block, keyed by its molecule (replica_hit)
+    {
+        // each template's, drawn once per molecule of its type but the residents, with its atoms' attributes; then
+        // each resident, its template's over its own block, keyed by its molecule (replica_hit); then the rest
         MdRenderBridge::Replica& R = b->rep;
         auto profile_of = [&](MdRenderBridge::Replica::Tmpl& T) -> md_gpu_addr_t {
             const float* sc = R.cartoon_scale;
@@ -1935,7 +1807,10 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
         const uint32_t interactions = MD_RENDER_MOL_BONDS(MD_BOND_KIND_CONTACT) | MD_RENDER_MOL_BONDS(MD_BOND_KIND_HYDROGEN) |
                                       MD_RENDER_MOL_BONDS(MD_BOND_KIND_IONIC) | MD_RENDER_MOL_BONDS(MD_BOND_KIND_HALOGEN);
         bool any = false;
-        for (uint32_t t = 0; t < R.t.size(); ++t) {
+        // (pairs of atoms the rest's alone: of the system's indices, its points the rest's, the system all of it
+        // there while they are drawn: needs_rest)
+        const bool pairs = mr.type == MD_RENDER_MOL_REP_PAIRS;
+        for (uint32_t t = 0; t < R.t.size() && !pairs; ++t) {
             MdRenderBridge::Replica::Tmpl& T = R.t[t];
             if (T.base.empty() || R.xf_draw.empty()) continue;
             if (r && r->shown_count == R.t.size() && !r->shown[t]) continue;      // hidden whole
@@ -1955,7 +1830,7 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             any = true;
             // and one at least so many across a candidate to be drawn as itself, the view choosing (replica_residency):
             // of one batch of the template's this frame, its first (of the representations', the levels of detail's),
-            // costing its atoms against the budget (VIAMD_RESIDENT_ATOMS: atoms, not each batch's elements again)
+            // costing its atoms against the budget (RESIDENT_ATOMS: atoms, not each batch's elements again)
             if (T.cand_pass != R.pass) {
                 T.cand_pass = R.pass;
                 o[at].resident_px    = REPLICA_RESIDENT_PX;
@@ -1980,7 +1855,7 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
             m.key = (mr.key & ~0xFFFFull) | 0xFFFEull;
             m.transform = nullptr;
             m.transform_count = 0;
-            m.lod_color = 0;
+            m.lod_color = lod_colors(b, r, R.t.size(), R.rest.topo, m, 0);      // (its slot past the templates')
             bool ok = true;
             if (m.type == MD_RENDER_MOL_REP_CARTOON && md_render_mol_cartoon_size(&R.rest.topo)) {
                 m.params.cartoon.profile = 0;
@@ -2006,13 +1881,15 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
                 }
             }
             if (ok) {
+                md_render_mol_atoms_t ra = atoms;
+                ra.bonds = rest_bonds(b);       // (the frame's, while they are tracked)
                 const size_t at = md_array_size(o);
                 uint32_t cap = (uint32_t)(md_array_capacity(o) - at);
                 md_array_resize(o, at + cap, alloc);
-                uint32_t n = md_render_mol_emit(&R.rest.topo, R.rest.dynamic, &atoms, &m, o + at, cap);
+                uint32_t n = md_render_mol_emit(&R.rest.topo, R.rest.dynamic, &ra, &m, o + at, cap);
                 if (n > cap) {
                     md_array_resize(o, at + n, alloc);
-                    n = md_render_mol_emit(&R.rest.topo, R.rest.dynamic, &atoms, &m, o + at, n);
+                    n = md_render_mol_emit(&R.rest.topo, R.rest.dynamic, &ra, &m, o + at, n);
                 }
                 md_array_resize(o, at + n, alloc);
                 any |= n > 0;
@@ -2047,17 +1924,6 @@ static bool emit(MdRenderBridge* b, md_render_batch_t** out, const md_render_mol
         }
         return any;
     }
-    mr.lod_color = lod_colors(b, r, 0, b->topo, mr, 0);
-    const size_t at = md_array_size(o);
-    uint32_t cap = (uint32_t)(md_array_capacity(o) - at);
-    md_array_resize(o, at + cap, alloc);
-    uint32_t n = md_render_mol_emit(&b->topo, b->dynamic, &atoms, &mr, o + at, cap);
-    if (n > cap) {
-        md_array_resize(o, at + n, alloc);
-        n = md_render_mol_emit(&b->topo, b->dynamic, &atoms, &mr, o + at, n);
-    }
-    md_array_resize(o, at + n, alloc);
-    return n > 0;
 }
 
 // md_gl's view as md_render's camera: the same view, the projection's depth reversed (d = (1 - ndc z) / 2, so that
@@ -2966,7 +2832,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
     // Forget the representations that are no more
     for (size_t i = 0; i < md_array_size(b->reps); ++i) b->reps[i].seen = false;
     const md_render_mol_atoms_t atoms = atoms_of(b, state);
-    const uint64_t secondary = update_secondary(b, state);
+    update_secondary(b, state);
     update_parts(b, state);
     md_allocator_i* alloc = state->allocator.persistent;     // the batches' array is kept
 
@@ -2983,13 +2849,16 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
         mr.color.mode = MD_RENDER_COLOR_POINTS;
         // What is not selected, dimmed while something is (to the selection colour's saturation)
         mr.color.desaturate_unmarked = dim;
-        mr.atom_color = b->rep.on ? r->col : md_render_paged_t{ r->color, 0, 0, 0 };
-        mr.visible = b->rep.on ? r->vis : md_render_paged_t{ r->visible, 0, 0, 0 };
+        mr.atom_color = r->col;
+        mr.visible = r->vis;
         if (rep.type == RepresentationType::Bonds && !rep.sphere_fallback) {
             // The pairs its filter picks (md_render_bridge_rep_pairs), as thick as a licorice's sticks of the same scale
             if (pair_count(r->pairs) == 0) continue;
-            // their points, as the last update grouped the copy (cheap: as many as the pairs)
-            if (!b->topo.base || !md_render_mol_points_of(b->mol, b->stream, &b->topo, r->pairs.pairs, r->pairs.points, 2u * pair_count(r->pairs))) continue;
+            // their points, as the last update grouped the copy (cheap: as many as the pairs), of the rest's topology
+            // (the system all of it there while a representation draws pairs: needs_rest)
+            const MdRenderBridge::Replica& R = b->rep;
+            if (!R.all_rest || !R.rest.topo.base ||
+                !md_render_mol_points_of(b->mol, b->stream, &R.rest.topo, r->pairs.pairs, r->pairs.points, 2u * pair_count(r->pairs))) continue;
             mr.type = MD_RENDER_MOL_REP_PAIRS;
             mr.color.sharpness = rep.bond_color == BondColorMode::SmoothAtom ? 1.0f - MD_CLAMP(rep.bond_sharpness, 0.0f, 1.0f) : 1.0f;
             mr.chain_gaps = rep.chain_gaps;
@@ -2999,7 +2868,7 @@ void md_render_bridge_render(ApplicationState* state, const postprocess_pipeline
             mr.pair_offset = r->pairs.offset;
             pair_styles(styles, rep);
             mr.bond_style = styles;
-        } else if (!mol_rep_params(&mr, styles, b, rep, &r->profile, &r->profile_key, secondary)) {
+        } else if (!mol_rep_params(&mr, styles, b, rep)) {
             continue;
         }
         emit_placed(b, state, atoms, mr, rep, alloc, r);
@@ -3415,17 +3284,17 @@ static bool pair_middle(const MdRenderBridge* b, const MdRenderPanels* panels, c
     return t >= 0.25f && t <= 0.75f;
 }
 
-// PROTOTYPE: a replica's hit in the system's indices. Its key's low bits are its template, its instance its molecule:
-// a bond the system's between the two, a segment of
-// the cartoon the system's of the same CA, a gap's residue that of its atom. A ring, a nucleotide's part and a pair
-// (frame bonds; none drawn of replicas) as their atom. False: of no replica
+// A replica's hit in the system's indices. Its key's low bits are its template, its instance its molecule: a bond the
+// system's between the two, a segment of the cartoon the system's of the same CA, a gap's residue that of its atom. A
+// ring, a nucleotide's part and a pair as their atom. The rest's (and the frame's bonds, its) the system's already.
+// False: of no replica
 static bool replica_hit(const MdRenderBridge* b, const md_system_t& sys, md_render_mol_hit_t* mh) {
     const uint32_t t = (uint32_t)(mh->rep_key & 0xFFFF);
-    if (b->rep.on && t == 0xFFFE) {     // the rest's: the system's indices already
+    if (t == 0xFFFE) {     // the rest's: the system's indices already
         mh->rep_key &= ~0xFFFFull;
         return true;
     }
-    if (!b->rep.on || t == 0 || t > b->rep.t.size()) return false;
+    if (t == 0 || t > b->rep.t.size()) return false;
     // the instance is a molecule (a copy or a resident alike) in a copy of the scene (md_render's copies: instance
     // copy * molecules + molecule), its indices the template's
     const MdRenderBridge::Replica::Tmpl& T = b->rep.t[t - 1];
@@ -3622,13 +3491,11 @@ struct MdRenderPanels {
     uint32_t  atlas_w = 0, atlas_h = 0;
     bool      has_image = false;
     // The molecule: its sets of colours, and of each representation which atoms it shows (of its set's, and of its own),
-    // its transform; what they were made of. The cartoons' profiles, by what they are of, kept while drawn.
+    // its transform; what they were made of.
     struct Colors { md_gpu_addr_t color; uint32_t cap; uint64_t key; md_array(uint64_t) shown; };
     struct Rep    { md_gpu_addr_t visible; uint32_t cap; uint64_t key; md_float4x4_t xf; bool has_xf; };
-    struct Profile { uint64_t key; md_gpu_addr_t addr; uint64_t made; bool used; };
     md_array(Colors)  colors = nullptr;
     md_array(Rep)     reps = nullptr;
-    md_array(Profile) profiles = nullptr;
     uint32_t atom_count = 0;
     uint64_t topology = 0;                      // the system's they are of (its topology_version)
     uint64_t look_key = 0, present_key = 0;     // the shading and display; the marks and the overlay
@@ -3718,13 +3585,11 @@ static bool panels_molecule(MdRenderBridge* b, MdRenderPanels* p, const PanelsDe
     const uint32_t n = b->atom_count;
     const size_t words = ((size_t)n + 63) / 64;
     // Of another system: all of it again, and the profiles (of its topology's size) gone
-    if (p->atom_count != n || p->topology != b->topo.topology_version) {
+    if (p->atom_count != n || p->topology != b->topology_version) {
         for (size_t i = 0; i < md_array_size(p->colors); ++i) p->colors[i].key = 0;
         for (size_t i = 0; i < md_array_size(p->reps); ++i) p->reps[i].key = 0;
-        for (size_t i = 0; i < md_array_size(p->profiles); ++i) if (p->profiles[i].addr) md_gpu_free(b->stream, p->profiles[i].addr);
-        md_array_shrink(p->profiles, 0);
         p->atom_count = n;
-        p->topology = b->topo.topology_version;
+        p->topology = b->topology_version;
     }
     // A set's colours, and its atoms not transparent
     while (md_array_size(p->colors) < d.color_count) md_array_push(p->colors, (MdRenderPanels::Colors{}), alloc);
@@ -3781,22 +3646,6 @@ static bool panels_molecule(MdRenderBridge* b, MdRenderPanels* p, const PanelsDe
         for (uint32_t v = 0; v < PANEL_MAX; ++v) p->content[v][MD_RENDER_CONTENT_GEOMETRY] += 1;
     }
     return true;
-}
-
-// A cartoon's profile for the panels: one of those kept, of what it is of, made when none is
-static md_gpu_addr_t panel_profile(MdRenderBridge* b, MdRenderPanels* p, const Representation& rep, uint64_t secondary, md_allocator_i* alloc,
-                                   md_render_mol_rep_t* mr, md_render_mol_bond_style_t styles[MD_RENDER_MOL_BOND_KIND_COUNT]) {
-    const float scale[3] = {rep.scale.x, rep.scale.z, rep.scale.y};
-    const uint64_t key = md_hash64(scale, sizeof(scale), secondary) | 1;     // cartoon_profile's
-    size_t at = md_array_size(p->profiles);
-    for (size_t i = 0; i < md_array_size(p->profiles); ++i) {
-        if (p->profiles[i].key == key) at = i;
-    }
-    if (at == md_array_size(p->profiles)) md_array_push(p->profiles, (MdRenderPanels::Profile{key, 0, 0, false}), alloc);
-    MdRenderPanels::Profile& pf = p->profiles[at];
-    pf.used = true;
-    mol_rep_params(mr, styles, b, rep, &pf.addr, &pf.made, secondary);
-    return pf.addr;
 }
 
 // A panel volume's transfer function's lookup table's key (lut_texture)
@@ -3964,7 +3813,7 @@ bool md_render_bridge_panels_draw(ApplicationState* state, MdRenderPanels** pp, 
     if (!b || !b->ok || !pp) return false;
     // The system as the main view took it up: its topology, positions and marks
     const md_system_t& sys = state->mold.sys;
-    if (!b->has_topo || !b->updated || b->atom_count != sys.atom.count || b->topo.topology_version != sys.topology_version) return false;
+    if (!b->has_topo || !b->updated || b->atom_count != sys.atom.count || b->topology_version != sys.topology_version) return false;
     const uint32_t count = MD_MIN(d.count, PANEL_MAX);
     if (count == 0 || d.width == 0 || d.height == 0 || !d.settings || (d.rep_count && !d.reps)) return false;
     if (!*pp) *pp = new MdRenderPanels();
@@ -4005,9 +3854,8 @@ bool md_render_bridge_panels_draw(ApplicationState* state, MdRenderPanels** pp, 
 
     // The molecule: each representation, of its atoms in its set's colours (the same marks as the main view's)
     md_array_shrink(p->batches, 0);
-    for (size_t i = 0; i < md_array_size(p->profiles); ++i) p->profiles[i].used = false;
     const md_render_mol_atoms_t atoms = atoms_of(b, state);
-    const uint64_t secondary = update_secondary(b, state);
+    update_secondary(b, state);
     for (uint32_t r = 0; r < d.rep_count; ++r) {
         const PanelRep& pr = d.reps[r];
         if (!pr.rep) continue;
@@ -4019,13 +3867,7 @@ bool md_render_bridge_panels_draw(ApplicationState* state, MdRenderPanels** pp, 
         }
         md_render_mol_rep_t mr = {};
         md_render_mol_bond_style_t styles[MD_RENDER_MOL_BOND_KIND_COUNT];
-        if (pr.rep->type == RepresentationType::Cartoon && !pr.rep->sphere_fallback) {
-            panel_profile(b, p, *pr.rep, secondary, alloc, &mr, styles);
-        } else {
-            md_gpu_addr_t none = 0;
-            uint64_t none_key = 0;
-            if (!mol_rep_params(&mr, styles, b, *pr.rep, &none, &none_key, secondary)) continue;
-        }
+        if (!mol_rep_params(&mr, styles, b, *pr.rep)) continue;
         mr.key = (PANEL_REP_BASE + r) << 16;
         mr.color.mode = MD_RENDER_COLOR_POINTS;
         mr.atom_color.data = p->colors[pr.colors].color;
@@ -4035,14 +3877,6 @@ bool md_render_bridge_panels_draw(ApplicationState* state, MdRenderPanels** pp, 
             mr.transform_count = 1;
         }
         emit(b, &p->batches, atoms, mr, alloc);
-    }
-    for (size_t i = 0; i < md_array_size(p->profiles);) {
-        if (!p->profiles[i].used) {
-            if (p->profiles[i].addr) md_gpu_free(b->stream, p->profiles[i].addr);
-            md_array_swap_back_and_pop(p->profiles, i);
-        } else {
-            ++i;
-        }
     }
     const size_t mol_count = md_array_size(p->batches);
 
@@ -4203,12 +4037,10 @@ void md_render_bridge_panels_destroy(ApplicationState* state, MdRenderPanels** p
         panels_free_targets(b, p);
         for (size_t i = 0; i < md_array_size(p->colors); ++i) if (p->colors[i].color) md_gpu_free(b->stream, p->colors[i].color);
         for (size_t i = 0; i < md_array_size(p->reps); ++i) if (p->reps[i].visible) md_gpu_free(b->stream, p->reps[i].visible);
-        for (size_t i = 0; i < md_array_size(p->profiles); ++i) if (p->profiles[i].addr) md_gpu_free(b->stream, p->profiles[i].addr);
     }
     for (size_t i = 0; i < md_array_size(p->colors); ++i) md_array_free(p->colors[i].shown, alloc);
     md_array_free(p->colors, alloc);
     md_array_free(p->reps, alloc);
-    md_array_free(p->profiles, alloc);
     md_array_free(p->batches, alloc);
     delete p;
     *pp = nullptr;
@@ -4304,7 +4136,10 @@ const char* md_render_bridge_status(const ApplicationState& state) {
 
 uint32_t md_render_bridge_split_heads(const ApplicationState* state) {
     const MdRenderBridge* b = state->md_render_bridge;
-    return b && b->has_topo ? b->topo.lipid_sphere_count[1] : 0;
+    if (!b || !b->has_topo) return 0;
+    uint32_t n = b->rep.rest.topo.base ? b->rep.rest.topo.lipid_sphere_count[1] : 0;
+    for (const auto& T : b->rep.t) n += T.topo.lipid_sphere_count[1];
+    return n;
 }
 
 #endif
