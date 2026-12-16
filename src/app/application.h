@@ -50,6 +50,10 @@ void update(Context* ctx);
 // ImGui's frame into the window (and the other windows it has)
 void render_imgui(Context* ctx);
 void swap_buffers(Context* ctx);
+// The frames' GPU time since this was last called, as the GPU timed their submissions (their command buffers' start to
+// end, each frame's summed): what the GPU spent on a frame, without the profiler's serialised operations. In *ms per
+// frame over the *frames counted. False when none was (a stream that cannot time). Starts counting again.
+bool gpu_frame_time(double* ms, uint32_t* frames);
 // The window as drawn this frame, the GUI and all, after render_imgui: RGBA8, rows from the top, of the framebuffer's
 // size (width, height). False when it cannot be read.
 bool read_frame(Context* ctx, uint32_t* rgba, uint32_t width, uint32_t height);

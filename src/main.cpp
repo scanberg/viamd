@@ -5692,6 +5692,7 @@ static bool bench_step(ApplicationState* state, Bench* b) {
         if (++b->count < b->warmup) return true;
         profiler::set_window(INT32_MAX);
         profiler::publish();        // what came before, left out
+        application::gpu_frame_time(nullptr, nullptr);
         b->phase = 2;
         b->count = 0;
         return true;
@@ -5701,6 +5702,15 @@ static bool bench_step(ApplicationState* state, Bench* b) {
         profiler_export_csv(state, md_str_from_cstr(b->csv));
         fprintf(stderr, "viamd --bench: %d frames, GPU %.3f ms, CPU %.3f ms per frame -> %s\n", b->frames,
                 profiler::frame_gpu_ms(), profiler::frame_cpu_ms(), b->csv);
+        {
+            // The GPU's own time of the frames, by their submissions (not the profiler's operations, timed apart)
+            double ms = 0.0;
+            uint32_t n = 0;
+            if (application::gpu_frame_time(&ms, &n)) {
+                fprintf(stderr, "viamd --bench: GPU %.3f ms per frame by its submissions (%u frames)\n", ms, n);
+                if (FILE* f = fopen(b->csv, "a")) { fprintf(f, "# gpu_frame_ms,%.4f,%u\n", ms, n); fclose(f); }
+            }
+        }
         if (!b->screenshot) return false;
         // The view stopped where the spin left it (camera_animate catches up with it), the screenshot once settled
         state->screenshot.hide_gui = true;

@@ -161,6 +161,13 @@ static struct {
     bool             vsync = true;              // the surfaces' present mode
     md_gpu_sync_t    frame_done = {};           // the last frame's work
     md_gpu_sync_t    frame_older = {};          // the one before's: the next frame waits for it (update), two in flight
+    // The frames' GPU time (gpu_frame_time): each frame's submissions, the values after the last frame's to its own,
+    // summed once their times are known (a moment after they complete); then added up until taken
+    struct { uint64_t lo, hi; } gpu_frames[8] = {};
+    uint32_t         gpu_frame_head = 0, gpu_frame_tail = 0;
+    uint64_t         gpu_frame_last = 0;
+    double           gpu_seconds = 0.0;
+    uint32_t         gpu_counted = 0;
     // Through OpenGL
     bool                gl = false;
     GlFn                fn = {};
@@ -618,6 +625,23 @@ void update(Context* ctx) {
     md_gpu_sync_wait(present.frame_older);
     present.frame_older = present.frame_done;
     present.frame_done = {};
+    // the frames' GPU times known by now (those of the frame waited for, a moment after it completed: the next time)
+    while (present.gpu_frame_tail != present.gpu_frame_head) {
+        const auto& f = present.gpu_frames[present.gpu_frame_tail % 8];
+        double sum = 0.0, sec = 0.0;
+        bool known = true;
+        for (uint64_t v = f.lo; known && v <= f.hi; ++v) {
+            known = md_gpu_sync_gpu_seconds({present.stream, v}, &sec);
+            sum += sec;
+        }
+        if (!known) {
+            if (present.gpu_frame_head - present.gpu_frame_tail < 8) break;     // (not yet; else lost: dropped)
+        } else {
+            present.gpu_seconds += sum;
+            present.gpu_counted++;
+        }
+        present.gpu_frame_tail++;
+    }
     glfwPollEvents();
     check_c_numeric_locale();
 
@@ -694,7 +718,24 @@ void render_imgui(Context* ctx) {
         ImGui::UpdatePlatformWindows();
         ImGui::RenderPlatformWindowsDefault();
     }
-    if (present.stream) present.frame_done = md_gpu_stream_record(present.stream);
+    if (present.stream) {
+        present.frame_done = md_gpu_stream_record(present.stream);
+        const uint64_t v = present.frame_done.value;
+        if (present.gpu_frame_last && v > present.gpu_frame_last) {
+            if (present.gpu_frame_head - present.gpu_frame_tail == 8) present.gpu_frame_tail++;     // (the oldest lost)
+            present.gpu_frames[present.gpu_frame_head++ % 8] = { present.gpu_frame_last + 1, v };
+        }
+        present.gpu_frame_last = v;
+    }
+}
+
+bool gpu_frame_time(double* ms, uint32_t* frames) {
+    const bool any = present.gpu_counted > 0;
+    if (ms) *ms = any ? present.gpu_seconds * 1.0e3 / present.gpu_counted : 0.0;
+    if (frames) *frames = present.gpu_counted;
+    present.gpu_seconds = 0.0;
+    present.gpu_counted = 0;
+    return any;
 }
 
 void swap_buffers(Context* ctx) {
