@@ -1653,6 +1653,21 @@ static uint32_t bond_kinds(const Representation& rep) {
 // A representation of atoms as md_render_mol's: its type, its parameters and its bonds' styles (into styles, which emit
 // reads). False of a type of something else, and of Bonds (the pairs of the main view's: md_render_bridge_rep_pairs).
 // Its key, colours and visibility are the caller's; a cartoon's profiles each template's (emit).
+// TRIAL: licorice's and ball and stick's level of detail, the band where a stick (of radius r) is lod_atom_px across as
+// spacefill's atom is: its feature, not the atom's; and the first level's splats (a residue's piece, about 3.8 A in
+// radius) on until they are VIAMD_SPLAT_PX (3) pixels in radius, then the coarser ones by md_render_mol's step
+static void stick_lod(const MdRenderBridge* b, float lod[2], float lod_far[2], float r) {
+    lod[0] = lod[1] = lod_far[0] = lod_far[1] = 0.0f;
+    if (b->lod_atom_px <= 0.0f || r <= 0.0f || getenv("VIAMD_NO_STICK_LOD")) return;
+    const float end = b->lod_atom_px / (2.0f * r);
+    lod[0] = 1.5f * end;
+    lod[1] = end;
+    float px = 3.0f;
+    if (const char* e = getenv("VIAMD_SPLAT_PX")) px = (float)atof(e);
+    const float fe = px / 3.8f;
+    if (px > 0.0f && 1.5f * fe <= end) { lod_far[0] = 1.5f * fe; lod_far[1] = fe; }
+}
+
 static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t styles[MD_RENDER_MOL_BOND_KIND_COUNT], MdRenderBridge* b,
                            const Representation& rep) {
     mr->color.sharpness = rep.bond_color == BondColorMode::SmoothAtom ? 1.0f - MD_CLAMP(rep.bond_sharpness, 0.0f, 1.0f) : 1.0f;
@@ -1675,12 +1690,14 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
         mr->type = MD_RENDER_MOL_REP_LICORICE;
         mr->params.licorice.radius = 0.2f * rep.scale.x;                  // md_gl's scales
         mr->bond_orders = rep.bond_orders;
+        stick_lod(b, mr->params.licorice.lod, mr->params.licorice.lod_far, mr->params.licorice.radius);
         break;
     case RepresentationType::BallAndStick:
         mr->type = MD_RENDER_MOL_REP_BALL_AND_STICK;
         mr->params.ball_and_stick.ball_scale = 0.2f * rep.scale.x;
         mr->params.ball_and_stick.stick_radius = 0.2f * rep.scale.y;
         mr->bond_orders = rep.bond_orders;
+        stick_lod(b, mr->params.ball_and_stick.lod, mr->params.ball_and_stick.lod_far, mr->params.ball_and_stick.stick_radius);
         break;
     case RepresentationType::Ribbons:
         mr->type = MD_RENDER_MOL_REP_RIBBONS;
@@ -1742,7 +1759,9 @@ static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const
     if (!r || i >= r->lod_count || !r->lod[i].alike || !topo.lod_point_count || !mr.atom_color.data) return 0;
     // (the cartoon's level of detail coloured by its spheres' first atoms, not their atoms' mean: a lipid's head's, as
     // the cartoon shows it, not its tails')
-    if (mr.type != MD_RENDER_MOL_REP_SPACEFILL || mr.params.spacefill.lod[0] <= 0.0f) return 0;
+    const float* band = mr.type == MD_RENDER_MOL_REP_SPACEFILL ? mr.params.spacefill.lod : mr.type == MD_RENDER_MOL_REP_LICORICE ? mr.params.licorice.lod
+                      : mr.type == MD_RENDER_MOL_REP_BALL_AND_STICK ? mr.params.ball_and_stick.lod : nullptr;
+    if (!band || band[0] <= 0.0f) return 0;
     BridgeRep::LodColor& l = r->lod[i];
     const size_t bytes = (size_t)topo.lod_point_count * 4u;
     if (l.topo != topo.base || l.bytes != bytes) {
