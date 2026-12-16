@@ -420,6 +420,8 @@ static bool profiler_occlusion  = true;     // md_render's switches, for measuri
 static bool profiler_compute_raster = true;
 static float profiler_small_px = 0.0f;       // the compute raster takes elements up to this many pixels across (0: the device's default)
 static float profiler_lod_px = 2.0f;        // spacefill's level of detail where atoms would be under this many pixels (0: off)
+static float profiler_stick_px = 1.0f;      // licorice's and ball and stick's: sticks to splats under this many pixels across (0: off)
+static float profiler_splat_px = 3.0f;      // ... the first level's splats until this many pixels in radius
 static int   profiler_vis_keep = 8;         // rasters md_render's visible set keeps what it no longer sees
 static float profiler_spline_stride = 8.0f; // splines' control points subsampled where their kept ones lie under this many pixels apart (md_render's default; 0: off)
 static float profiler_spin = 0.0f;          // degrees a frame the view turns (view_spin), for measuring in motion
@@ -440,12 +442,17 @@ struct Bench {
     bool        compute_raster = true;
     float       small_px = 0.0f;           // the compute raster's elements: up to this many pixels across (0: the device's default)
     float       lod_px = 2.0f;             // md_render_bridge_lod
+    float       stick_px = 1.0f;           // md_render_bridge_stick_lod
+    float       splat_px = 3.0f;
     int         vis_keep = 8;              // md_render_bridge_vis_keep
     uint32_t    probe = 0;                 // md_render_bridge_probe: wrong pictures
     float       spline_stride = -1.0f;     // md_render_debug_spline_stride: < 0 md_render's default (8 px), 0 off
     bool        gpu_times = true;          // GPU times per operation, sampled (profiler.cpp GPU_SAMPLE): on Metal a timed one is an encoder of its own
     float       spin = 0.0f;               // degrees a frame the view turns (view_spin)
     float       zoom = 1.0f;               // the view this much nearer its pivot, once loaded
+    int         zoom_cycles = 0;           // while warming up: the view out to zoom_out times as far and back, so many times
+    float       zoom_out = 8.0f;
+    float       zoom_base = 0.0f;          // (the view's distance once loaded and zoomed)
     float       hover = 0.0f;              // > 0: a cursor over the view, swept this many pixels a frame (picking, the highlight)
     double      play = 0.0;                // trajectory frames a drawn frame while warming up and measuring, looped (0: still)
     int         ao = -1;                   // -1: viamd's default; 0 off, 1 Performance, 2 Quality
@@ -852,6 +859,7 @@ int main(int argc, char** argv) {
         if (bench.on) {
             md_render_bridge_debug(&state, bench.occlusion, bench.compute_raster, bench.small_px);
             md_render_bridge_lod(&state, bench.lod_px);
+            md_render_bridge_stick_lod(&state, bench.stick_px, bench.splat_px);
             md_render_bridge_vis_keep(&state, bench.vis_keep);
             md_render_bridge_probe(&state, bench.probe);
             md_render_debug_spline_stride(bench.spline_stride);
@@ -5563,6 +5571,8 @@ static void bench_usage() {
         "  --spline-stride <px>     splines' control points subsampled where their kept ones lie under this many pixels apart\n"
         "                           (md_render's default 8; 0: off)\n"
         "  --zoom <factor>          the view this much nearer its pivot once loaded (1)\n"
+        "  --zoom-cycles <n>        while warming up, the view out to --zoom-out times as far (8) and back, n times, 240\n"
+        "                           frames each (residency, levels of detail coming and going); --warmup must outlast them\n"
         "  --play <frames>          the trajectory this many frames on with every frame drawn, looped, while warming up and\n"
         "                           measuring; by frames drawn, not time, so that runs compare (0: still)\n"
         "  --screenshot <path>      after the measurement, the view stopped: the image once settled, without the GUI\n"
@@ -5574,6 +5584,8 @@ static void bench_usage() {
         "  --small-px <px>          elements up to this many pixels across rasterised in compute, the rest in hardware (the device's: 8 on Apple, 3 others)\n"
         "  --spin <degrees>         the view turned this much a frame about its up axis (0)\n"
         "  --lod-px <px>            spacefill's level of detail where atoms would be under this many pixels (2; 0: off)\n"
+        "  --stick-px <px>          licorice's and ball and stick's: sticks to splats under this many pixels across (1; 0: off)\n"
+        "  --splat-px <px>          ... the first level's splats until this many pixels in radius (3; 0: stepped)\n"
         "  --vis-keep <n>           rasters md_render's visible set keeps an element or cluster it no longer sees (1..14; 8)\n"
         "  --probe <bits>           parts of md_render's raster left out, for timing them: wrong pictures (or'ed: 2 the compute\n"
         "                           raster draws no pixels, 4 writes none, 8 raster_clusters skips phase 2; md_render_debug.h)\n"
@@ -5610,9 +5622,13 @@ static bool bench_parse(Bench* b, int argc, char** argv) {
         else if (strcmp(a, "--occlusion") == 0)      { ok = ok && bench_on_off(v, &x); b->occlusion = x != 0; }
         else if (strcmp(a, "--spin") == 0)           { ok = ok && sscanf(v, "%f", &b->spin) == 1; }
         else if (strcmp(a, "--zoom") == 0)           { ok = ok && sscanf(v, "%f", &b->zoom) == 1 && b->zoom > 0.0f; }
+        else if (strcmp(a, "--zoom-cycles") == 0)    { ok = ok && sscanf(v, "%d", &b->zoom_cycles) == 1 && b->zoom_cycles >= 0; }
+        else if (strcmp(a, "--zoom-out") == 0)       { ok = ok && sscanf(v, "%f", &b->zoom_out) == 1 && b->zoom_out > 0.0f; }
         else if (strcmp(a, "--hover") == 0)          { ok = ok && sscanf(v, "%f", &b->hover) == 1 && b->hover >= 0.0f; }
         else if (strcmp(a, "--play") == 0)           { ok = ok && sscanf(v, "%lf", &b->play) == 1 && b->play >= 0.0; }
         else if (strcmp(a, "--lod-px") == 0)         { ok = ok && sscanf(v, "%f", &b->lod_px) == 1 && b->lod_px >= 0.0f; }
+        else if (strcmp(a, "--stick-px") == 0)       { ok = ok && sscanf(v, "%f", &b->stick_px) == 1 && b->stick_px >= 0.0f; }
+        else if (strcmp(a, "--splat-px") == 0)       { ok = ok && sscanf(v, "%f", &b->splat_px) == 1 && b->splat_px >= 0.0f; }
         else if (strcmp(a, "--vis-keep") == 0)       { ok = ok && sscanf(v, "%d", &b->vis_keep) == 1 && b->vis_keep >= 1 && b->vis_keep <= 14; }
         else if (strcmp(a, "--compute-raster") == 0) { ok = ok && bench_on_off(v, &x); b->compute_raster = x != 0; }
         else if (strcmp(a, "--small-px") == 0)       { ok = ok && sscanf(v, "%f", &b->small_px) == 1 && b->small_px > 0.0f; }
@@ -5682,6 +5698,7 @@ static bool bench_step(ApplicationState* state, Bench* b) {
                 t->distance /= b->zoom;
                 t->position  = pivot + t->orientation * md_float3_set(0, 0, t->distance);
             }
+            b->zoom_base = state->view.target.distance;
         } else if (md_tick_to_seconds(md_tick_now() - b->start) > b->timeout_s) {
             fprintf(stderr, "viamd --bench: '%s' did not load within %.0f s\n", b->workspace, b->timeout_s);
             exit(1);
@@ -5689,6 +5706,17 @@ static bool bench_step(ApplicationState* state, Bench* b) {
         return true;
     }
     case 1:
+        if (b->zoom_cycles > 0) {
+            // out and back in, ZOOM_CYCLE frames each, log-linearly; then still at the view, the rest of the warm-up
+            const int ZOOM_CYCLE = 240;
+            const int c = b->count;
+            float f = 0.0f;
+            if (c < b->zoom_cycles * ZOOM_CYCLE) { const float x = (float)(c % ZOOM_CYCLE) / (float)ZOOM_CYCLE; f = 1.0f - fabsf(2.0f * x - 1.0f); }
+            ViewTransform* t = &state->view.target;
+            const md_float3_t pivot = t->position - t->orientation * md_float3_set(0, 0, t->distance);
+            t->distance = b->zoom_base * powf(b->zoom_out, f);
+            t->position = pivot + t->orientation * md_float3_set(0, 0, t->distance);
+        }
         if (++b->count < b->warmup) return true;
         profiler::set_window(INT32_MAX);
         profiler::publish();        // what came before, left out
@@ -5794,6 +5822,16 @@ static void draw_profiler_window(ApplicationState* data) {
                                   "this, spheres of a residue or a piece of a molecule each, handing over one by one from 1.5 times "
                                   "it; farther, spheres of up to 8 of those, and so on, each level at half the size before");
             md_render_bridge_lod(data, profiler_lod_px);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::SliderFloat("Sticks to splats", &profiler_stick_px, 0.0f, 12.0f, profiler_stick_px > 0.0f ? "sticks under %.1f px" : "off");
+            ImGui::SetItemTooltip("Licorice's and ball and stick's level of detail: their sticks hand over to Gaussian splats "
+                                  "(a residue's piece each) where a stick would be fewer pixels across than this, one by one "
+                                  "from 1.5 times it. Larger: splats nearer the camera");
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::SliderFloat("Splat level", &profiler_splat_px, 0.0f, 12.0f, profiler_splat_px > 0.0f ? "splats until %.1f px" : "stepped");
+            ImGui::SetItemTooltip("The first level's splats (a residue's piece) kept until they are this many pixels in radius, "
+                                  "then coarser ones (each up to 4 of the level before). Off: the levels stepped as spacefill's");
+            md_render_bridge_stick_lod(data, profiler_stick_px, profiler_splat_px);
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
             ImGui::SliderFloat("Spline subsampling", &profiler_spline_stride, 0.0f, 12.0f, profiler_spline_stride > 0.0f ? "points under %.1f px" : "off");
             ImGui::SetItemTooltip("md_render_debug_spline_stride (its default 8 px): a spline cluster's control points kept only every "

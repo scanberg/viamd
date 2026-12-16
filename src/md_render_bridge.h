@@ -83,6 +83,10 @@ void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool comput
 // (an atom of 1.7 A at the representation's scale), each residue a sphere of their volume instead, handing over residue
 // by residue as they shrink from 1.5 atom_px to atom_px. 0: atoms throughout.
 void md_render_bridge_lod(ApplicationState* state, float atom_px);
+// Licorice's and ball and stick's level of detail: their sticks handing over to Gaussian splats where a stick would be
+// under stick_px across (from 1.5 times it; 0: never), the first level's splats until they are splat_px in radius
+// (0: the levels stepped as spacefill's)
+void md_render_bridge_stick_lod(ApplicationState* state, float stick_px, float splat_px);
 // Rasters md_render's visible set keeps what it no longer sees (md_render_debug_visible_keep; 1..14, 8)
 void md_render_bridge_vis_keep(ApplicationState* state, int rasters);
 // md_render_debug_raster_probe: parts of md_render's raster left out, wrong pictures, for timing what they cost (0: none)

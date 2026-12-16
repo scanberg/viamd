@@ -80,7 +80,7 @@ struct BridgeRep {
     // template, where all its molecules are coloured alike (else none: each point its first atom's, the molecule's
     // own), then the rest's. Made when drawn, again after the colours change (dirty)
     // (plain memory: the representations are an md_array's, moved as bytes)
-    struct LodColor { md_gpu_addr_t addr; size_t bytes; md_gpu_addr_t topo; bool alike, dirty; };
+    struct LodColor { md_gpu_addr_t addr; size_t bytes; md_gpu_addr_t topo; float weigh[3]; bool alike, dirty; };   // weigh: what weighted it (type, stick, ball)
     LodColor*     lod = nullptr;
     uint32_t      lod_count = 0;
     // Per template, whether it shows any atom of its molecules (of the visibility last written): one it
@@ -315,6 +315,8 @@ struct MdRenderBridge {
     bool      dbg_occlusion = true;
     float     dbg_small_px  = 0.0f;
     float     lod_atom_px   = 2.0f;         // md_render_bridge_lod
+    float     stick_lod_px  = 1.0f;         // md_render_bridge_stick_lod: sticks to splats where a stick is this many px across
+    float     splat_px      = 3.0f;         // ... the first level's splats until they are this many px in radius
     int       vis_keep      = 8;            // md_render_bridge_vis_keep
     uint32_t  probe         = 0;            // md_render_bridge_probe
     bool      dbg_compute = true;
@@ -1653,17 +1655,17 @@ static uint32_t bond_kinds(const Representation& rep) {
 // A representation of atoms as md_render_mol's: its type, its parameters and its bonds' styles (into styles, which emit
 // reads). False of a type of something else, and of Bonds (the pairs of the main view's: md_render_bridge_rep_pairs).
 // Its key, colours and visibility are the caller's; a cartoon's profiles each template's (emit).
-// TRIAL: licorice's and ball and stick's level of detail, the band where a stick (of radius r) is lod_atom_px across as
-// spacefill's atom is: its feature, not the atom's; and the first level's splats (a residue's piece, about 3.8 A in
-// radius) on until they are VIAMD_SPLAT_PX (3) pixels in radius, then the coarser ones by md_render_mol's step
+// Licorice's and ball and stick's level of detail (md_render_bridge_stick_lod): the sticks (of radius r) handing over
+// to splats from where they are 1.5 stick_lod_px across to where they are stick_lod_px (its feature, not the atom's);
+// the first level's splats (a residue's piece, about 3.8 A in radius) on until they are splat_px in radius, then the
+// coarser ones by md_render_mol's step
 static void stick_lod(const MdRenderBridge* b, float lod[2], float lod_far[2], float r) {
     lod[0] = lod[1] = lod_far[0] = lod_far[1] = 0.0f;
-    if (b->lod_atom_px <= 0.0f || r <= 0.0f || getenv("VIAMD_NO_STICK_LOD")) return;
-    const float end = b->lod_atom_px / (2.0f * r);
+    if (b->stick_lod_px <= 0.0f || r <= 0.0f) return;
+    const float end = b->stick_lod_px / (2.0f * r);
     lod[0] = 1.5f * end;
     lod[1] = end;
-    float px = 3.0f;
-    if (const char* e = getenv("VIAMD_SPLAT_PX")) px = (float)atof(e);
+    const float px = b->splat_px;
     const float fe = px / 3.8f;
     if (px > 0.0f && 1.5f * fe <= end) { lod_far[0] = 1.5f * fe; lod_far[1] = fe; }
 }
@@ -1771,8 +1773,13 @@ static md_gpu_addr_t lod_colors(MdRenderBridge* b, BridgeRep* r, size_t i, const
         l.dirty = true;
     }
     if (!l.addr) return 0;
+    // each atom weighted as what the representation draws of it (md_render_mol_lod_colors): again when that changes
+    const float weigh[3] = { (float)mr.type, mr.type == MD_RENDER_MOL_REP_LICORICE ? mr.params.licorice.radius
+                                           : mr.type == MD_RENDER_MOL_REP_BALL_AND_STICK ? mr.params.ball_and_stick.stick_radius : 0.0f,
+                             mr.type == MD_RENDER_MOL_REP_BALL_AND_STICK ? mr.params.ball_and_stick.ball_scale : 0.0f };
+    if (memcmp(weigh, l.weigh, sizeof(weigh)) != 0) { memcpy(l.weigh, weigh, sizeof(weigh)); l.dirty = true; }
     if (l.dirty) {
-        if (!md_render_mol_lod_colors(b->mol, b->stream, &topo, &mr.atom_color, atom_base, l.addr)) return 0;
+        if (!md_render_mol_lod_colors(b->mol, b->stream, &topo, &mr.atom_color, atom_base, &mr, l.addr)) return 0;
         l.dirty = false;
     }
     return l.addr;
@@ -3168,6 +3175,13 @@ void md_render_bridge_debug(ApplicationState* state, bool occlusion, bool comput
 void md_render_bridge_lod(ApplicationState* state, float atom_px) {
     MdRenderBridge* b = state->md_render_bridge;
     if (b) b->lod_atom_px = MD_MAX(atom_px, 0.0f);
+}
+
+void md_render_bridge_stick_lod(ApplicationState* state, float stick_px, float splat_px) {
+    MdRenderBridge* b = state->md_render_bridge;
+    if (!b) return;
+    b->stick_lod_px = MD_MAX(stick_px, 0.0f);
+    b->splat_px     = MD_MAX(splat_px, 0.0f);
 }
 
 void md_render_bridge_vis_keep(ApplicationState* state, int rasters) {
