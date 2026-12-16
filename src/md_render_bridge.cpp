@@ -1827,6 +1827,7 @@ static bool mol_rep_params(md_render_mol_rep_t* mr, md_render_mol_bond_style_t s
             mr->params.cartoon.tube[0] = t0 / w;
             mr->params.cartoon.tube[1] = t1 / w;
             mr->params.cartoon.tube_radius = 1.5f * w;
+            mr->params.cartoon.rod_radius  = 1.0f * w;     // the nucleotides' rods past the band
         }
         return true;
     }
