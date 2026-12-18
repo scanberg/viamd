@@ -27,6 +27,7 @@
 
 #if MD_ENABLE_GPU
 
+#include <task_system.h>
 #include <md_render.h>
 #include <md_render_mol.h>
 #include <md_render_debug.h>
@@ -4095,7 +4096,11 @@ static bool create(ApplicationState* state) {
     }
     b->device = state->gpu_device;
     b->stream = md_gpu_stream_default(b->device, MD_GPU_STREAM_GRAPHICS);
-    b->render = b->stream ? md_render_create(b->device, nullptr) : nullptr;
+    // Its pipelines and kernels compiled on the task system's threads: from a cold driver cache that is minutes one at a
+    // time (a GTX 1060 and an i7-6700K: 62 s for each of the two sets the default molecule needs, 25 s in parallel)
+    md_render_desc_t rd = {};
+    rd.executor = task_system::executor();
+    b->render = b->stream ? md_render_create(b->device, &rd) : nullptr;
     b->mol    = b->render ? md_render_mol_create(b->device, nullptr) : nullptr;
     b->view   = b->mol ? md_render_view_create(b->render, "main view") : nullptr;
     b->compose = b->view ? md_compose_create(b->device) : nullptr;

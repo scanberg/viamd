@@ -727,6 +727,15 @@ int main(int argc, char** argv) {
     app_settings::initialize();
     if (bench.on) bench_apply_settings(&state, bench);
 
+    // Init subsystems. The task system first: the GPU's components compile their programs on it (md_render)
+    VIAMD_LOG_DEBUG("Initializing task system...");
+    md_os_sys_info_t sys_info = {0};
+	md_os_sys_info_query(&sys_info);
+
+    int num_threads = VIAMD_NUM_WORKER_THREADS == 0 ? sys_info.num_physical_cores : VIAMD_NUM_WORKER_THREADS;
+	num_threads = MD_CLAMP(num_threads, 2, sys_info.num_physical_cores);
+    task_system::initialize((uint32_t)num_threads);
+
 #if MD_ENABLE_GPU
     // The device the window is drawn with: the application's, which presents with it
     state.gpu_device = state.app.gpu.device;
@@ -777,17 +786,6 @@ int main(int argc, char** argv) {
         state.view.jitter.sequence[i].x = md_halton(i + 1, 2);
         state.view.jitter.sequence[i].y = md_halton(i + 1, 3);
     }
-
-
-
-    // Init subsystems
-    VIAMD_LOG_DEBUG("Initializing task system...");
-    md_os_sys_info_t sys_info = {0};
-	md_os_sys_info_query(&sys_info);
-
-    int num_threads = VIAMD_NUM_WORKER_THREADS == 0 ? sys_info.num_physical_cores : VIAMD_NUM_WORKER_THREADS;
-	num_threads = MD_CLAMP(num_threads, 2, sys_info.num_physical_cores);
-    task_system::initialize((uint32_t)num_threads);
 
     // Which of these are open is part of a workspace; the components register their own on initialize
     workspace_register_window("Timelines",       &state.timeline.show_window);
