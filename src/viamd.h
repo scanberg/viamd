@@ -611,13 +611,11 @@ struct FileQueue {
         FileFlags flags;
         int prio;
     };
-    Entry arr[8] = {};
-    uint32_t head = 0;
-    uint32_t tail = 0;
-
-    // We use a ring alloc here to do a deep copy of the paths within the added entries
-    // Because its a ring alloc, there is no need to free entries
-    md_allocator_i* ring = NULL;
+    // Holds the entries and their paths. Files come in a burst (a drop, the command line) and are loaded one per frame,
+    // so nothing is freed on its own: the arena is reset once the queue has run empty (file_queue_process)
+    md_allocator_i* arena = nullptr;
+    md_array(Entry) entries = nullptr;  // from next on those that wait, by prio, and of one prio in the order they came
+    size_t next = 0;
 };
 
 struct SingleSelectionSequence {
@@ -3263,10 +3261,9 @@ void point_set_region_mask_compute(
 
 // File Queue
 bool file_queue_empty(const FileQueue* queue);
-bool file_queue_full(const FileQueue* queue);
 void file_queue_push(FileQueue* queue, md_str_t path, FileFlags flags = FileFlags_None);
 
-FileQueue::Entry file_queue_front(const FileQueue* queue);
+// The entry's path stays valid until the queue is reset, at the end of file_queue_process
 FileQueue::Entry file_queue_pop(FileQueue* queue);
 
 void file_queue_process(ApplicationState* state);

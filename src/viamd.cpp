@@ -1679,8 +1679,8 @@ LoadResult load_data_from_file(ApplicationState* state, md_str_t filepath, const
 // A GROMACS topology (.top, .itp) waiting in the queue: a supplement which replaces the bonds of the system loaded before
 // it, so that system's inference waits for it (SystemInference::held)
 static bool file_queue_has_gromacs_topology(const FileQueue* queue) {
-    for (uint32_t i = queue->tail; i != queue->head; i = (i + 1) % MD_COUNTOF(queue->arr)) {
-        const md_str_t ext = md_path_ext(queue->arr[i].path);
+    for (size_t i = queue->next; i < md_array_size(queue->entries); ++i) {
+        const md_str_t ext = md_path_ext(queue->entries[i].path);
         if (md_str_eq_ignore_case(ext, MD_STR_LIT("top")) || md_str_eq_ignore_case(ext, MD_STR_LIT("itp"))) return true;
     }
     return false;
@@ -6953,16 +6953,11 @@ void point_set_region_mask_compute(md_bitmask_t* mask,
 }
 
 bool file_queue_empty(const FileQueue* queue) {
-    return queue->head == queue->tail;
-}
-
-bool file_queue_full(const FileQueue* queue) {
-    return (queue->head + 1) % MD_COUNTOF(queue->arr) == queue->tail;
+    return queue->next == md_array_size(queue->entries);
 }
 
 void file_queue_push(FileQueue* queue, md_str_t path, FileFlags flags) {
     MD_ASSERT(queue);
-    MD_ASSERT(!file_queue_full(queue));
     int prio = 6;
 
 
@@ -6998,30 +6993,21 @@ void file_queue_push(FileQueue* queue, md_str_t path, FileFlags flags) {
         flags |= FileFlags_ShowDialogue;
     }
 
-    uint32_t i = queue->head;
-    queue->arr[queue->head] = {md_alloc_str(queue->ring, path), flags, prio};
-    queue->head = (queue->head + 1) % MD_COUNTOF(queue->arr);
+    const FileQueue::Entry entry = {md_alloc_str(queue->arena, path), flags, prio};
+    md_array_push(queue->entries, entry, queue->arena);
 
-    // Sort queue based on prio
-     while (i != queue->tail && queue->arr[i].prio < queue->arr[(i - 1) % MD_COUNTOF(queue->arr)].prio) {
-        FileQueue::Entry tmp = queue->arr[i];
-        queue->arr[i] = queue->arr[(i - 1) % MD_COUNTOF(queue->arr)];
-        queue->arr[(i - 1) % MD_COUNTOF(queue->arr)] = tmp;
-        i = (i - 1) % MD_COUNTOF(queue->arr);
-     }
-}
-
-FileQueue::Entry file_queue_front(const FileQueue* queue) {
-    MD_ASSERT(!file_queue_empty(queue));
-    return queue->arr[queue->tail];
+    // Sort the waiting entries based on prio
+    for (size_t i = md_array_size(queue->entries) - 1; i > queue->next && queue->entries[i].prio < queue->entries[i - 1].prio; --i) {
+        const FileQueue::Entry tmp = queue->entries[i];
+        queue->entries[i] = queue->entries[i - 1];
+        queue->entries[i - 1] = tmp;
+    }
 }
 
 FileQueue::Entry file_queue_pop(FileQueue* queue) {
     MD_ASSERT(queue);
     MD_ASSERT(!file_queue_empty(queue));
-    FileQueue::Entry front = file_queue_front(queue);
-    queue->tail = (queue->tail + 1) % MD_COUNTOF(queue->arr);
-    return front;
+    return queue->entries[queue->next++];
 }
 
 void file_queue_process(ApplicationState* state) {
@@ -7076,6 +7062,14 @@ void file_queue_process(ApplicationState* state) {
                     }
                 }
             }
+        }
+
+        // Only now, as the load reads the path of the entry
+        FileQueue* queue = &state->file_queue;
+        if (file_queue_empty(queue)) {
+            md_arena_allocator_reset(queue->arena);
+            queue->entries = nullptr;
+            queue->next = 0;
         }
     }
 }
