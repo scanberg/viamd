@@ -28,7 +28,6 @@
 #include <core/md_common.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
-#include <core/md_ring_allocator.h>
 #include <core/md_tracking_allocator.h>
 #include <core/md_simd.h>
 #include <core/md_os.h>
@@ -746,7 +745,7 @@ int main(int argc, char** argv) {
 
     state.allocator.persistent = persistent_alloc;
     state.allocator.frame = frame_alloc;
-    state.file_queue.ring = md_ring_allocator_create(md_alloc(persistent_alloc, MD_MEGABYTES(1)), MD_MEGABYTES(1));
+    state.file_queue.arena = md_arena_allocator_create(persistent_alloc, MD_ARENA_ALLOCATOR_DEFAULT_PAGE_SIZE);
     // One arena per dataset, held by the system and the state that share it. Both are rewound
     // rather than destroyed between loads, so this handle is set once and never reassigned.
     // What is inferred of the system (its bonds, molecules, rings, chemistry, ...) is in an arena of its own, replaced
