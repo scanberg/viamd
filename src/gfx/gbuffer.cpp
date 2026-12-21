@@ -164,7 +164,6 @@ void gbuffer_init(GBuffer* gbuf, int width, int height, int out_width, int out_h
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_VELOCITY, GL_TEXTURE_2D, gbuf->tex.velocity, 0);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_PICKING, GL_TEXTURE_2D, gbuf->tex.picking, 0);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_TRANSPARENCY, GL_TEXTURE_2D, gbuf->tex.transparency, 0);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_INDEX, GL_TEXTURE_2D, gbuf->tex.index, 0);
     }
 
     // Not wrapped in MD_ASSERT: that macro expands to nothing in release builds, so the
@@ -202,6 +201,21 @@ void gbuffer_init(GBuffer* gbuf, int width, int height, int out_width, int out_h
         const GLenum image_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
         if (image_status != GL_FRAMEBUFFER_COMPLETE) {
             MD_LOG_ERROR("Image framebuffer is incomplete (0x%04X)", (unsigned int)image_status);
+        }
+    }
+
+    if (!gbuf->fbo_index) {
+        glGenFramebuffers(1, &gbuf->fbo_index);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf->fbo_index);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, gbuf->tex.depth, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_COLOR, GL_TEXTURE_2D, gbuf->tex.color, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_NORMAL, GL_TEXTURE_2D, gbuf->tex.normal, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_VELOCITY, GL_TEXTURE_2D, gbuf->tex.velocity, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_PICKING, GL_TEXTURE_2D, gbuf->tex.picking, 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT_INDEX, GL_TEXTURE_2D, gbuf->tex.index, 0);
+        const GLenum index_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+        if (index_status != GL_FRAMEBUFFER_COMPLETE) {
+            MD_LOG_ERROR("Index framebuffer is incomplete (0x%04X)", (unsigned int)index_status);
         }
     }
 
@@ -277,6 +291,7 @@ void gbuffer_free(GBuffer* gbuf) {
     if (gbuf->tex.marks_group) glDeleteTextures(1, &gbuf->tex.marks_group);
     if (gbuf->tex.image) glDeleteTextures(1, &gbuf->tex.image);
     if (gbuf->tex.index) glDeleteTextures(1, &gbuf->tex.index);
+    if (gbuf->fbo_index) glDeleteFramebuffers(1, &gbuf->fbo_index);
     if (gbuf->fbo_color) glDeleteFramebuffers(1, &gbuf->fbo_color);
     if (gbuf->fbo_image) glDeleteFramebuffers(1, &gbuf->fbo_image);
     if (gbuf->fbo_marks) glDeleteFramebuffers(1, &gbuf->fbo_marks);
