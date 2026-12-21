@@ -260,6 +260,28 @@ UTEST(viamd_task_system, start_for_reports_progress) {
     EXPECT_NEAR(1.0f, job.progress(), 1.0e-6f);
 }
 
+// Pieces which end together, on every thread: none may put back the progress of another
+UTEST(viamd_task_system, start_for_progress_never_goes_back) {
+    ensure_task_system();
+
+    int went_back = 0, not_whole = 0;
+    for (int i = 0; i < 300; ++i) {
+        std::atomic<uint32_t> sum(0);
+        task_system::Job job;
+        job.start_for(MD_STR_LIT("range"), 2000, 1, [&](uint32_t beg, uint32_t end) { sum += end - beg; });
+        float last = -1.0f;
+        while (job.status() == task_system::Status::Running) {
+            const float p = job.progress();
+            if (p < last) ++went_back;
+            last = p;
+        }
+        job.wait();
+        if (job.progress() != 1.0f) ++not_whole;
+    }
+    EXPECT_EQ(0, went_back);
+    EXPECT_EQ(0, not_whole);
+}
+
 UTEST(viamd_task_system, a_labelled_job_is_listed_while_it_runs) {
     ensure_task_system();
 

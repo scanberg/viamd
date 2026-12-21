@@ -345,13 +345,18 @@ void Job::start_for(md_str_t label, uint32_t count, uint32_t grain, RangeBody bo
     auto run = [count, grain, body = std::move(body)]() {
         JobState* s = tl_ctx.job;
         MD_ASSERT(s);
-        s->activity.progress.store(0.0f, std::memory_order_relaxed);
-        std::atomic<uint32_t> done{0};
+        std::atomic<float>& progress = s->activity.progress;
+        progress.store(0.0f, std::memory_order_relaxed);
         parallel_for(count, grain, [&](uint32_t beg, uint32_t end) {
             body(beg, end);
-            const uint32_t d = done.fetch_add(end - beg, std::memory_order_relaxed) + (end - beg);
-            s->activity.progress.store((float)d / (float)MD_MAX(count, 1u), std::memory_order_relaxed);
+            // Each piece adds its share, so that a late one cannot put back an older total. By compare and exchange:
+            // not every standard library has fetch_add for floats
+            const float share = (float)(end - beg) / (float)count;
+            float p = progress.load(std::memory_order_relaxed);
+            while (!progress.compare_exchange_weak(p, MD_MIN(p + share, 1.0f), std::memory_order_relaxed)) {}
         });
+        // The shares are rounded and may add up to a little less than 1. No piece is left to add to it here
+        if (!job_cancelled(s)) progress.store(1.0f, std::memory_order_relaxed);
     };
     start(label, std::move(run), std::move(on_main));
 }
