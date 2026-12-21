@@ -33,7 +33,8 @@ if it links without an application: no ImGui, no OpenGL, no `ApplicationState`. 
 
 **Adding a test file:** drop a `.cpp` in this folder. It is globbed, so there is nothing to edit.
 
-**Adding a unit under test:** list it in `UNIT_FILES` in `CMakeLists.txt`. That list stays explicit
+**Adding a unit under test:** move it from `SRC_FILES` to `CORE_FILES` in the main `CMakeLists.txt`. Those files are
+compiled once, as `viamd_core`, for both viamd and the tests. That list stays explicit
 on purpose: these files are the application, so which of them can be linked without one is part of
 its structure and worth writing down. Components are the opposite case - see below.
 
@@ -49,8 +50,8 @@ src/components/foo/foo_core.{h,cpp}   the computation, linkable without an appli
 src/components/foo/tests/*.cpp        its tests
 ```
 
-The `_core` suffix is the declaration of separability - the test build collects `*_core.cpp` from
-every component folder, and that component's `tests/` alongside it. A component with no `_core`
+The `_core` suffix is the declaration of separability - `*_core.cpp` of every component folder goes
+into `viamd_core`, and the test build collects that component's `tests/`. A component with no `_core`
 unit contributes nothing, which is what keeps a component that is mid-split, or half-landed from
 another branch, inert rather than a broken build: its tests simply wait for the unit.
 

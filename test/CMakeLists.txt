@@ -1,38 +1,9 @@
 ﻿project(viamd_test VERSION 0.1 LANGUAGES C CXX)
 
-# viamd is one executable with no library to link against, so the translation units under test are
-# compiled into the test binary directly. Only units which are free of ImGui, OpenGL and
-# ApplicationState can go here - see README.md for what that means.
-#
-# The split follows the one the main CMakeLists already makes: the application's own sources are
-# listed, because the set of them is part of its structure; components are discovered, because a
-# component is meant to be added by dropping in a folder without editing anything central. A test
-# build that named components would give that up - and it did, briefly.
-set(UNIT_FILES
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/serialization_utils.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/event.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/task_system.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/timeline_periods.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/representation_tree.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/loader.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/file_list.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/load_order.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/gfx/camera_utils.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/cartoon_glyphs.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/color_utils.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/script_engine.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/script_engine_v1.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/script_engine_v2.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/script_suggestions.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/script_suggestions_vial.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/system_labels.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/plot_periodic_core.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/display_units.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/plane.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/transfer_function.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/window_menu.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/density_cache.cpp
-)
+# viamd is one executable, and what of it links without an application is viamd_core: the objects that the main
+# CMakeLists compiles once for both viamd and this binary. Which units those are is listed there (CORE_FILES), because
+# the set of them is part of the application's structure; components are discovered, because a component is meant to be
+# added by dropping in a folder without editing anything central.
 
 # Every .cpp in this folder is a test for the application's own units. Dropping one in is all it
 # takes - CONFIGURE_DEPENDS has the build re-check the glob and re-configure when the set changes.
@@ -54,7 +25,6 @@ foreach(COMP_DIR ${COMP_DIRS})
         file(GLOB COMP_CORE CONFIGURE_DEPENDS ${COMP_DIR}/*_core.cpp)
         if (COMP_CORE)
             file(GLOB COMP_TESTS CONFIGURE_DEPENDS ${COMP_DIR}/tests/*.cpp)
-            list(APPEND UNIT_FILES ${COMP_CORE})
             list(APPEND TEST_FILES ${COMP_TESTS})
         endif()
     endif()
@@ -62,11 +32,10 @@ endforeach()
 
 # The one component behind a build option, filtered exactly as the main build filters it.
 if (NOT VIAMD_ENABLE_QM)
-    list(FILTER UNIT_FILES EXCLUDE REGEX "/components/qm/")
     list(FILTER TEST_FILES EXCLUDE REGEX "/components/qm/")
 endif()
 
-add_executable(viamd_test ${TEST_FILES} ${UNIT_FILES})
+add_executable(viamd_test ${TEST_FILES})
 
 # Same standard as the viamd target. The units under test and the mdlib headers they pull in use
 # designated initializers, which gcc and clang accept as an extension in C++17 and MSVC does not.
@@ -90,6 +59,6 @@ target_include_directories(viamd_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../ext/enkiTS/src
 )
 
-target_link_libraries(viamd_test PRIVATE mdlib enkiTS)
+target_link_libraries(viamd_test PRIVATE viamd_core mdlib enkiTS)
 
 add_test(NAME viamd_test COMMAND viamd_test)

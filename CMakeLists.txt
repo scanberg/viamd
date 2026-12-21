@@ -163,15 +163,40 @@ endif()
 # git added builds locally but not for anybody else. So nothing that is not meant to be built
 # belongs in one; src/deprecated is where that goes and it is not globbed.
 
+# The part of the application which links without one: no ImGui, no OpenGL and no ApplicationState (test/README.md says
+# what that means). It is what the tests cover, and is compiled once for viamd and viamd_test, as viamd_core. The
+# *_core.cpp of the components belong to it too and are found, not listed.
+set(CORE_FILES
+    src/serialization_utils.cpp
+    src/event.cpp
+    src/task_system.cpp
+    src/timeline_periods.cpp
+    src/representation_tree.cpp
+    src/loader.cpp
+    src/file_list.cpp
+    src/load_order.cpp
+    src/gfx/camera_utils.cpp
+    src/cartoon_glyphs.cpp
+    src/color_utils.cpp
+    src/script_engine.cpp
+    src/script_engine_v1.cpp
+    src/script_engine_v2.cpp
+    src/script_suggestions.cpp
+    src/script_suggestions_vial.cpp
+    src/system_labels.cpp
+    src/plot_periodic_core.cpp
+    src/display_units.cpp
+    src/plane.cpp
+    src/transfer_function.cpp
+    src/window_menu.cpp
+    src/density_cache.cpp
+)
+
 set(SRC_FILES
     src/app_settings.cpp
-    src/cartoon_glyphs.cpp
     src/color_scale.cpp
-    src/color_utils.cpp
     src/density_map.cpp
-    src/density_cache.cpp
     src/layer_groups.cpp
-    src/display_units.cpp
     src/display_units_settings.cpp
     src/surface_field.cpp
     src/gostshyp.cpp
@@ -180,44 +205,26 @@ set(SRC_FILES
     src/glyphs.cpp
     src/vdw_surface.cpp
     src/qm_placement.cpp
-    src/event.cpp
-    src/file_list.cpp
     src/load_order.h
-    src/load_order.cpp
     src/filter_input.cpp
     src/image.cpp
     src/imgui_widgets.cpp
     src/implot_widgets.cpp
-    src/loader.cpp
     src/main.cpp
     src/plot_series.cpp
     src/plot_periodic.cpp
-    src/plot_periodic_core.cpp
     src/property_grid.cpp
     src/representation.cpp
-    src/representation_tree.cpp
     src/script_editor.cpp
     src/script_engine.h
     src/script_engine_impl.h
-    src/script_engine.cpp
-    src/script_engine_v1.cpp
-    src/script_engine_v2.cpp
     src/script_reference.cpp
-    src/script_suggestions.cpp
-    src/script_suggestions_vial.cpp
-    src/serialization_utils.cpp
     src/system_labels.h
-    src/system_labels.cpp
-    src/task_system.cpp
-    src/timeline_periods.cpp
     src/timeline_periods_ui.cpp
     src/viamd.cpp
     src/iso_meshes.cpp
     src/es_planes.cpp
-    src/plane.cpp
-    src/transfer_function.cpp
     src/transfer_function_widget.cpp
-    src/window_menu.cpp
     src/window_menu_draw.cpp
 
     src/app_settings.h
@@ -266,7 +273,6 @@ set(APP_FILES
 )
 
 set(GFX_FILES
-    src/gfx/camera_utils.cpp
     src/gfx/gbuffer.cpp
     src/gfx/gl_utils.cpp
     src/gfx/immediate_draw_utils.cpp
@@ -300,6 +306,11 @@ file(GLOB COMP_FILES CONFIGURE_DEPENDS
 if (NOT VIAMD_ENABLE_QM)
     list(FILTER COMP_FILES EXCLUDE REGEX "/components/qm/")
 endif()
+
+# foo_core.cpp of a component is its computation, linkable without an application: it goes with CORE_FILES
+set(COMP_CORE_FILES ${COMP_FILES})
+list(FILTER COMP_CORE_FILES INCLUDE REGEX "_core\\.cpp$")
+list(FILTER COMP_FILES EXCLUDE REGEX "_core\\.cpp$")
 
 set(SHADER_FILES 
     src/shaders/compose_deferred.frag
@@ -356,16 +367,24 @@ set(VIAL_REFERENCE_MD "${CMAKE_CURRENT_SOURCE_DIR}/ext/mdlib/docs/vial_reference
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VIAL_REFERENCE_MD}")
 create_resources("${VIAL_REFERENCE_MD}" "gen/vial_reference.inl")
 
-source_group("src" FILES ${SRC_FILES})
+source_group("src" FILES ${SRC_FILES} ${CORE_FILES})
 source_group("src/app" FILES ${APP_FILES})
 source_group("src/gfx" FILES ${GFX_FILES})
 source_group("shaders" FILES ${SHADER_FILES})
-source_group("src/component" FILES ${COMP_FILES})
+source_group("src/component" FILES ${COMP_FILES} ${COMP_CORE_FILES})
 
 if (APPLE AND VIAMD_CREATE_MACOSX_BUNDLE)
     set(MACOSX_ICON ${CMAKE_CURRENT_SOURCE_DIR}/icon/viamd.icns)
     set_source_files_properties(${MACOSX_ICON} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
 endif()
+
+add_library(viamd_core OBJECT ${CORE_FILES} ${COMP_CORE_FILES})
+target_compile_definitions(viamd_core PRIVATE ${MD_DEFINES})
+target_compile_options(viamd_core PRIVATE ${VIAMD_FLAGS} $<$<CONFIG:Debug>:${VIAMD_FLAGS_DEB}> $<$<CONFIG:Release>:${VIAMD_FLAGS_REL}>)
+target_compile_features(viamd_core PRIVATE cxx_std_20)
+# Neither ImGui nor gl3w is on the path, so a unit that comes to need them does not compile here
+target_include_directories(viamd_core PRIVATE src)
+target_link_libraries(viamd_core PUBLIC mdlib enkiTS)
 
 add_executable(viamd ${MACOSX_ICON} ${SRC_FILES} ${APP_FILES} ${GFX_FILES} ${SHADER_FILES} ${COMP_FILES})
 
@@ -395,9 +414,9 @@ endif()
 if (WIN32)
     target_sources(viamd PRIVATE icon.rc)
     if (VIAMD_LINK_STDLIB_STATIC)
-        set_property(TARGET viamd PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        set_property(TARGET viamd viamd_core PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     else()
-        set_property(TARGET viamd PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+        set_property(TARGET viamd viamd_core PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()
 endif()
 
@@ -472,6 +491,7 @@ endif()
 
 target_link_options(viamd PRIVATE ${VIAMD_LINK_FLAGS} $<$<CONFIG:Debug>:${VIAMD_LINK_FLAGS_DEB}> $<$<CONFIG:Release>:${VIAMD_LINK_FLAGS_REL}>)
 target_link_libraries(viamd
+    viamd_core
     glfw
     nfd
     mdlib
