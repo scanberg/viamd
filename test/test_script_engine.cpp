@@ -324,7 +324,7 @@ UTEST(script_v2, value_plot) {
         "bb   = backbone_angles(residue)\n"
         "ca   = particle(name='CA')\n"
         "dc   = distance(ca[0], ca.xyz)\n"
-        "n    = len(ca)\n"
+        "n    = count(ca)\n"
         "ends = distance(ca[0], ca[14])\n"
         "h    = histogram(ends, axis='frame', bins=8, range=(0.0, 50.0))\n";
     script::Program* p = compile_v2(src, alloc);
@@ -353,7 +353,7 @@ UTEST(script_v2, value_plot) {
     ASSERT_TRUE(script::value_plot(&vp, mark_of("distance(ca[0], ca.xyz)"), -1, ctx, alloc));
     EXPECT_EQ((int)script::PlotKind::Histogram, (int)vp.kind);
     EXPECT_EQ(1, (int)vp.ndim);
-    EXPECT_FALSE(script::value_plot(&vp, mark_of("len(ca)"), -1, ctx, alloc));
+    EXPECT_FALSE(script::value_plot(&vp, mark_of("count(ca)"), -1, ctx, alloc));
     EXPECT_EQ((int)script::PlotKind::None, (int)vp.kind);
 
     // Over the trajectory: nothing without the evaluation; with it, once it has run, the bins and their range, and
