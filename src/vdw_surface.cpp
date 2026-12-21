@@ -589,6 +589,7 @@ void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, 
 
         const GLenum buffers[5] = {GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
                                    GL_COLOR_ATTACHMENT_PICKING, by_points ? (GLenum)GL_COLOR_ATTACHMENT_INDEX : (GLenum)GL_NONE};
+        if (by_points) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_index);     // back to fbo after the second pass
         glDrawBuffers(5, buffers);
         if (by_points) {
             const GLuint zero[4] = {0, 0, 0, 0};

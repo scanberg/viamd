@@ -303,6 +303,10 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
         glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, 0, NULL, true);
     }
 
+    // On by default in GL. Nothing here relies on it (what is dithered is dithered in the shaders), and the picking
+    // indices in RGBA8 have to be written exactly.
+    glDisable(GL_DITHER);
+
     glfwGetVersion(&data.internal_ctx.gl_info.version.major, &data.internal_ctx.gl_info.version.minor, &data.internal_ctx.gl_info.version.revision);
 
     IMGUI_CHECKVERSION();
