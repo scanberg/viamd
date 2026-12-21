@@ -31,7 +31,12 @@ resname("HOH") or resname("SO4")        || particle(resname=['HOH', 'SO4'])
 within(5.0, resname("VLB"))             || within(5.0, of=particle(resname='VLB')) and not particle(resname='VLB')
 residue(within(5.0, resname("VLB")))    || particle(residue(within(5.0, of=particle(resname='VLB')) and not particle(resname='VLB')))
 polymer()                               || particle(polymer)
+# Chain A misses residues 39 to 45: its strand is two parts, and one polymer in both languages
+polymer(1)                              || polymer[0]
 polymer(2)                              || polymer[1]
+protein(1)                              || polymer(kind='peptide')[0]
+protein(2)                              || polymer(kind='peptide')[1]
+polymer(1) in chain("A")                || particle(polymer(chain='A'))
 polymer() in chain("A")                 || particle(polymer(chain='A'))
 ring()                                  || particle(ring)
 ring(kind="aromatic")                   || particle(ring(kind='aromatic'))
