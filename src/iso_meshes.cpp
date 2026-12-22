@@ -686,6 +686,7 @@ static int job_poll(IsoMeshes* m, ApplicationState* state) {
     m->key = key;
     m->ok = ok;
     m->on_gpu = true;
+    m->interim = false;
     if (ok) {
         MD_LOG_DEBUG("Isosurface meshes: %u slots, %u vertices, %u triangles in %.1f ms (GPU, over frames)", n, m->mesh.vertex_count,
                      m->mesh.index_count / 3, m->seconds * 1.0e3);
@@ -811,6 +812,18 @@ uint64_t iso_meshes_slots_key(const IsoMeshSlot* slots, uint32_t num_slots, doub
     return key ? key : 1;
 }
 
+#if MD_ENABLE_GPU
+// The key without the isovalues: slots that share it differ in nothing else
+static uint64_t slots_key_any_iso(const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t fields_key) {
+    IsoMeshSlot s[ISO_MESHES_MAX_SLOTS];
+    for (uint32_t k = 0; k < n; ++k) {
+        s[k] = slots[k];
+        s[k].iso = 0.0;
+    }
+    return iso_meshes_slots_key(s, n, cell_size, fields_key);
+}
+#endif
+
 bool iso_meshes_current(const IsoMeshes* m, uint64_t slots_key) {
     return m && m->key == slots_key && !m->job;
 }
@@ -829,16 +842,29 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
     const uint64_t key = iso_meshes_slots_key(slots, n, cell_size, fields_key);
     fkey = fkey ? fkey : 1;
 #if MD_ENABLE_GPU
-    // A job under way: on with it if it makes what is wanted, else dropped (the mesh shown stays until the
-    // next one is done)
-    if (m->job && m->job_key != key) job_cancel(m);
+    // A job under way: on with it if it makes what is wanted, or that at an earlier isovalue, whose mesh is shown on
+    // the way: an isovalue dragged changes every frame, and dropping the job for each would show none of them until
+    // the drag pauses. Dropped for anything else, and when the mesh shown is what is wanted again (the mesh shown
+    // stays until the next one is done)
+    const uint64_t key_any_iso = slots_key_any_iso(slots, n, cell_size, fields_key);
+    if (m->job && m->job_key != key && (m->job_key_any_iso != key_any_iso || m->key == key)) job_cancel(m);
     if (m->job) {
-        if (job_poll(m, state) != 0) return m->ok;
-        // it failed: extracted now (the CPU path)
-        return extract_now(m, state, slots, n, cell_size, key);
+        const bool wanted = m->job_key == key;
+        const int  status = job_poll(m, state);
+        if (status == 1) return m->ok;
+        if (wanted) {
+            if (status == 2) return m->ok;
+            // it failed: extracted now (the CPU path)
+            return extract_now(m, state, slots, n, cell_size, key);
+        }
+        // of an earlier isovalue: on to the one wanted, whether or not it failed
+        if (status == 2) m->interim = true;
     }
 #endif
-    if (key == m->key) return m->ok;
+    if (key == m->key) {
+        m->interim = false;
+        return m->ok;
+    }
 
     for (uint32_t k = 0; k < n; ++k) {
         if (!slots[k].field || !(slots[k].iso > 0.0)) {
@@ -861,6 +887,7 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
         md_temp_end(temp);
         if (set == 0) return m->ok;     // being made: the meshes shown stay
         if (set > 0 && job_start(m, state, slots, n, cell_size, key)) {
+            m->job_key_any_iso = key_any_iso;
             if (job_poll(m, state) != 0) return m->ok;
         }
         // no set or no job: on the CPU
@@ -877,6 +904,7 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
 static bool extract_now(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t key) {
     m->key = key;
     m->ok  = false;
+    m->interim = false;
     drop_gpu_xyz(m, state);
 
     const md_tick_t t0 = md_tick_now();
@@ -1261,9 +1289,13 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
     field_build_begin(em, state, field_key, spec);
     if (!ok) return 0;
 
-    // Coloured by a field: the field at the vertices
+    // Coloured by a field: the field at the vertices. Not of a mesh shown on the way to another isovalue, which goes
+    // uncoloured: its values would be late or come and go with every mesh, and take the GPU from the next one
     bool vertex_field = false;
-    if (es.coloring == SurfaceColoring::Field && surface_field_available(es.field_kind, state->mold.sys)) {
+    if (em.meshes.interim) {
+        em.values_key = 0;
+        em.span = {};
+    } else if (es.coloring == SurfaceColoring::Field && surface_field_available(es.field_kind, state->mold.sys)) {
         // What the values are of: the field (its kind, the frame) and the vertices
         uint64_t source = md_hash64(&es.field_kind, sizeof(es.field_kind), 0x5f1e1d);
         source = md_hash64(&state->animation.frame, sizeof(state->animation.frame), source);

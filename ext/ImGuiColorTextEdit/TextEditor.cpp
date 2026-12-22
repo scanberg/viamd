@@ -245,7 +245,7 @@ bool TextEditor::render(const char* title, const ImVec2& size, ImGuiChildFlags c
 
 	// handle change tracking if there is a callback in place
 	if (delayedChangeCallback && delayedChangeDetected) {
-		if (std::chrono::system_clock::now() > delayedChangeReportTime) {
+		if (ImGui::GetTime() > delayedChangeReportTime) {
 			delayedChangeCallback();
 			delayedChangeDetected = false;
 		}
@@ -1179,7 +1179,7 @@ bool TextEditor::updateState() {
 	if (document.isUpdated()) {
 		if (delayedChangeCallback && !delayedChangeDetected) {
 			delayedChangeDetected = true;
-			delayedChangeReportTime = std::chrono::system_clock::now() + delayedChangeDelay;
+			delayedChangeReportTime = ImGui::GetTime() + delayedChangeDelay;
 		}
 	}
 
@@ -8573,7 +8573,7 @@ bool TextEditor::AutoComplete::render(Document& document, Cursors& cursors, Type
 	// see if we need to activate autocomplete mode
 	if (requestActivation) {
 		// apply popup delay
-		if (std::chrono::system_clock::now() > activationTime) {
+		if (ImGui::GetTime() > activationTime) {
 			// reset activation flag
 			requestActivation = false;
 
@@ -8779,7 +8779,7 @@ void TextEditor::AutoComplete::start(Cursors& cursors) {
 	// request start of autocomplete mode (can't be done here as the Dear ImGui context might not be right)
 	requestActivation = true;
 	currentLocation = cursors.getMain().getSelectionEnd();
-	activationTime = std::chrono::system_clock::now() + configuration.triggerDelay;
+	activationTime = ImGui::GetTime() + static_cast<double>(configuration.triggerDelay) / 1000.0;
 }
 
 

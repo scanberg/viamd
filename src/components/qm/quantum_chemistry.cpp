@@ -14,7 +14,8 @@
 #include <gfx/isomesh_utils.h>
 #include <iso_meshes.h>
 #include <gfx/gl_utils.h>
-#include <gfx/immediate_draw_utils.h>
+#include <view_panels.h>
+#include <md_gl_list.h>
 
 #include <md_gto.h>
 #include <md_gto_iso.h>
@@ -1348,8 +1349,8 @@ struct QuantumChemistry : viamd::EventHandler {
     // the scratch volume. It reads state.gpu_* at the point of use, for the same reason.
 #endif
 
-    // GL representations
-    md_gl_rep_t gl_rep = {};
+    // The colours of the atoms of the system in the orbital window, those of the QM atoms alone
+    md_gl_buffer_t gl_color = {};
 
     int homo_idx[2] = {};
     int lumo_idx[2] = {};
@@ -1497,9 +1498,7 @@ struct QuantumChemistry : viamd::EventHandler {
         Volume   vol[16] = {};
         int      vol_mo_idx[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
         SpinChannel vol_mo_type[16] = {};
-        uint32_t iso_tex[16] = {};      // RGBA16F: the panel's isosurfaces, premultiplied HDR
-        uint32_t out_tex[16] = {};      // RGBA8: the finished panel
-        uint32_t out_fbo = 0;
+        ViewPanels panels = {};         // The isosurfaces of an orbital each
         uint64_t render_hash = 0;       // of everything the panels were last rendered from: they are redrawn when it changes
         int num_x  = 3;
         int num_y  = 3;
@@ -1519,7 +1518,6 @@ struct QuantumChemistry : viamd::EventHandler {
             .colors = {{0.f, 75.f/255.f, 135.f/255.f, 0.75f}, {1.0f, 205.f/255.f, 0.f, 0.75f}},
         };
 
-        GBuffer gbuf = {};
         PickingSurface picking_surface = {};
         Camera camera = {};
         ViewTransform target;
@@ -1531,9 +1529,7 @@ struct QuantumChemistry : viamd::EventHandler {
     struct Nto {
         bool show_window = false;
         Volume   vol[2] = {};
-        uint32_t iso_tex[2] = {};       // RGBA16F: the panel's isosurfaces, premultiplied HDR
-        uint32_t out_tex[2] = {};       // RGBA8: the finished panel
-        uint32_t out_fbo = 0;
+        ViewPanels panels = {};         // The isosurfaces of a density each
         uint64_t render_hash = 0;       // of everything the panels were last rendered from: they are redrawn when it changes
         PanelMeshes mesh = {};
 
@@ -1543,7 +1539,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
         md_array(uint32_t) atom_group_idx = nullptr;
 
-        md_gl_rep_t gl_rep = {0};
+        md_gl_buffer_t gl_color = {};       // Of the atoms, by the group they are in
 
         size_t transition_matrix_dim = 0;
         float* transition_matrix = nullptr;
@@ -1575,7 +1571,6 @@ struct QuantumChemistry : viamd::EventHandler {
             bool show_angle = false;
         } dipole;
 
-        GBuffer gbuf = {};
         PickingSurface picking_surface = {};
         Camera camera = {};
 		ViewTransform target = {};
@@ -1638,17 +1633,14 @@ struct QuantumChemistry : viamd::EventHandler {
             int32_t  nto = -1;                  // the NTO pair (orbital route)
         } pin;
 
-        GBuffer  gbuf = {};
-        uint32_t iso_tex[2] = {};
-        uint32_t out_tex[2] = {};
-        uint32_t out_fbo = 0;
+        ViewPanels panels = {};
         isomesh::Target mesh_target[2] = {};
         bool     converged = true;      // both images final: no redraw until something changes
         uint64_t render_hash = 0;
         PickingSurface picking_surface = {};
         Camera camera = {};
         ViewTransform target = {};
-        md_gl_rep_t gl_rep = {};
+        md_gl_buffer_t gl_color = {};   // Of the atoms, by their element
     } ctv;
 
     void ctv_entry_free(CtViews::Entry* e) {
@@ -1678,13 +1670,10 @@ struct QuantumChemistry : viamd::EventHandler {
         ctv_cache_clear();
         md_array_free(ctv.cache, md_get_heap_allocator());
         for (int i = 0; i < 2; ++i) {
-            if (ctv.iso_tex[i]) gl::free_texture(&ctv.iso_tex[i]);
-            if (ctv.out_tex[i]) gl::free_texture(&ctv.out_tex[i]);
             isomesh::target_free(&ctv.mesh_target[i]);
         }
-        if (ctv.out_fbo) glDeleteFramebuffers(1, &ctv.out_fbo);
-        if (ctv.gbuf.fbo) gbuffer_free(&ctv.gbuf);
-        md_gl_rep_destroy(ctv.gl_rep);
+        view_panels_free(&ctv.panels);
+        md_gl_buffer_free(&ctv.gl_color);
         const bool   show = ctv.show;           // preferences, not data
         const float  width_frac = ctv.width_frac;
         const double iso_val = ctv.iso_val;
@@ -2075,6 +2064,10 @@ struct QuantumChemistry : viamd::EventHandler {
                     panel_meshes_free(&nto.mesh, app);
                 }
                 ctv_free();
+                view_panels_free(&orb.panels);
+                view_panels_free(&nto.panels);
+                md_gl_buffer_free(&gl_color);
+                md_gl_buffer_free(&nto.gl_color);
 #if MD_ENABLE_GPU
                 delete critical_points.vol_run;
                 critical_points.vol_run = nullptr;
@@ -2156,7 +2149,7 @@ struct QuantumChemistry : viamd::EventHandler {
             }
             case viamd::EventType_ViamdRenderTransparent: {
                 MD_ASSERT(e.payload_type == viamd::EventPayloadType_ApplicationState);
-				const ApplicationState& state = *(ApplicationState*)e.payload;
+				ApplicationState& state = *(ApplicationState*)e.payload;
 
                 md_temp_scope_t temp = md_temp_begin_in(state.allocator.frame);
                 MD_DEFER { md_temp_end(temp); };
@@ -2453,12 +2446,12 @@ struct QuantumChemistry : viamd::EventHandler {
     // highlight's colour, a selected one inside a ring of the selection's; while any are selected, the others
     // keep only part of their colour, as atoms do. Sizes are in Å, so they scale with the view as the atoms do
     // (and an orthographic view does not make them huge, as points of a size by depth did).
-    void draw_critical_points(const ApplicationState& state, md_temp_scope_t temp) {
+    void draw_critical_points(ApplicationState& state, md_temp_scope_t temp) {
         const md_topo_extremum_graph_t& g = critical_points.simp_graph;
         const size_t num_cp = g.num_vertices;
 
-        immediate::Scope scope(state.gfx.overlay, "qm_critical_points");
-        immediate::set_picking_base_idx(scope, critical_points.picking_range.beg);
+        md_gl_list_t* list = &state.gfx.overlay;
+        const uint32_t pick = critical_points.picking_range.beg;
 
         const md_float4x4_t view = camera_world_to_view_matrix(state.view.camera);
         const md_float3_t right = {view[0][0], view[1][0], view[2][0]};
@@ -2481,7 +2474,7 @@ struct QuantumChemistry : viamd::EventHandler {
         // paths, from a ring critical point to the cage critical points beside it (md_topo traces each from the
         // saddle, so a graph's edge runs from it)
         if (critical_points.show_paths && g.num_edges > 0) {
-            immediate::Vertex* v = md_temp_alloc_array(temp, immediate::Vertex, 6 * g.num_edges);
+            md_gl_vertex_t* v = md_temp_alloc_array(temp, md_gl_vertex_t, 6 * g.num_edges);
             size_t n = 0;
             for (size_t i = 0; i < g.num_edges; ++i) {
                 const uint32_t i0 = g.edges[i].from, i1 = g.edges[i].to;
@@ -2496,14 +2489,10 @@ struct QuantumChemistry : viamd::EventHandler {
                 const md_float3_t q[4] = {p0 - d, p0 + d, p1 + d, p1 - d};
                 const int tri[6] = {0, 1, 2, 0, 2, 3};
                 for (int k = 0; k < 6; ++k) {
-                    v[n].coord = q[tri[k]];
-                    v[n].color = col;
-                    v[n].normal = back;
-                    v[n].picking_idx = 0xFFFFFFFF;   // a path is not a point to pick
-                    n++;
+                    v[n++] = { .xyz = q[tri[k]], .color = col, .normal = back, .pick = UINT32_MAX };   // a path is not a point to pick
                 }
             }
-            immediate::triangles(scope, v, n);
+            md_gl_list_triangles(list, v, n, nullptr);
         }
 
         // The points, farthest first
@@ -2528,19 +2517,15 @@ struct QuantumChemistry : viamd::EventHandler {
         const float saturation = any_selected ? state.selection.color.saturation : 1.0f;
 
         // At most four discs a point: the highlight's ring, the selection's, the outline, the fill
-        immediate::Vertex* v = md_temp_alloc_array(temp, immediate::Vertex, num_cp * 4 * SEG * 3);
+        md_gl_vertex_t* v = md_temp_alloc_array(temp, md_gl_vertex_t, num_cp * 4 * SEG * 3);
         size_t n = 0;
-        auto disc = [&](md_float3_t c, float r, md_float4_t color, uint32_t picking_idx) {
+        auto disc = [&](md_float3_t c, float r, md_float4_t color, uint32_t i) {
             const uint32_t col = convert_color(color);
             const md_float3_t u = right * r, w = up * r;
             for (int k = 0; k < SEG; ++k) {
                 const md_float3_t e[3] = {c, c + u * circle[k].x + w * circle[k].y, c + u * circle[k + 1].x + w * circle[k + 1].y};
                 for (int j = 0; j < 3; ++j) {
-                    v[n].coord = e[j];
-                    v[n].color = col;
-                    v[n].normal = back;
-                    v[n].picking_idx = picking_idx;
-                    n++;
+                    v[n++] = { .xyz = e[j], .color = col, .normal = back, .pick = pick + i };
                 }
             }
         };
@@ -2557,7 +2542,7 @@ struct QuantumChemistry : viamd::EventHandler {
             const md_float4_t fill = (any_selected && !selected) ? tint_color(style.color, style.color, 0.0f, saturation) : style.color;
             disc(c, r * 0.78f, fill, i);
         }
-        immediate::triangles(scope, v, n);
+        md_gl_list_triangles(list, v, n, nullptr);
     }
 
     void reset_data() {
@@ -2572,11 +2557,8 @@ struct QuantumChemistry : viamd::EventHandler {
         // the system it was built from, released by free_system_data.
         md_topo_gpu_context_destroy(critical_points.topo_ctx);
 #endif
-        //md_gl_mol_destroy(gl_mol);
-        md_gl_rep_destroy(gl_rep);
-        gl_rep = {};
-        // Zeroed with nto below, which would leave its slot taken for good: one for each system loaded
-        md_gl_rep_destroy(nto.gl_rep);
+        md_gl_buffer_free(&gl_color);
+        md_gl_buffer_free(&nto.gl_color);
         ctv_free();
         num_qm_atoms = 0;
         num_mos = 0;
@@ -2633,6 +2615,20 @@ struct QuantumChemistry : viamd::EventHandler {
         opt = QuantumChemistry::Opt{};
     }
 
+    // Colours of the QM atoms as those of the atoms of the system, of which the others are not shown
+    static void set_qm_atom_colors(md_gl_buffer_t* buffer, const md_system_t& sys, const QmAtoms& qm, const uint32_t* qm_colors) {
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        const size_t num_atoms = sys.atom.count;
+        uint32_t* colors = md_temp_alloc_array(temp, uint32_t, num_atoms);
+        md_memset(colors, 0, num_atoms * sizeof(uint32_t));
+        for (size_t i = 0; i < qm.count; ++i) {
+            const size_t atom = qm_to_system_atom(qm, i);
+            if (atom < num_atoms) colors[atom] = qm_colors[i];
+        }
+        md_gl_buffer_set(buffer, MD_GL_RGBA8, num_atoms, colors);
+    }
+
     void update_nto_group_colors(const md_system_t& sys) {
         QmAtoms qm = {};
         if (!es_qm_atoms(&qm, sys)) return;
@@ -2656,7 +2652,7 @@ struct QuantumChemistry : viamd::EventHandler {
             colors[i] = color;
         }
 
-        md_gl_rep_set_atom_colors(nto.gl_rep, 0, (uint32_t)num_atoms, colors, 0);
+        set_qm_atom_colors(&nto.gl_color, sys, qm, colors);
         nto.render_hash = 0;
     }
 
@@ -2725,8 +2721,7 @@ struct QuantumChemistry : viamd::EventHandler {
             reset_view(&default_view, state.mold.state);
         }
 
-        gl_rep = md_gl_rep_create(state.mold.gl_mol);
-        md_gl_rep_set_atom_colors(gl_rep, 0, (uint32_t)num_colors, colors, 0);
+        md_gl_buffer_set(&gl_color, MD_GL_RGBA8, num_colors, colors);
         orb.render_hash = 0;
 
 					const md_atomic_number_t* atom_z = qm.atomic_number;
@@ -2783,7 +2778,6 @@ struct QuantumChemistry : viamd::EventHandler {
             // structure in front of the user and then invited them to read charge
             // transfer off it.
             nto.group.count = 1;
-            nto.gl_rep = md_gl_rep_create(state.mold.gl_mol);
             update_nto_group_colors(state.mold.sys);
 
             // Callculate ballpark scaling factor for dipole vectors
@@ -2814,7 +2808,6 @@ struct QuantumChemistry : viamd::EventHandler {
             picking_surface_init(&ctv.picking_surface, interaction_surface_flow);
             ctv.target = default_view;
             ctv.camera = ctv.target;
-            ctv.gl_rep = md_gl_rep_create(state.mold.gl_mol);
             {
                 QmAtoms qm = {};
                 if (es_qm_atoms(&qm, state.mold.sys) && qm.count > 0) {
@@ -2822,7 +2815,7 @@ struct QuantumChemistry : viamd::EventHandler {
                     MD_DEFER { md_temp_end(temp); };
                     uint32_t* colors = md_temp_alloc_array(temp, uint32_t, qm.count);
                     for (size_t i = 0; i < qm.count; ++i) colors[i] = qm.atomic_number ? md_atomic_number_cpk_color(qm.atomic_number[i]) : U32_MAGENTA;
-                    md_gl_rep_set_atom_colors(ctv.gl_rep, 0, (uint32_t)qm.count, colors, 0);
+                    set_qm_atom_colors(&ctv.gl_color, state.mold.sys, qm, colors);
                 }
             }
             ctv.initialized = true;
@@ -7755,6 +7748,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         if (norm_modes && atom_coord) {
 
 #if 0
+                            // By the velocities, for the motion blur to show it. md_gl_mol_set_xyz takes positions alone now
                             md_temp_scope_t temp = md_temp_begin();
                             MD_DEFER { md_temp_end(temp); };
 
@@ -8242,18 +8236,8 @@ struct QuantumChemistry : viamd::EventHandler {
             int width  = MD_MAX(1, (int)(orb_win_sz.x * io.DisplayFramebufferScale.x));
             int height = MD_MAX(1, (int)(orb_win_sz.y * io.DisplayFramebufferScale.y));
 
-            auto& gbuf = orb.gbuf;
-            if ((int)gbuf.width != width || (int)gbuf.height != height) {
-                gbuffer_init(&gbuf, width, height);
-                for (int i = 0; i < (int)MD_COUNTOF(orb.iso_tex); ++i) {
-                    if (orb.iso_tex[i]) gl::free_texture(&orb.iso_tex[i]);
-                    if (orb.out_tex[i]) gl::free_texture(&orb.out_tex[i]);
-                }
-            }
-            for (int i = 0; i < num_mos; ++i) {
-                if (!orb.iso_tex[i]) gl::init_texture_2D(&orb.iso_tex[i], width, height, GL_RGBA16F);
-                if (!orb.out_tex[i]) gl::init_texture_2D(&orb.out_tex[i], width, height, GL_RGBA8);
-            }
+            view_panels_resize(&orb.panels, width, height, num_mos);
+            const md_gl_gbuffer_t& gbuf = orb.panels.gbuffer;
 
             for (int i = 0; i < num_mos; ++i) {
                 ImGui::PushID(i);
@@ -8279,9 +8263,9 @@ struct QuantumChemistry : viamd::EventHandler {
                         InteractionSurfaceHitArgs hit_args = {
                             .picking_surface = &orb.picking_surface,
                             .picking_handler = state.picking_handler,
-                            .fbo = orb.gbuf.fbo,
-                            .width = orb.gbuf.width,
-                            .height = orb.gbuf.height,
+                            .fbo = gbuf.fbo,
+                            .width = (uint32_t)width,
+                            .height = (uint32_t)height,
                             .clip_to_world = clip_to_world,
                         };
                         interaction_surface_hit_extract(&hit, surface_state, hit_args);
@@ -8333,7 +8317,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                     char buf[32];
                     snprintf(buf, sizeof(buf), "%i %s", mo_idx + 1, lbl);
-                    draw_list->AddImage((ImTextureID)(intptr_t)orb.out_tex[i], p0, p1, { 0,1 }, { 1,0 });
+                    draw_list->AddImage((ImTextureID)(intptr_t)orb.panels.image[i], p0, p1, { 0,1 }, { 1,0 });
                     draw_list->AddText(text_pos_bl, ImColor(0, 0, 0), buf);
 
                     // The energy label is dropped, not faked, when the file carries no energies
@@ -8413,7 +8397,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
             // The panels are only redrawn when something they show changed, or while their meshes are refined
             // over the frames: a static grid costs nothing
-            uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), (uint64_t)gl_rep.id);
+            uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), view_panels_hash(state));
             {
                 render_hash = md_hash64(&state.settings.isosurface_rendering, sizeof(state.settings.isosurface_rendering), render_hash);
                 if (mesh_mode) {
@@ -8430,99 +8414,16 @@ struct QuantumChemistry : viamd::EventHandler {
                 render_hash = md_hash64(&proj_mat, sizeof(proj_mat), render_hash);
                 render_hash = md_hash64(&orb.iso, sizeof(orb.iso), render_hash);
                 render_hash = md_hash64(&state.settings.exact_isosurfaces, sizeof(state.settings.exact_isosurfaces), render_hash);
-                render_hash = md_hash64(&state.visuals.tonemapping, sizeof(state.visuals.tonemapping), render_hash);
-                render_hash = md_hash64(&state.visuals.shading, sizeof(state.visuals.shading), render_hash);
-                render_hash = md_hash64(&state.mold.gpu_buffers_version, sizeof(state.mold.gpu_buffers_version), render_hash);
-                // Baked into the picking buffer, which hovering reads
-                const md_gl_picking_offset_t picking_offset = gl_picking_offset(state);
-                render_hash = md_hash64(&picking_offset, sizeof(picking_offset), render_hash);
                 render_hash = render_hash ? render_hash : 1;
             }
 
-            if (gl_rep.id && (render_hash != orb.render_hash || (mesh_mode && !orb.mesh.converged))) {
+            if (gl_color.count && (render_hash != orb.render_hash || (mesh_mode && !orb.mesh.converged))) {
                 orb.render_hash = render_hash;
 
-                gbuffer_clear(&gbuf);
+                view_panels_draw_atoms(&orb.panels, &state, gl_color, view_mat, proj_mat, false);
 
-                const GLenum draw_buffers[] = { GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
-                    GL_COLOR_ATTACHMENT_PICKING, GL_COLOR_ATTACHMENT_TRANSPARENCY };
-
-                glEnable(GL_CULL_FACE);
-                glCullFace(GL_BACK);
-
-                glEnable(GL_DEPTH_TEST);
-                glDepthFunc(GL_LESS);
-                glDepthMask(GL_TRUE);
-                glEnable(GL_SCISSOR_TEST);
-
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-                glDrawBuffers((int)MD_COUNTOF(draw_buffers), draw_buffers);
-                glViewport(0, 0, gbuf.width, gbuf.height);
-                glScissor(0, 0, gbuf.width, gbuf.height);
-
-                md_gl_draw_op_t draw_op = {};
-                draw_op.type = MD_GL_REP_BALL_AND_STICK;
-                draw_op.args.ball_and_stick.ball_scale   = 1.0f;
-                draw_op.args.ball_and_stick.stick_radius = 1.0f;
-                draw_op.args.ball_and_stick.bond_orders  = true;
-                draw_op.rep = gl_rep;
-
-                md_gl_draw_args_t draw_args = {
-                    .shaders = state.gl.shaders,
-                    .draw_operations = {
-                        .count = 1,
-                        .ops = &draw_op
-                    },
-                    .view_transform = {
-                        .view_matrix = (const float*)view_mat.elem,
-                        .proj_matrix = (const float*)proj_mat.elem,
-                    },
-                    .picking_offset = gl_picking_offset(state),
-                };
-
-                md_gl_draw(&draw_args);
-
-                glDisable(GL_SCISSOR_TEST);
-
-                postprocess_pipeline::Settings postprocess_settings = {};
-                postprocess_settings.background_color = {1.f, 1.f, 1.f};
-                postprocess_settings.shading.mode = state.visuals.shading.mode;
-                postprocess_settings.shading.ambient = state.visuals.shading.ambient;
-                postprocess_settings.shading.specular = state.visuals.shading.specular;
-                postprocess_settings.shading.colors = state.visuals.shading.colors;
-                postprocess_settings.shading.light = state.visuals.shading.light;
-                postprocess_settings.shading.environment = state.visuals.shading.environment;
-                postprocess_settings.tonemap.enabled = state.visuals.tonemapping.enabled;
-                postprocess_settings.tonemap.mode = state.visuals.tonemapping.tonemapper;
-                postprocess_settings.tonemap.exposure = state.visuals.tonemapping.exposure;
-                postprocess_settings.tonemap.gamma = state.visuals.tonemapping.gamma;
-                postprocess_settings.shadows.enabled = false;
-                postprocess_settings.ssao.enabled = false;
-                postprocess_settings.dof.enabled = false;
-                postprocess_settings.fxaa.enabled = true;
-                postprocess_settings.taa.enabled = false;
-                postprocess_settings.sharpen.enabled = false;
-
-                ViewParam view_param = {
-                    .matrix = {
-                        .curr = {
-                        .view = view_mat,
-                        .proj = proj_mat,
-                        .norm = view_mat,
-                    },
-                    .inv = {
-                        .proj = inv_proj_mat,
-                    }
-                    },
-                    .clip_planes = {
-                        .near = orb.camera.near_plane,
-                        .far  = orb.camera.far_plane,
-                    },
-                    .resolution = {orb_win_sz.x, orb_win_sz.y},
-                    .fov_y = orb.camera.fov_y,
-                };
-
-                if (!orb.out_fbo) glGenFramebuffers(1, &orb.out_fbo);
+                md_gl_post_settings_t settings = visuals_post_settings(state);
+                settings.background = {1.f, 1.f, 1.f};
 
                 // Every panel is its own orbital's isosurfaces over the one opaque image they share, put
                 // through post-processing on its own: the surfaces are composited in HDR, before tone mapping
@@ -8538,10 +8439,10 @@ struct QuantumChemistry : viamd::EventHandler {
                         const size_t num_surfaces = panel_meshes_surfaces(surfaces, orb.mesh, i, colors);
                         const isomesh::RenderDesc mesh_desc = {
                             .render_target = {
-                                .depth  = orb.gbuf.tex.depth,
-                                .color  = orb.iso_tex[i],
-                                .width  = orb.gbuf.width,
-                                .height = orb.gbuf.height,
+                                .depth  = gbuf.depth,
+                                .color  = orb.panels.surfaces[i],
+                                .width  = (uint32_t)width,
+                                .height = (uint32_t)height,
                                 .clear_color = true,
                             },
                             .matrix = {
@@ -8554,12 +8455,7 @@ struct QuantumChemistry : viamd::EventHandler {
                             .shading = {
                                 .roughness = 0.3f,
                                 .ior = 1.5f,
-                                .mode = state.visuals.shading.mode,
-                                .ambient = state.visuals.shading.ambient,
-                                .specular = state.visuals.shading.specular,
-                                .colors = state.visuals.shading.colors,
-                                .light = state.visuals.shading.light,
-                                .environment = state.visuals.shading.environment,
+                                .look = settings.shading,
                             },
                             .scene_hash = render_hash,
                         };
@@ -8569,10 +8465,10 @@ struct QuantumChemistry : viamd::EventHandler {
                     } else {
                         volume::IsoRenderDesc vol_desc = {
                             .render_target = {
-                                .depth  = orb.gbuf.tex.depth,
-                                .color  = orb.iso_tex[i],
-                                .width  = orb.gbuf.width,
-                                .height = orb.gbuf.height,
+                                .depth  = gbuf.depth,
+                                .color  = orb.panels.surfaces[i],
+                                .width  = (uint32_t)width,
+                                .height = (uint32_t)height,
                                 .clear_color = true,
                             },
                             .texture = {
@@ -8593,35 +8489,16 @@ struct QuantumChemistry : viamd::EventHandler {
                             .shading = {
                                 .roughness = 0.3f,
                                 .ior = 1.5f,
-                                .mode = state.visuals.shading.mode,
-                                .ambient = state.visuals.shading.ambient,
-                                .specular = state.visuals.shading.specular,
-                                .colors = state.visuals.shading.colors,
-                                .light = state.visuals.shading.light,
-                                .environment = state.visuals.shading.environment,
+                                .look = settings.shading,
                             },
                         };
                         iso_written = volume::render_isosurfaces(vol_desc);
                     }
 
-                    postprocess_pipeline::Inputs postprocess_inputs = {};
-                    postprocess_inputs.depth = orb.gbuf.tex.depth;
-                    postprocess_inputs.color = orb.gbuf.tex.color;
-                    postprocess_inputs.normal = orb.gbuf.tex.normal;
-                    postprocess_inputs.velocity = orb.gbuf.tex.velocity;
-                    postprocess_inputs.transparency_hdr = iso_written ? orb.iso_tex[i] : 0;
-
-                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, orb.out_fbo);
-                    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, orb.out_tex[i], 0);
-                    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-                    glViewport(0, 0, orb.gbuf.width, orb.gbuf.height);
-                    postprocess_pipeline::execute(postprocess_inputs, postprocess_settings, view_param);
+                    view_panels_finish(&orb.panels, state, i, iso_written, settings, view_mat, proj_mat);
                 }
                 orb.mesh.converged = converged;
                 POP_GPU_SECTION()
-
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-                glDrawBuffer(GL_BACK);
             }
         }
         ImGui::End();
@@ -9494,18 +9371,8 @@ struct QuantumChemistry : viamd::EventHandler {
                 int width  = MD_MAX(1, (int)(win_sz.x * io.DisplayFramebufferScale.x));
                 int height = MD_MAX(1, (int)(win_sz.y * io.DisplayFramebufferScale.y));
 
-                auto& gbuf = nto.gbuf;
-                if ((int)gbuf.width != width || (int)gbuf.height != height) {
-                    gbuffer_init(&gbuf, width, height);
-                    for (int i = 0; i < (int)MD_COUNTOF(nto.iso_tex); ++i) {
-                        if (nto.iso_tex[i]) gl::free_texture(&nto.iso_tex[i]);
-                        if (nto.out_tex[i]) gl::free_texture(&nto.out_tex[i]);
-                    }
-                }
-                for (int i : nto_target_idx) {
-                    if (!nto.iso_tex[i]) gl::init_texture_2D(&nto.iso_tex[i], width, height, GL_RGBA16F);
-                    if (!nto.out_tex[i]) gl::init_texture_2D(&nto.out_tex[i], width, height, GL_RGBA8);
-                }
+                view_panels_resize(&nto.panels, width, height, 2);
+                const md_gl_gbuffer_t& gbuf = nto.panels.gbuffer;
 
                 // Draw Attachment / Detachment
                 for (int i = 0; i < 2; ++i) {
@@ -9542,9 +9409,9 @@ struct QuantumChemistry : viamd::EventHandler {
                         InteractionSurfaceHitArgs hit_args = {
                             .picking_surface = &nto.picking_surface,
                             .picking_handler = state.picking_handler,
-                            .fbo = nto.gbuf.fbo,
-                            .width = nto.gbuf.width,
-                            .height = nto.gbuf.height,
+                            .fbo = gbuf.fbo,
+                            .width = (uint32_t)width,
+                            .height = (uint32_t)height,
                             .clip_to_world = clip_to_world,
                         };
 
@@ -9594,7 +9461,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                     //char buf[32];
                     //snprintf(buf, sizeof(buf), (const char*)u8"λ: %.3f", nto_lambda[i / 2]);
-                    draw_list->AddImage((ImTextureID)(intptr_t)nto.out_tex[idx], p0, p1, { 0,1 }, { 1,0 });
+                    draw_list->AddImage((ImTextureID)(intptr_t)nto.panels.image[idx], p0, p1, { 0,1 }, { 1,0 });
                     //draw_list->AddText(text_pos_bl, ImColor(0,0,0), buf);
                     draw_list->AddText(text_pos_tl, ImColor(0,0,0), lbl);
 
@@ -9772,7 +9639,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                 // The panels are only redrawn when something they show changed, or while their meshes are
                 // refined over the frames: a static view costs nothing
-                uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), (uint64_t)nto.gl_rep.id);
+                uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), view_panels_hash(state));
                 {
                     render_hash = md_hash64(&state.settings.isosurface_rendering, sizeof(state.settings.isosurface_rendering), render_hash);
                     if (mesh_mode) {
@@ -9793,141 +9660,15 @@ struct QuantumChemistry : viamd::EventHandler {
                     const md_float4_t iso_colors[5] = { nto.col_pos, nto.col_neg, nto.col_den, nto.col_att, nto.col_det };
                     render_hash = md_hash64(iso_colors, sizeof(iso_colors), render_hash);
                     render_hash = md_hash64(&nto.link_attachment_detachment_density, sizeof(nto.link_attachment_detachment_density), render_hash);
-                    render_hash = md_hash64(&state.visuals.background, sizeof(state.visuals.background), render_hash);
-                    render_hash = md_hash64(&state.visuals.tonemapping, sizeof(state.visuals.tonemapping), render_hash);
-                    render_hash = md_hash64(&state.visuals.shading, sizeof(state.visuals.shading), render_hash);
-                    render_hash = md_hash64(&state.selection.color, sizeof(state.selection.color), render_hash);
-                    render_hash = md_hash64(&state.mold.gpu_buffers_version, sizeof(state.mold.gpu_buffers_version), render_hash);
-                    // Baked into the picking buffer, which hovering reads
-                    const md_gl_picking_offset_t picking_offset = gl_picking_offset(state);
-                    render_hash = md_hash64(&picking_offset, sizeof(picking_offset), render_hash);
                     render_hash = render_hash ? render_hash : 1;
                 }
 
                 if (render_hash != nto.render_hash || (mesh_mode && !nto.mesh.converged)) {
                     nto.render_hash = render_hash;
 
-                    gbuffer_clear(&gbuf);
-
-                    const GLenum draw_buffers[] = { GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
-                        GL_COLOR_ATTACHMENT_PICKING, GL_COLOR_ATTACHMENT_TRANSPARENCY };
-
-                    glEnable(GL_CULL_FACE);
-                    glCullFace(GL_BACK);
-
-                    glEnable(GL_DEPTH_TEST);
-                    glDepthFunc(GL_LESS);
-                    glDepthMask(GL_TRUE);
-                    glEnable(GL_SCISSOR_TEST);
-
-                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-                    glDrawBuffers((int)MD_COUNTOF(draw_buffers), draw_buffers);
-                    glViewport(0, 0, gbuf.width, gbuf.height);
-                    glScissor(0, 0, gbuf.width, gbuf.height);
-
-                    auto draw_rep = [&state](md_gl_rep_t& rep, md_gl_shaders_t& shaders, md_float4x4_t& view_mat, md_float4x4_t& proj_mat, uint32_t atom_mask = 0) {
-                        md_gl_draw_op_t draw_op = {};
-                        draw_op.type = MD_GL_REP_BALL_AND_STICK;
-                        draw_op.args.ball_and_stick.ball_scale   = 1.0f;
-                        draw_op.args.ball_and_stick.stick_radius = 1.0f;
-                        draw_op.args.ball_and_stick.bond_orders  = true;
-                        draw_op.rep = rep;
-
-                        md_gl_draw_args_t draw_args = {
-                            .shaders = shaders,
-                            .draw_operations = {
-                                .count = 1,
-                                .ops = &draw_op
-                            },
-                            .view_transform = {
-                                .view_matrix = (const float*)view_mat.elem,
-                                .proj_matrix = (const float*)proj_mat.elem,
-                            },
-
-                            .picking_offset = gl_picking_offset(state),
-
-                            .atom_mask = atom_mask,
-                        };
-
-                        md_gl_draw(&draw_args);
-                    };
-
-                    draw_rep(nto.gl_rep, state.gl.shaders, view_mat, proj_mat);
-
-                    // The marks of the selection and the highlight, put over each panel as it is presented
-                    const bool draw_marks = !md_bitmask_empty(&state.selection.selection_mask) || !md_bitmask_empty(&state.selection.highlight_mask);
-                    if (draw_marks) {
-                        PUSH_GPU_SECTION("Marks")
-                        gbuffer_marks_begin(&gbuf);
-                        draw_rep(nto.gl_rep, state.gl.shaders_marks, view_mat, proj_mat, AtomBit_Marked);
-                        gbuffer_marks_end(&gbuf);
-                        POP_GPU_SECTION()
-                    }
-
-                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-                    glViewport(0, 0, gbuf.width, gbuf.height);
-                    glDrawBuffer(GL_COLOR_ATTACHMENT_TRANSPARENCY);
-                    glClearColor(0, 0, 0, 0);   // premultiplied: nothing
-                    glClear(GL_COLOR_BUFFER_BIT);
-                    glDepthFunc(GL_LESS);
-                    glDepthMask(0);
-                    glColorMask(1,1,1,1);
-
-                    PUSH_GPU_SECTION("Postprocessing")
-                    postprocess_pipeline::Settings postprocess_settings = {};
-                    postprocess_pipeline::Inputs postprocess_inputs = {};
-
-                    postprocess_settings.background_color = state.visuals.background.color;
-                    postprocess_settings.shading.mode = state.visuals.shading.mode;
-                    postprocess_settings.shading.ambient = state.visuals.shading.ambient;
-                    postprocess_settings.shading.specular = state.visuals.shading.specular;
-                    postprocess_settings.shading.colors = state.visuals.shading.colors;
-                    postprocess_settings.shading.light = state.visuals.shading.light;
-                    postprocess_settings.shading.environment = state.visuals.shading.environment;
-                    postprocess_settings.tonemap.enabled = state.visuals.tonemapping.enabled;
-                    postprocess_settings.tonemap.mode = state.visuals.tonemapping.tonemapper;
-                    postprocess_settings.tonemap.exposure = state.visuals.tonemapping.exposure;
-                    postprocess_settings.tonemap.gamma = state.visuals.tonemapping.gamma;
-                    postprocess_settings.shadows.enabled = false;
-                    postprocess_settings.ssao.enabled = false;
-                    postprocess_settings.dof.enabled = false;
-                    postprocess_settings.fxaa.enabled = true;
-                    postprocess_settings.taa.enabled = false;
-                    postprocess_settings.sharpen.enabled = false;
-
-                    postprocess_inputs.depth = nto.gbuf.tex.depth;
-                    postprocess_inputs.color = nto.gbuf.tex.color;
-                    postprocess_inputs.normal = nto.gbuf.tex.normal;
-                    postprocess_inputs.velocity = nto.gbuf.tex.velocity;
-                    postprocess_inputs.transparency = nto.gbuf.tex.transparency;
-                    if (draw_marks) {
-                        postprocess_inputs.marks = nto.gbuf.tex.marks;
-                        postprocess_inputs.marks_group = nto.gbuf.tex.marks_group;
-                        marks_settings(&postprocess_settings, state, 1.0f, MD_MAX(1, (int)roundf(ImGui::GetIO().DisplayFramebufferScale.x)));
-                    }
-
-                    ViewParam view_param = {
-                        .matrix = {
-                            .curr = {
-                            .view = view_mat,
-                            .proj = proj_mat,
-                            .norm = view_mat,
-                        },
-                        .inv = {
-                            .proj = inv_proj_mat,
-                        }
-                        },
-                        .clip_planes = {
-                            .near = nto.camera.near_plane,
-                            .far  = nto.camera.far_plane,
-                        },
-                        .resolution = {win_sz.x, win_sz.y},
-                        .fov_y = nto.camera.fov_y,
-                    };
-                    POP_GPU_SECTION()
-
-                    glDisable(GL_SCISSOR_TEST);
-                    if (!nto.out_fbo) glGenFramebuffers(1, &nto.out_fbo);
+                    // With the marks of the selection and the highlight, put over each panel as it is presented
+                    view_panels_draw_atoms(&nto.panels, &state, nto.gl_color, view_mat, proj_mat, true);
+                    const md_gl_post_settings_t settings = visuals_post_settings(state);
 
                     // Every panel is its own density's isosurfaces over the opaque image (and selection) the two
                     // share, put through post-processing on its own: the surfaces are composited in HDR
@@ -9966,10 +9707,10 @@ struct QuantumChemistry : viamd::EventHandler {
                             const size_t num_surfaces = panel_meshes_surfaces(surfaces, nto.mesh, i, sheet_colors);
                             const isomesh::RenderDesc mesh_desc = {
                                 .render_target = {
-                                    .depth  = nto.gbuf.tex.depth,
-                                    .color  = nto.iso_tex[i],
-                                    .width  = nto.gbuf.width,
-                                    .height = nto.gbuf.height,
+                                    .depth  = gbuf.depth,
+                                    .color  = nto.panels.surfaces[i],
+                                    .width  = (uint32_t)width,
+                                    .height = (uint32_t)height,
                                     .clear_color = true,
                                 },
                                 .matrix = {
@@ -9982,12 +9723,7 @@ struct QuantumChemistry : viamd::EventHandler {
                                 .shading = {
                                     .roughness = 0.3f,
                                     .ior = 1.5f,
-                                    .mode = postprocess_settings.shading.mode,
-                                    .ambient = postprocess_settings.shading.ambient,
-                                    .specular = postprocess_settings.shading.specular,
-                                    .colors = postprocess_settings.shading.colors,
-                                    .light = postprocess_settings.shading.light,
-                                    .environment = postprocess_settings.shading.environment,
+                                    .look = settings.shading,
                                 },
                                 .scene_hash = render_hash,
                             };
@@ -9997,10 +9733,10 @@ struct QuantumChemistry : viamd::EventHandler {
                         } else if (enabled) {
                             volume::IsoRenderDesc vol_desc = {
                                 .render_target = {
-                                    .depth  = nto.gbuf.tex.depth,
-                                    .color  = nto.iso_tex[i],
-                                    .width  = nto.gbuf.width,
-                                    .height = nto.gbuf.height,
+                                    .depth  = gbuf.depth,
+                                    .color  = nto.panels.surfaces[i],
+                                    .width  = (uint32_t)width,
+                                    .height = (uint32_t)height,
                                     .clear_color = true,
                                 },
                                 .texture = {
@@ -10021,31 +9757,16 @@ struct QuantumChemistry : viamd::EventHandler {
                                 .shading = {
                                     .roughness = 0.3f,
                                     .ior = 1.5f,
-                                    .mode = postprocess_settings.shading.mode,
-                                    .ambient = postprocess_settings.shading.ambient,
-                                    .specular = postprocess_settings.shading.specular,
-                                    .colors = postprocess_settings.shading.colors,
-                                    .light = postprocess_settings.shading.light,
-                                    .environment = postprocess_settings.shading.environment,
+                                    .look = settings.shading,
                                 },
                             };
                             iso_written = volume::render_isosurfaces(vol_desc);
                         }
 
-                        postprocess_inputs.transparency_hdr = iso_written ? nto.iso_tex[i] : 0;
-                        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, nto.out_fbo);
-                        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, nto.out_tex[i], 0);
-                        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-                        glViewport(0, 0, nto.gbuf.width, nto.gbuf.height);
-                        postprocess_pipeline::execute(postprocess_inputs, postprocess_settings, view_param);
+                        view_panels_finish(&nto.panels, state, i, iso_written, settings, view_mat, proj_mat);
                     }
                     nto.mesh.converged = converged;
                     POP_GPU_SECTION();
-
-                    // Reset state
-                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-                    glDrawBuffer(GL_BACK);
-                    glDisable(GL_SCISSOR_TEST);
                 }
             }
             if (ImGui::IsWindowHovered() && nto.group.hovered_index == -1 && !viewport_hovered) {
@@ -11903,17 +11624,8 @@ struct QuantumChemistry : viamd::EventHandler {
         const int width  = MD_MAX(1, (int)(sz.x * io.DisplayFramebufferScale.x));
         const int height = MD_MAX(1, (int)(sz.y * io.DisplayFramebufferScale.y));
         // Sized before the images go into the draw list, which records the texture names
-        if ((int)ctv.gbuf.width != width || (int)ctv.gbuf.height != height) {
-            gbuffer_init(&ctv.gbuf, width, height);
-            for (int i = 0; i < 2; ++i) {
-                if (ctv.iso_tex[i]) gl::free_texture(&ctv.iso_tex[i]);
-                if (ctv.out_tex[i]) gl::free_texture(&ctv.out_tex[i]);
-            }
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (!ctv.iso_tex[i]) gl::init_texture_2D(&ctv.iso_tex[i], width, height, GL_RGBA16F);
-            if (!ctv.out_tex[i]) gl::init_texture_2D(&ctv.out_tex[i], width, height, GL_RGBA8);
-        }
+        view_panels_resize(&ctv.panels, width, height, 2);
+        const md_gl_gbuffer_t& gbuf = ctv.panels.gbuffer;
 
         md_float4_t colors[2] = { flow.style.side_color[0], flow.style.side_color[2] };
         colors[0].w = colors[1].w = 0.75f;
@@ -11935,9 +11647,9 @@ struct QuantumChemistry : viamd::EventHandler {
                 InteractionSurfaceHitArgs hit_args = {
                     .picking_surface = &ctv.picking_surface,
                     .picking_handler = state.picking_handler,
-                    .fbo = ctv.gbuf.fbo,
-                    .width = ctv.gbuf.width,
-                    .height = ctv.gbuf.height,
+                    .fbo = gbuf.fbo,
+                    .width = (uint32_t)width,
+                    .height = (uint32_t)height,
                     .clip_to_world = clip_to_world,
                 };
                 PickingHit hit = {};
@@ -11953,7 +11665,7 @@ struct QuantumChemistry : viamd::EventHandler {
             ImGui::PopID();
         }
 
-        uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), (uint64_t)ctv.gl_rep.id);
+        uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), view_panels_hash(state));
         {
             const int layout[2] = { width, height };
             render_hash = md_hash64(layout, sizeof(layout), render_hash);
@@ -11967,13 +11679,6 @@ struct QuantumChemistry : viamd::EventHandler {
             }
             render_hash = md_hash64(colors, sizeof(colors), render_hash);
             render_hash = md_hash64(orb_colors, sizeof(orb_colors), render_hash);
-            render_hash = md_hash64(&state.visuals.background, sizeof(state.visuals.background), render_hash);
-            render_hash = md_hash64(&state.visuals.tonemapping, sizeof(state.visuals.tonemapping), render_hash);
-            render_hash = md_hash64(&state.visuals.shading, sizeof(state.visuals.shading), render_hash);
-            render_hash = md_hash64(&state.selection.color, sizeof(state.selection.color), render_hash);
-            render_hash = md_hash64(&state.mold.gpu_buffers_version, sizeof(state.mold.gpu_buffers_version), render_hash);
-            const md_gl_picking_offset_t picking_offset = gl_picking_offset(state);
-            render_hash = md_hash64(&picking_offset, sizeof(picking_offset), render_hash);
             render_hash = render_hash ? render_hash : 1;
         }
 
@@ -11981,100 +11686,9 @@ struct QuantumChemistry : viamd::EventHandler {
         if (render_hash != ctv.render_hash || !ctv.converged) {
             ctv.render_hash = render_hash;
             bool converged = true;
-            GBuffer& gbuf = ctv.gbuf;
-            gbuffer_clear(&gbuf);
+            view_panels_draw_atoms(&ctv.panels, &state, ctv.gl_color, view_mat, proj_mat, true);
+            const md_gl_post_settings_t settings = visuals_post_settings(state);
 
-            const GLenum draw_buffers[] = { GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
-                                            GL_COLOR_ATTACHMENT_PICKING, GL_COLOR_ATTACHMENT_TRANSPARENCY };
-            glEnable(GL_CULL_FACE);
-            glCullFace(GL_BACK);
-            glEnable(GL_DEPTH_TEST);
-            glDepthFunc(GL_LESS);
-            glDepthMask(GL_TRUE);
-            glEnable(GL_SCISSOR_TEST);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-            glDrawBuffers((int)MD_COUNTOF(draw_buffers), draw_buffers);
-            glViewport(0, 0, gbuf.width, gbuf.height);
-            glScissor(0, 0, gbuf.width, gbuf.height);
-
-            auto draw_rep = [&state, &view_mat, &proj_mat](md_gl_rep_t rep, md_gl_shaders_t& shaders, uint32_t atom_mask) {
-                md_gl_draw_op_t draw_op = {};
-                draw_op.type = MD_GL_REP_BALL_AND_STICK;
-                draw_op.args.ball_and_stick.ball_scale   = 1.0f;
-                draw_op.args.ball_and_stick.stick_radius = 1.0f;
-                draw_op.args.ball_and_stick.bond_orders  = true;
-                draw_op.rep = rep;
-                md_gl_draw_args_t draw_args = {
-                    .shaders = shaders,
-                    .draw_operations = { .count = 1, .ops = &draw_op },
-                    .view_transform = {
-                        .view_matrix = (const float*)view_mat.elem,
-                        .proj_matrix = (const float*)proj_mat.elem,
-                    },
-                    .picking_offset = gl_picking_offset(state),
-                    .atom_mask = atom_mask,
-                };
-                md_gl_draw(&draw_args);
-            };
-            draw_rep(ctv.gl_rep, state.gl.shaders, 0);
-
-            const bool draw_marks = !md_bitmask_empty(&state.selection.selection_mask) || !md_bitmask_empty(&state.selection.highlight_mask);
-            if (draw_marks) {
-                gbuffer_marks_begin(&gbuf);
-                draw_rep(ctv.gl_rep, state.gl.shaders_marks, AtomBit_Marked);
-                gbuffer_marks_end(&gbuf);
-            }
-
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-            glViewport(0, 0, gbuf.width, gbuf.height);
-            glDrawBuffer(GL_COLOR_ATTACHMENT_TRANSPARENCY);
-            glClearColor(0, 0, 0, 0);
-            glClear(GL_COLOR_BUFFER_BIT);
-            glDepthFunc(GL_LESS);
-            glDepthMask(0);
-            glColorMask(1, 1, 1, 1);
-
-            postprocess_pipeline::Settings pp = {};
-            postprocess_pipeline::Inputs in = {};
-            pp.background_color   = state.visuals.background.color;
-            pp.shading.mode       = state.visuals.shading.mode;
-            pp.shading.ambient    = state.visuals.shading.ambient;
-            pp.shading.specular   = state.visuals.shading.specular;
-            pp.shading.colors     = state.visuals.shading.colors;
-            pp.shading.light      = state.visuals.shading.light;
-            pp.shading.environment = state.visuals.shading.environment;
-            pp.tonemap.enabled    = state.visuals.tonemapping.enabled;
-            pp.tonemap.mode       = state.visuals.tonemapping.tonemapper;
-            pp.tonemap.exposure   = state.visuals.tonemapping.exposure;
-            pp.tonemap.gamma      = state.visuals.tonemapping.gamma;
-            pp.shadows.enabled = false;
-            pp.ssao.enabled    = false;
-            pp.dof.enabled     = false;
-            pp.fxaa.enabled    = true;
-            pp.taa.enabled     = false;
-            pp.sharpen.enabled = false;
-            in.depth        = gbuf.tex.depth;
-            in.color        = gbuf.tex.color;
-            in.normal       = gbuf.tex.normal;
-            in.velocity     = gbuf.tex.velocity;
-            in.transparency = gbuf.tex.transparency;
-            if (draw_marks) {
-                in.marks       = gbuf.tex.marks;
-                in.marks_group = gbuf.tex.marks_group;
-                marks_settings(&pp, state, 1.0f, MD_MAX(1, (int)roundf(io.DisplayFramebufferScale.x)));
-            }
-            ViewParam view_param = {
-                .matrix = {
-                    .curr = { .view = view_mat, .proj = proj_mat, .norm = view_mat },
-                    .inv  = { .proj = inv_proj_mat },
-                },
-                .clip_planes = { .near = ctv.camera.near_plane, .far = ctv.camera.far_plane },
-                .resolution = { sz.x, sz.y },
-                .fov_y = ctv.camera.fov_y,
-            };
-
-            glDisable(GL_SCISSOR_TEST);
-            if (!ctv.out_fbo) glGenFramebuffers(1, &ctv.out_fbo);
             for (int i = 0; i < 2; ++i) {
                 bool iso_written = false;
                 if (shown) {
@@ -12094,10 +11708,10 @@ struct QuantumChemistry : viamd::EventHandler {
                     }
                     const isomesh::RenderDesc desc = {
                         .render_target = {
-                            .depth  = gbuf.tex.depth,
-                            .color  = ctv.iso_tex[i],
-                            .width  = gbuf.width,
-                            .height = gbuf.height,
+                            .depth  = gbuf.depth,
+                            .color  = ctv.panels.surfaces[i],
+                            .width  = (uint32_t)width,
+                            .height = (uint32_t)height,
                             .clear_color = true,
                         },
                         .matrix = {
@@ -12110,12 +11724,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         .shading = {
                             .roughness = 0.3f,
                             .ior = 1.5f,
-                            .mode = pp.shading.mode,
-                            .ambient = pp.shading.ambient,
-                            .specular = pp.shading.specular,
-                            .colors = pp.shading.colors,
-                            .light = pp.shading.light,
-                            .environment = pp.shading.environment,
+                            .look = settings.shading,
                         },
                         .scene_hash = render_hash,
                     };
@@ -12123,22 +11732,14 @@ struct QuantumChemistry : viamd::EventHandler {
                     iso_written = isomesh::render(&ctv.mesh_target[i], desc, &view_converged);
                     converged &= view_converged;
                 }
-                in.transparency_hdr = iso_written ? ctv.iso_tex[i] : 0;
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ctv.out_fbo);
-                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctv.out_tex[i], 0);
-                glDrawBuffer(GL_COLOR_ATTACHMENT0);
-                glViewport(0, 0, gbuf.width, gbuf.height);
-                postprocess_pipeline::execute(in, pp, view_param);
+                view_panels_finish(&ctv.panels, state, i, iso_written, settings, view_mat, proj_mat);
             }
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glDrawBuffer(GL_BACK);
-            glDisable(GL_SCISSOR_TEST);
             ctv.converged = converged;
         }
 
         static const char* lbl[2] = { "Hole", "Particle" };
         for (int i = 0; i < 2; ++i) {
-            dl->AddImage((ImTextureID)(intptr_t)ctv.out_tex[i], r[i].Min, r[i].Max, { 0, 1 }, { 1, 0 });
+            dl->AddImage((ImTextureID)(intptr_t)ctv.panels.image[i], r[i].Min, r[i].Max, { 0, 1 }, { 1, 0 });
             dl->AddRect(r[i].Min, r[i].Max, IM_COL32(0, 0, 0, 22));
             const ImVec2 tp = r[i].Min + ImVec2(6.0f, 4.0f);
             const ImU32 caption_col = ImGui::ColorConvertFloat4ToU32(vec_cast(md_float4_t{ colors[i].x * 0.8f, colors[i].y * 0.8f, colors[i].z * 0.8f, 1.0f }));

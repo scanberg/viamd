@@ -9,7 +9,8 @@
 // the double precision CPU path (md_gto_iso cache + mesh) does the same, slower. On the GPU the extraction is a
 // job (md_gto_iso_gpu_job_t, run as a step job: task_system.h) advanced once a frame: the mesh shown stays the
 // previous one until the job is done, so a long extraction never stalls the frame (the overlay tells how
-// far it is). The CPU path blocks.
+// far it is). An isovalue changed meanwhile does not drop the job: its mesh is shown, then the newest value's is
+// extracted. The CPU path blocks.
 //
 // Before a job, the fields go to the device (md_gto_iso_gpu_set_t), which for a large density is seconds of CPU
 // (its density matrix): a pool task does it, on a GPU stream of its own, while the mesh shown stays. The fields
@@ -70,6 +71,7 @@ struct IsoMeshes {
     uint64_t key = 0;           // of what the mesh is of
     bool     ok  = false;       // whether the last extraction succeeded (a failed one is not retried until the key changes)
     bool     on_gpu = false;    // which path made it
+    bool     interim = false;   // of an earlier isovalue than the one wanted, shown on the way to it
     double   seconds = 0.0;     // what the last extraction took
     // The vertices, bohr, where a field is evaluated (surface_field_evaluate_points): on the host, packed
     // float3, and after a GPU extraction also where the extraction left them on the device (float4 per
@@ -84,6 +86,7 @@ struct IsoMeshes {
     // it runs), of the slots whose key is job_key: until it is done the mesh above is the previous one
     struct IsoMeshJob* job = nullptr;
     uint64_t job_key = 0;
+    uint64_t job_key_any_iso = 0;   // the key without the isovalues
     uint32_t job_slots = 0;
 
     // Kept between extractions of the same fields

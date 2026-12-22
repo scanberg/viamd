@@ -10,13 +10,15 @@ namespace viamd {
 struct event_system_t {
 	md_array(Event) queue = 0;
 	md_array(EventHandler*) handlers = 0;
-    md_allocator_i* alloc = md_get_heap_allocator();
 };
 
-static event_system_t event_system = {};
+// The components are globals which register themselves as they are constructed, before main and possibly before anything
+// in this file is: which comes first is up to the order the files are linked in. So this must not need constructing, and
+// constinit has the compiler see to that.
+static constinit event_system_t event_system = {};
 
 void event_system_register_handler(EventHandler& handler) {
-	md_array_push(event_system.handlers, &handler, event_system.alloc);
+	md_array_push(event_system.handlers, &handler, md_get_heap_allocator());
 }
 
 void event_system_enqueue_event(EventType type, EventPayloadType payload_type, const void* payload, uint64_t delay_in_ms) {
@@ -36,7 +38,7 @@ void event_system_enqueue_event(EventType type, EventPayloadType payload_type, c
 		.process_time = (uint64_t)(time_now + delay_in_ticks),
 		.payload = payload,
 	};
-	md_array_push(event_system.queue, e, event_system.alloc);
+	md_array_push(event_system.queue, e, md_get_heap_allocator());
 }
 
 void event_system_broadcast_event(EventType type, EventPayloadType payload_type, const void* payload) {

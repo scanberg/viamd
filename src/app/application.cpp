@@ -26,15 +26,6 @@
 #include <nfd.h>
 #include <nfd_glfw3.h>
 
-// NFD's GTK backend: on Linux, unless it is built for the xdg-desktop-portal, which defines NFD_PORTAL. GTK is linked
-// in through nfd; the one function used here is declared rather than gtk.h included, which takes GTK's include paths.
-#if MD_PLATFORM_LINUX && !defined(NFD_PORTAL)
-#define VIAMD_NFD_GTK 1
-extern "C" void gtk_disable_setlocale(void);
-#else
-#define VIAMD_NFD_GTK 0
-#endif
-
 #include <imgui.h>
 #include <implot.h>
 #include <implot3d.h>
@@ -67,11 +58,11 @@ static struct {
 // "1,5" and a typed "1.5" reads as 1. So LC_NUMERIC stays "C", while the other categories follow the user (see
 // initialize()).
 //
-// GTK, which NFD initializes on Linux, would switch it: gtk_init calls setlocale(LC_ALL, "") unless it is told not
-// to, and it is. Nothing else is known to, and this check, once a frame, is for whatever does: loud, as that is a
-// bug to find rather than something to put right in silence. It is put back as well, so numbers stay readable
-// meanwhile. setlocale is process wide and not synchronized with the worker threads; it is only called here once
-// something else has already switched the locale under them.
+// GTK, which NFD initializes on Linux, switches it once, in NFD_Init, and initialize() puts it back right after.
+// Nothing else is known to, and this check, once a frame, is for whatever does: loud, as that is a bug to find
+// rather than something to put right in silence. It is put back as well, so numbers stay readable meanwhile.
+// setlocale is process wide and not synchronized with the worker threads; it is only called here once something
+// else has already switched the locale under them.
 static void check_c_numeric_locale() {
     const char* cur = setlocale(LC_NUMERIC, NULL);
     if (cur && strcmp(cur, "C") == 0) {
@@ -195,6 +186,12 @@ static void APIENTRY gl_callback(GLenum source, GLenum type, GLuint id, GLenum s
         return;
     }
 
+    // Nor what NVIDIA warns of in every frame that is as it should be, with the picking of the G-buffer an integer
+    // buffer: it cleared with no program in use, and blending on for the color buffer beside it alone (glEnablei)
+    if (source == GL_DEBUG_SOURCE_API && type == GL_DEBUG_TYPE_OTHER && (id == 131220 || id == 131140)) {
+        return;
+    }
+
     // A bad call inside the render loop repeats every frame. Report the 1st, 10th,
     // 100th ... occurrence of a given id and drop the rest, so a persistent error
     // stays visible without burying everything else.
@@ -312,6 +309,10 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
         glDebugMessageControl(GL_DONT_CARE, GL_DONT_CARE, GL_DONT_CARE, 0, NULL, true);
     }
 
+    // On by default in GL. Nothing here relies on it (what is dithered is dithered in the shaders), and the picking
+    // indices in RGBA8 have to be written exactly.
+    glDisable(GL_DITHER);
+
     glfwGetVersion(&data.internal_ctx.gl_info.version.major, &data.internal_ctx.gl_info.version.minor, &data.internal_ctx.gl_info.version.revision);
 
     IMGUI_CHECKVERSION();
@@ -424,15 +425,12 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
     SendMessage(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIcon);
 #endif
 
-#if VIAMD_NFD_GTK
-    // gtk_init, in NFD_Init, would call setlocale(LC_ALL, "") and take LC_NUMERIC with it. GTK is kept from touching
-    // the locale at all, and VIAMD sets it: the user's in every category but the numbers, so the dialog keeps its
-    // language, its sorting of names and its dates. This holds whenever GTK gets initialized, not only in NFD_Init.
-    gtk_disable_setlocale();
-    setlocale(LC_ALL, "");
+    const nfdresult_t nfd_result = NFD_Init();
+    // With NFD's GTK backend, NFD_Init switches every locale category to the user's: gtk_init calls setlocale(LC_ALL, ""),
+    // once per process, also when it fails. That is wanted for the dialog (its language, sorting, dates), but not for the
+    // numbers. No worker threads run yet.
     setlocale(LC_NUMERIC, "C");
-#endif
-    if (NFD_Init() != NFD_OKAY) {
+    if (nfd_result != NFD_OKAY) {
         MD_LOG_ERROR("Failed to initialize NativeFileDialog: %s", NFD_GetError());
     }
 

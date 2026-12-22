@@ -16,19 +16,22 @@
 // it has (unless desc.keep_drawing). A caller drawing into a view that is redrawn only on change (a panel) redraws
 // until 'converged'.
 //
-// A frame is five passes over the meshes (isomesh.frag: the transmittance, two layers peeled exactly, the
-// stochastic depth behind them, the radiance times visibility), each a program of its own, into a target of a sample
-// per pixel, and one pass into the mean that also puts it over the caller's target (once the mean is kept, that
-// alone), both over the pixels the surfaces' bounds cover. The mean antialiases the edges: it is of the caller's
-// jittered projections, or when there are none (proj as proj_no_jitter) of a jitter of its own over the pixel. A
-// Target holds 28 bytes per pixel for the frame and 24 for the history.
+// A frame is six passes over the meshes (isomesh.frag: two layers peeled exactly, the stochastic depth behind them, where the
+// ray entered what it is in there, the transmittance in front of each of those, the radiance times visibility; five without an
+// optical density), each a program of its own, into a target of a sample per pixel, and one pass into the mean that also puts
+// it over the caller's target (once the mean is kept, that alone), all over the pixels the surfaces' bounds cover. The mean
+// antialiases the edges: it is of the caller's jittered projections, or when there are none (proj as proj_no_jitter) of a
+// jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 20 for the history.
 
 #include <core/md_vec.h>
-#include <gfx/postprocessing_utils.h>
+#include <md_gl_post.h>
 #include <gfx/isolines.h>
 
 #include <stdint.h>
 #include <stddef.h>
+
+struct ViewParam;
+struct md_gl_gbuffer_t;
 
 namespace isomesh {
 
@@ -71,13 +74,19 @@ void mesh_free(Mesh* mesh);
 // What one view keeps between frames: the frame, the running mean, and the state it belongs to
 struct Target {
     uint32_t width = 0, height = 0;
-    uint32_t tex_frame_color = 0;      // radiance and opacity times visibility (RGBA16F)
-    uint32_t tex_frame_tod   = 0;      // log transmittance and optical depth (RG16F)
-    uint32_t tex_frame_depth = 0;      // the stochastic depth
+    uint32_t tex_frame_color = 0;      // radiance, and how much of the view it hides (RGBA16F)
+    uint32_t tex_frame_t     = 0;      // log transmittance of all (R16F)
+    uint32_t tex_frame_od    = 0;      // optical depth of what the surfaces enclose, in front of four distances (RGBA16F)
+    uint32_t tex_frame_depth = 0;      // the stochastic depth, to test against
+    uint32_t tex_frame_z     = 0;      // and to read (R32F)
+    uint32_t tex_frame_medium[2] = {}; // the last fragments in front of a random distance and the first (isomesh.frag, PASS_MEDIUM),
+                                       // RG32F and R32F: blended, which not every GPU does with RGBA32F
     uint32_t tex_peel_depth[2] = {};   // the depths of the two nearest layers (32F)
     uint32_t tex_peel_opacity  = 0;    // and their opacities (RG16F)
     uint32_t fbo_color = 0;         // tex_frame_color + tex_frame_depth
-    uint32_t fbo_tod   = 0;         // tex_frame_tod
+    uint32_t fbo_depth = 0;         // tex_frame_z + tex_frame_depth
+    uint32_t fbo_medium = 0;        // tex_frame_medium[0], [1]
+    uint32_t fbo_t     = 0;         // tex_frame_t, tex_frame_od
     uint32_t fbo_peel[2] = {};      // tex_peel_opacity + tex_peel_depth[i]
     uint32_t fbo       = 0;         // the history being written
     uint32_t tex_history_color[2] = {};
@@ -103,7 +112,8 @@ struct Surface {
     uint32_t index_count  = 0;
     md_float4x4_t   model = MD_MAT4_IDENT_INIT;      // mesh -> world
     md_float4_t   color = {1, 1, 1, 1};      // alpha: the surface's opacity
-    float    optical_density = 0.0f;    // of what it encloses, as the raycaster's (IsoRenderDesc::iso.optical_densities)
+    float    optical_density = 0.0f;    // of what it encloses, which fades to its colour, as the raycaster's
+                                        // (IsoRenderDesc::iso.optical_densities)
 
     Coloring coloring = Coloring_Uniform;
     uint32_t color_volume   = 0;        // 3D, RGBA
@@ -140,12 +150,7 @@ struct RenderDesc {
     struct {
         float roughness = 0.4f;
         float ior = 1.5f;
-        postprocess_pipeline::ShadingMode mode = postprocess_pipeline::ShadingMode_PhysicallyBased;
-        float ambient = 0.3f;
-        float specular = 0.25f;
-        postprocess_pipeline::ColorSpace colors = postprocess_pipeline::ColorSpace_Linear;
-        float light = 1.0f;
-        float environment = 1.0f;
+        md_gl_shading_t look = {};
     } shading;
 
     // Whatever else the image depends on that the desc does not show: the opaque scene behind the surfaces,
@@ -160,5 +165,9 @@ struct RenderDesc {
 // Returns true when the colour target holds this pass's result (cleared and/or drawn into). 'converged' (optional)
 // says whether the image is final: nothing changes it until the desc does.
 bool render(Target* target, const RenderDesc& desc, bool* converged = nullptr);
+
+// Opaque surfaces, into the G-buffer: lit and shadowed with the opaque geometry, whatever their alpha, and in front of
+// it or behind it as their depth has it. Before render, whose surfaces are over what the G-buffer holds.
+void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer);
 
 }  // namespace isomesh

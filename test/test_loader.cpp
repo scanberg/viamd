@@ -4,6 +4,7 @@
 
 #include <core/md_str.h>
 #include <core/md_arena_allocator.h>
+#include <md_infer.h>
 #include <md_system.h>
 
 /* loader is the table that decides which reader gets a file. It is three parallel arrays indexed by
@@ -175,11 +176,18 @@ UTEST(viamd_loader, h5md_is_a_system_and_its_own_trajectory) {
     sys_state.alloc = arena;
     ASSERT_TRUE(loader::load(&sys, &sys_state, path, state));
     EXPECT_EQ(1577u, sys.atom.count);
-    EXPECT_LT(0u, sys.bond.count);
+    /* The bonds of the file's connectivity are those given, and they are all there are: sys.bond is derived, empty
+     * until the system is inferred. */
+    const size_t num_bonds = md_bond_list_count(&sys.given_bond);
+    EXPECT_LT(0u, num_bonds);
     EXPECT_TRUE(loader::publish_run(&sys, path, MD_STR_LIT("run/h5md"), 0));
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/h5md/time"));
     ASSERT_TRUE(time != NULL);
     EXPECT_EQ(5u, time->format.shape[0]);
+    /* Inferred, as viamd does once it is loaded: the bonds of the file, none found by distance besides */
+    ASSERT_TRUE(md_system_infer(&sys, &sys_state, NULL));
+    EXPECT_EQ(num_bonds, sys.bond.count);
+    md_system_free(&sys);
     md_vm_arena_destroy(arena);
 }
 #endif
@@ -198,7 +206,6 @@ UTEST(viamd_loader, a_veloxchem_h5_stays_veloxchem) {
 /* ---- A topology without coordinates, and coordinates without atoms ------------------------------ */
 
 #include <core/md_file.h>
-#include <md_infer.h>
 #include <string.h>
 #include <stdio.h>
 

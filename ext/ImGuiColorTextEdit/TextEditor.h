@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -354,7 +353,7 @@ public:
 	// which helps in case you don't need to track every keystroke
 	inline void SetChangeCallback(std::function<void()> callback, int delay=0) {
 		delayedChangeCallback = callback;
-		delayedChangeDelay = std::chrono::milliseconds(delay);
+		delayedChangeDelay = static_cast<double>(delay) / 1000.0;
 	}
 
 	inline void ClearChangeCallback() { SetChangeCallback(nullptr); }
@@ -790,7 +789,7 @@ public:
 		bool autoInsertSingleSuggestions = false;
 
 		// delay in milliseconds between autocomplete trigger and suggestions popup
-		std::chrono::milliseconds triggerDelay{200};
+		int triggerDelay = 200;
 
 		// text label (UTF-8) used when no suggestions are available (this allows for internationalization)
 		std::string noSuggestionsLabel = "No suggestions";
@@ -1833,7 +1832,7 @@ protected:
 		bool requestDeactivation = false;
 		DocPos currentLocation;
 		DocPos startLocation;
-		std::chrono::system_clock::time_point activationTime;
+		double activationTime = 0.0; // ImGui::GetTime()
 		AutoCompleteConfig configuration;
 		AutoCompleteState state;
 		bool triggeredManually = false;
@@ -2096,8 +2095,8 @@ protected:
 	bool selectingText = false;
 	bool deletesHappened = false;
 	std::function<void()> delayedChangeCallback;
-	std::chrono::milliseconds delayedChangeDelay;
-	std::chrono::system_clock::time_point delayedChangeReportTime;
+	double delayedChangeDelay = 0.0; // seconds
+	double delayedChangeReportTime = 0.0; // ImGui::GetTime()
 	bool delayedChangeDetected = false;
 	std::function<void()> languageChangeCallback;
 

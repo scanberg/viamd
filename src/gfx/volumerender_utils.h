@@ -3,8 +3,11 @@
 #include <core/md_vec.h>
 #include <core/md_str.h>
 
-#include <gfx/postprocessing_utils.h>
+#include <md_gl_post.h>
 #include <gfx/isolines.h>
+
+struct ViewParam;
+struct md_gl_gbuffer_t;
 
 namespace volume {
 
@@ -57,8 +60,8 @@ void compute_point_color_volume(uint32_t vol_texture, const int volume_dim[3], c
 //  - clip_volume: the visible sub-box of the volume, in its model space
 
 // ISOSURFACES
-// Up to 8 isovalues, each a surface with its own colour and an optional optical density (tau): the
-// absorption accumulated while the ray is inside that surface. The surfaces are those of the trilinearly
+// Up to 8 isovalues, each a surface with its own colour and an optional optical density (tau): how fast what
+// lies inside that surface fades to its colour with the depth beneath it. The surfaces are those of the trilinearly
 // interpolated field. A point is inside the surface of value v when the density d >= v (v >= 0) or d <= v
 // (v < 0). Two ways to find them along a ray (iso.exact):
 //  - fast: one filtered sample per voxel, crossings refined between samples. A part of a surface thinner
@@ -69,7 +72,7 @@ void compute_point_color_volume(uint32_t vol_texture, const int volume_dim[3], c
 //
 // The output is linear, premultiplied radiance with coverage in alpha, blended over the target with
 // (ONE, ONE_MINUS_SRC_ALPHA). It is meant for an HDR target (RGBA16F) that is composited over the
-// scene before tone mapping (postprocess_pipeline::Inputs::transparency_hdr), and it is lit with the
+// scene before tone mapping (the radiance of md_gl_post_input_t), and it is lit with the
 // same model as the deferred compose pass so that it matches the opaque geometry.
 struct IsoRenderDesc {
     struct {
@@ -120,29 +123,29 @@ struct IsoRenderDesc {
     } field;
 
     // Lines where the field takes given values, when iso.use_field (gfx/isolines.h). Their width in pixels comes
-    // from the gradient of the field volume and ray differentials: see isosurface.frag.
+    // from the gradient of the field volume and ray differentials: see isosurface.glsl.
     IsolineDesc isolines = {};
 
-    // The model of the deferred compose pass for mode, under its lights (postprocess_pipeline::lighting).
+    // The model of the G-buffer's surfaces, under the same lights (md_gl_shading_t, md_gl_lighting).
     // Physically based: a simplified Cook-Torrance model of the colours as albedo, with the roughness in [0,1]
     // and the ior of the surfaces (1.5 ~ plastic, which is the F0 = 0.04 the compose pass uses). Basic: the
-    // colours as given, darkened away from the light down to ambient, with a highlight of strength specular
-    // (postprocess_pipeline::Settings::shading); roughness and ior are not used.
+    // colours as given, darkened away from the light down to ambient, with a highlight of strength
+    // specular; roughness and ior are not used.
     struct {
         float roughness = 0.4f;
         float ior = 1.5f;
-        postprocess_pipeline::ShadingMode mode = postprocess_pipeline::ShadingMode_PhysicallyBased;
-        float ambient = 0.3f;
-        float specular = 0.25f;
-        postprocess_pipeline::ColorSpace colors = postprocess_pipeline::ColorSpace_Linear;  // how the colours are read
-        float light = 1.0f;         // strength of the directional light (postprocess_pipeline::Settings::shading)
-        float environment = 1.0f;   // strength of the light from the surroundings
+        md_gl_shading_t look = {};
     } shading;
 };
 
 // Returns true when the colour target holds this pass's result (cleared and/or drawn into), false when
 // nothing was done (no valid volume or program), in which case a requested clear did not happen either.
 bool render_isosurfaces(const IsoRenderDesc& desc);
+
+// Opaque isosurfaces, into the G-buffer: lit and shadowed with the opaque geometry, whatever their alpha, and in front
+// of it or behind it as their depth has it. Of desc, neither the render target nor the shading. Before
+// render_isosurfaces, whose surfaces are over what the G-buffer holds.
+bool draw_isosurfaces_opaque(const IsoRenderDesc& desc, const ViewParam& view, const md_gl_gbuffer_t& gbuffer);
 
 // DIRECT VOLUME RENDERING
 // Emission-absorption through a 1D transfer function (a colour map with an alpha ramp), applied to

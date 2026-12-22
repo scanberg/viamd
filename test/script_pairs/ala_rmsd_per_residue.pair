@@ -1,9 +1,9 @@
-# RMSD of each residue fitted on its own: v1's rmsd keeps an array's sets apart; in VIAL a def with a body parameter
+# RMSD of each residue fitted on its own: v1's rmsd keeps an array's sets apart; in VIAL a def with a set parameter
 # maps over the residues
 # data: 1ALA-560ns.pdb
 === v1
 rr = rmsd(residue(:));
 === vial
-def fitted(r: body):
+def fitted(r: set):
     return rmsd(r, at(r.xyz, frame=0), weights='mass')
 rr = fitted(residue)

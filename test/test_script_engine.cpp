@@ -2,6 +2,7 @@
 #include "test_executor.h"
 
 #include <script_engine.h>
+#include <md_point_cloud.h>
 
 #include <md_system.h>
 #include <md_run.h>
@@ -323,7 +324,7 @@ UTEST(script_v2, value_plot) {
         "bb   = backbone_angles(residue)\n"
         "ca   = particle(name='CA')\n"
         "dc   = distance(ca[0], ca.xyz)\n"
-        "n    = len(ca)\n"
+        "n    = count(ca)\n"
         "ends = distance(ca[0], ca[14])\n"
         "h    = histogram(ends, axis='frame', bins=8, range=(0.0, 50.0))\n";
     script::Program* p = compile_v2(src, alloc);
@@ -352,7 +353,7 @@ UTEST(script_v2, value_plot) {
     ASSERT_TRUE(script::value_plot(&vp, mark_of("distance(ca[0], ca.xyz)"), -1, ctx, alloc));
     EXPECT_EQ((int)script::PlotKind::Histogram, (int)vp.kind);
     EXPECT_EQ(1, (int)vp.ndim);
-    EXPECT_FALSE(script::value_plot(&vp, mark_of("len(ca)"), -1, ctx, alloc));
+    EXPECT_FALSE(script::value_plot(&vp, mark_of("count(ca)"), -1, ctx, alloc));
     EXPECT_EQ((int)script::PlotKind::None, (int)vp.kind);
 
     // Over the trajectory: nothing without the evaluation; with it, once it has run, the bins and their range, and
@@ -589,8 +590,9 @@ UTEST(script_v2, program_users) {
     md_arena_allocator_destroy(alloc);
 }
 
-// Volumes: sdf and density, published with what places them; over a period made again on a thread of their own, the
-// UI asking until it is done; an sdf's structures drawn with the poses that place the volume on them
+// Point clouds: sdf and density, published as their points (script/<name>/points/...), which the volume is made from;
+// over the run or a period made on a thread of their own, the UI asking until it is done; an sdf's structures drawn
+// with the poses that place the volume on them
 UTEST(script_v2, volumes) {
     ASSERT_TRUE(peptide() != nullptr);
     md_allocator_i* alloc = md_get_heap_allocator();
@@ -600,21 +602,24 @@ UTEST(script_v2, volumes) {
         "d = density(particle(), box=((-100.0, -100.0, -100.0), (100.0, 100.0, 100.0)), samples=0.25)\n";
     script::Program* p = compile_v2(src, alloc);
     ASSERT_TRUE(script::valid(p));
-    EXPECT_EQ((uint32_t)(script::OUTPUT_VOLUME | script::OUTPUT_SDF), script::output_flags(p, MD_STR_LIT("s")));
-    EXPECT_EQ((uint32_t)script::OUTPUT_VOLUME, script::output_flags(p, MD_STR_LIT("d")));
+    EXPECT_EQ((uint32_t)(script::OUTPUT_VOLUME | script::OUTPUT_POINT_CLOUD | script::OUTPUT_SDF), script::output_flags(p, MD_STR_LIT("s")));
+    EXPECT_EQ((uint32_t)(script::OUTPUT_VOLUME | script::OUTPUT_POINT_CLOUD), script::output_flags(p, MD_STR_LIT("d")));
     script::Eval* e = script::eval_create(nullptr, p, eval_desc(), alloc);
     ASSERT_TRUE(e != nullptr);
     ASSERT_TRUE(script::eval_frames(e, p, &peptide()->sys, MD_STR_LIT("run"), nullptr, 0));
     const md_attributes_t* attrs = script::attributes(e);
-    const md_attribute_t* as = md_attributes_find(attrs, MD_STR_LIT("script/s"));
-    ASSERT_TRUE(as != nullptr);
-    ASSERT_EQ(3u, as->format.rank);
-    EXPECT_EQ(48u, as->format.shape[0]);
-    EXPECT_TRUE(md_attributes_find(attrs, MD_STR_LIT("script/s/origin")) != nullptr);
-    EXPECT_TRUE(md_attributes_find(attrs, MD_STR_LIT("script/s/basis")) != nullptr);
-    EXPECT_TRUE(md_attributes_find(attrs, MD_STR_LIT("script/d/bulk")) != nullptr);
+    EXPECT_TRUE(md_attributes_find(attrs, MD_STR_LIT("script/s")) == nullptr);
+    md_point_cloud_t pc;
+    ASSERT_TRUE(md_point_cloud_from_attributes(&pc, attrs, "script/s"));
+    md_point_cloud_grid_t g;
+    ASSERT_TRUE(md_point_cloud_grid(&g, &pc, nullptr));
+    EXPECT_EQ(48u, g.dims[0]);
+    EXPECT_EQ(-6.0, g.origin[0]);
+    md_point_cloud_t pd;
+    ASSERT_TRUE(md_point_cloud_from_attributes(&pd, attrs, "script/d"));
     const size_t nv = 48 * 48 * 48;
-    std::vector<float> full((const float*)as->data, (const float*)as->data + nv);
+    std::vector<float> full(nv);
+    ASSERT_EQ(nv, md_point_cloud_volume(full.data(), nv, nullptr, &pc, nullptr));
 
     // Over every frame, by a job: pending until it is done, then the volume published
     const md_bitset_t all = md_bitset_range(0, (uint32_t)nf);

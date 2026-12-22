@@ -258,11 +258,16 @@ bool representation_move(ApplicationState* app, bool group, uint32_t id, bool ta
 // Representations
 // ---------------------------------------------------------------------------------------------------------
 
+static void free_gl(Representation* rep) {
+    md_gl_buffer_free(&rep->gl_color);
+    md_gl_bonds_free(&rep->gl_bonds);
+    md_gl_buffer_free(&rep->glyph_color);
+    rep->glyphs_shown = false;
+}
+
 static void init_representation(ApplicationState* state, Representation* rep) {
-    rep->md_rep = md_gl_rep_create(state->mold.gl_mol);
-    // Of the glyphs of the system loaded now: one of a system before it goes
-    md_gl_rep_destroy(rep->glyph_rep);
-    rep->glyph_rep = cartoon_glyphs_rep_create(state->mold.cartoon_glyphs);
+    // Of a system before
+    free_gl(rep);
     rep->atom_mask = md_bitset_empty_set();
 
     // Default to the first per atom field the system offers, if it offers any - unless the
@@ -296,8 +301,10 @@ static void init_representation(ApplicationState* state, Representation* rep) {
 // What a copy must not share with its original: the GPU side of it and the evaluated atoms. The clone
 // evaluates its own, and must neither write into nor free the original's (each frees its own on removal).
 static void clear_owned(Representation* rep) {
-    rep->md_rep = {};
-    rep->glyph_rep = {};
+    rep->gl_color = {};
+    rep->gl_bonds = {};
+    rep->glyph_color = {};
+    rep->glyphs_shown = false;
     rep->atom_mask = {};
     rep->bond_pairs = nullptr;
     rep->bond_flags = nullptr;
@@ -376,8 +383,7 @@ void remove_representation(ApplicationState* state, size_t idx) {
     md_bitset_free(&rep.atom_mask, state->allocator.persistent);
     md_array_free(rep.bond_pairs, state->allocator.persistent);
     md_array_free(rep.bond_flags, state->allocator.persistent);
-    md_gl_rep_destroy(rep.md_rep);
-    md_gl_rep_destroy(rep.glyph_rep);
+    free_gl(&rep);
     // A readback queued for this representation's volume would land in a texture that no longer
     // exists, so let the queue run out first. Its evaluation not yet all issued is dropped first: the
     // drain then waits for what is in flight only.
@@ -659,109 +665,109 @@ bool representation_particle_type_valid(const ApplicationState& state, Represent
     }
 }
 
-md_gl_draw_op_t representation_draw_op(const Representation& rep) {
-    md_gl_draw_op_t op = {
-        .type = (md_gl_rep_type_t)rep.type,
-        .args = {},
-        .rep = rep.md_rep,
+void representation_picking(md_gl_rep_t* rep, const ApplicationState& state) {
+    MD_ASSERT(rep);
+    // One per reserved range: a base left at 0 would pick as the wrong atoms
+    rep->pick = {
+        .atom    = state.picking_range_atom.beg,
+        .bond    = state.picking_range_bond.beg,
+        .ring    = state.picking_range_ring.beg,
+        .segment = state.picking_range_backbone.beg,
+        .gap     = state.picking_range_gap.beg,
+        .extra_bond = UINT32_MAX,
     };
-    if (rep.sphere_fallback) {
-        op.type = (md_gl_rep_type_t)RepresentationType::SpaceFill;
-        op.args.space_fill.radius_scale = 1.0f;
-        return op;
+}
+
+void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* state, const Representation& rep, const RepresentationPlace& place, md_allocator_i* alloc) {
+    MD_ASSERT(batches && state);
+    // Not coloured yet, of this system
+    if (rep.gl_color.count != state->mold.sys.atom.count) return;
+
+    static_assert((int)RepresentationType::SpaceFill == MD_GL_REP_SPACE_FILL && (int)RepresentationType::Cartoon == MD_GL_REP_CARTOON, "The types of atoms are those of md_gl, in order");
+    const bool bonds_only = rep.type == RepresentationType::Bonds;
+    MD_ASSERT(rep.type <= RepresentationType::Cartoon || bonds_only);
+
+    md_gl_rep_t r = {
+        .type   = rep.sphere_fallback ? MD_GL_REP_SPACE_FILL : bonds_only ? MD_GL_REP_BONDS : (md_gl_rep_type_t)rep.type,
+        .color  = rep.gl_color,
+        .coloring = {
+            .mode      = (md_gl_color_mode_t)rep.bond_color,
+            .sharpness = rep.bond_sharpness,
+            .uniform   = convert_color(rep.bond_base_color),
+        },
+        .max_bond_length = place.max_bond_length,
+        .bond_orders     = rep.bond_orders,
+        .elastic_bonds   = rep.elastic_bonds,
+        .solid_coordinate_bonds = !rep.coordinate_bonds_dashed,
+        .chain_gaps      = rep.chain_gaps,
+        .copies = place.copies,
+        .subset = place.subset,
+    };
+    representation_picking(&r, *state);
+    if (rep.tint_scale > 0.0f || rep.saturation < 1.0f) {
+        tint_colors(&r.coloring.uniform, 1, convert_color(rep.tint_color), rep.tint_scale, rep.saturation);
     }
+
+    if (rep.sphere_fallback) {
+        r.ball = 1.0f;
+        md_gl_mol_batches(batches, &state->mold.gl_mol, &r, alloc);
+        return;
+    }
+
     switch (rep.type) {
     case RepresentationType::SpaceFill:
-        op.args.space_fill.radius_scale = rep.scale.x;
+        r.ball = rep.scale.x;
         break;
     case RepresentationType::Licorice:
-        op.args.licorice.radius = rep.scale.x;
-        op.args.licorice.color_mode = (md_gl_bond_mode_t)rep.bond_color;
-        op.args.licorice.sharpness = rep.bond_sharpness;
-        op.args.licorice.uniform_color = convert_color(rep.bond_base_color);
-        op.args.licorice.bond_orders = rep.bond_orders;
-        op.args.licorice.chain_gaps = rep.chain_gaps;
-        op.args.licorice.elastic_bonds = rep.elastic_bonds;
-        op.args.licorice.solid_coordinate_bonds = !rep.coordinate_bonds_dashed;
-        if (rep.tint_scale > 0.0f || rep.saturation < 1.0f) {
-            tint_colors(&op.args.licorice.uniform_color, 1, convert_color(rep.tint_color), rep.tint_scale, rep.saturation);
-        }
+        r.stick = rep.scale.x;
         break;
     case RepresentationType::BallAndStick:
-        op.args.ball_and_stick.ball_scale = rep.scale.x;
-        op.args.ball_and_stick.stick_radius = rep.scale.y;
-        op.args.ball_and_stick.color_mode = (md_gl_bond_mode_t)rep.bond_color;
-        op.args.ball_and_stick.sharpness = rep.bond_sharpness;
-        op.args.ball_and_stick.uniform_color = convert_color(rep.bond_base_color);
-        op.args.ball_and_stick.bond_orders = rep.bond_orders;
-        op.args.ball_and_stick.chain_gaps = rep.chain_gaps;
-        op.args.ball_and_stick.elastic_bonds = rep.elastic_bonds;
-        op.args.ball_and_stick.solid_coordinate_bonds = !rep.coordinate_bonds_dashed;
-        if (rep.tint_scale > 0.0f || rep.saturation < 1.0f) {
-            tint_colors(&op.args.ball_and_stick.uniform_color, 1, convert_color(rep.tint_color), rep.tint_scale, rep.saturation);
-        }
+        r.ball  = rep.scale.x;
+        r.stick = rep.scale.y;
         break;
     case RepresentationType::Ribbons:
-        op.args.ribbons.width_scale = rep.scale.x;
-        op.args.ribbons.thickness_scale = rep.scale.y;
-        op.args.ribbons.chain_gaps = rep.chain_gaps;
+        r.width     = rep.scale.x;
+        r.thickness = rep.scale.y;
         break;
     case RepresentationType::Cartoon:
-        op.args.cartoon.coil_scale = rep.scale.x;
-        op.args.cartoon.sheet_scale = rep.scale.y;
-        op.args.cartoon.helix_scale = rep.scale.z;
-        op.args.cartoon.chain_gaps = rep.chain_gaps;
+        r.coil  = rep.scale.x;
+        r.sheet = rep.scale.y;
+        r.helix = rep.scale.z;
+        if (rep.glyphs_shown) {
+            const float scale = rep.scale.w > 0.0f ? rep.scale.w : 1.0f;
+            CartoonGlyphs* glyphs = &state->mold.cartoon_glyphs;
+            const CartoonGlyphStyle style = {
+                .color       = rep.glyph_color,
+                .scale       = scale,
+                .band_scale  = MD_MAX(rep.nucleic_band_radius, 0.01f) / CARTOON_NUCLEIC_BAND_RADIUS,
+                .slab_radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * scale,
+                .max_length  = place.max_bond_length,
+            };
+            cartoon_glyphs_batches(batches, glyphs, style, place.copies, place.glyph_subset, state->picking_range_glyph.beg, alloc);
+        }
+        break;
+    case RepresentationType::Bonds:
+        // As thick as the sticks of a licorice of the same scale, the dashed ones as its dashed bonds are relative to them
+        r.stick  = rep.scale.x;
+        r.dashes = (md_gl_dashes_t)rep.bond_dashes;
         break;
     default:
         MD_ASSERT(false);
         break;
     }
-    return op;
-}
 
-// The draws of the glyphs of a Cartoon (see representation.h)
-void representation_glyph_draw_ops(md_array(md_gl_draw_op_t)* ops, const ApplicationState& state, const Representation& rep, md_allocator_i* alloc) {
-    if (!cartoon_glyphs_valid(state.mold.cartoon_glyphs) || !rep.glyph_rep.id || !rep.glyphs_shown || !state.mold.cartoon_glyphs.positions_valid) return;
-    const float scale = rep.scale.w > 0.0f ? rep.scale.w : 1.0f;
-
-    // The heads; the other points (control points, corners of slabs) have no sphere, and nucleic acids none at all
-    if (state.mold.cartoon_glyphs.num_spheres > 0) {
-        md_gl_draw_op_t spheres = {
-            .type = MD_GL_REP_SPACE_FILL,
-            .args = {},
-            .rep = rep.glyph_rep,
-            .copies = {},
-        };
-        spheres.args.space_fill.radius_scale = scale;
-        md_array_push(*ops, spheres, alloc);
+    // The bonds of a Bonds representation, or the interactions of the system over the sticks of the others
+    const size_t num_bonds = representation_weak_bond_count(*state, rep);
+    if (num_bonds > 0) {
+        // The range reserved for them as the frame began: they may have changed since (a filter evaluated in the
+        // frame), and those past its end would pick as what follows it
+        const PickingSpace* space = picking_handler_find_space(state->picking_handler, state->picking_handler.frame_idx);
+        const PickingRange* range = space ? picking_space_find_range(*space, PickingDomain_Bond, rep.node.id) : nullptr;
+        r.bonds = &rep.gl_bonds;
+        if (range && range->end - range->beg >= num_bonds) r.pick.extra_bond = range->beg;
     }
 
-    if (state.mold.cartoon_glyphs.num_tubes > 0) {
-        md_gl_draw_op_t tubes = {
-            .type = MD_GL_REP_TUBES,
-            .args = {},
-            .rep = rep.glyph_rep,
-            .copies = {},
-        };
-        tubes.args.tubes.radius_scale = scale;
-        // The bands of the nucleic acids are made with the default radius, a representation has its own
-        tubes.args.tubes.band_scale = MD_MAX(rep.nucleic_band_radius, 0.01f) / CARTOON_NUCLEIC_BAND_RADIUS;
-        md_array_push(*ops, tubes, alloc);
-    }
-
-    if (state.mold.cartoon_glyphs.num_slabs > 0) {
-        md_gl_draw_op_t slabs = {
-            .type = MD_GL_REP_SLABS,
-            .args = {},
-            .rep = rep.glyph_rep,
-            .copies = {},
-        };
-        // The rims (and the sticks, slabs of two corners) of the radius of the representation, the plate within a rim
-        // recessed to 60% of its thickness
-        slabs.args.slabs.radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * scale;
-        slabs.args.slabs.plate  = 0.6f;
-        md_array_push(*ops, slabs, alloc);
-    }
+    md_gl_mol_batches(batches, &state->mold.gl_mol, &r, alloc);
 }
 
 // The colours of all atoms of the system for a representation which colours by atom, by its colour mapping, then towards
@@ -985,11 +991,11 @@ static void update_representation(ApplicationState* state, Representation* rep) 
         // a tint) applies to what is shown
         filter_colors(colors, num_atoms, rep->atom_mask);
         state->representation.atom_visibility_mask_dirty = true;
-        md_gl_rep_set_atom_colors(rep->md_rep, 0, (uint32_t)num_atoms, colors, 0);
+        md_gl_buffer_set(&rep->gl_color, MD_GL_RGBA8, num_atoms, colors);
         representation_set_weak_bonds(state, rep);
         rep->glyphs_shown = false;
         if (rep->type == RepresentationType::Cartoon) {
-            rep->glyphs_shown = cartoon_glyphs_rep_set_colors(state->mold.cartoon_glyphs, rep->glyph_rep, colors, num_atoms, rep->two_head_spheres);
+            rep->glyphs_shown = cartoon_glyphs_colors(&rep->glyph_color, state->mold.cartoon_glyphs, colors, num_atoms, rep->two_head_spheres);
         }
         if (rep->type == RepresentationType::VdwSurface) {
             vdw_surface_set_colors(&rep->vdw, colors, num_atoms);
@@ -1002,7 +1008,6 @@ static void update_representation(ApplicationState* state, Representation* rep) 
 
 void representation_set_weak_bonds(ApplicationState* state, Representation* rep) {
     MD_ASSERT(state && rep);
-    if (!rep->md_rep.id) return;
     const md_system_t& sys = state->mold.sys;
 
     const md_atom_pair_t* pairs = nullptr;
@@ -1019,12 +1024,6 @@ void representation_set_weak_bonds(ApplicationState* state, Representation* rep)
 
     md_temp_scope_t temp = md_temp_begin_in(state->allocator.frame);
     MD_DEFER { md_temp_end(temp); };
-    uint32_t* atom_a = count ? (uint32_t*)md_vm_arena_push(state->allocator.frame, sizeof(uint32_t) * count) : nullptr;
-    uint32_t* atom_b = count ? (uint32_t*)md_vm_arena_push(state->allocator.frame, sizeof(uint32_t) * count) : nullptr;
-    for (size_t i = 0; i < count; ++i) {
-        atom_a[i] = (uint32_t)pairs[i].idx[0];
-        atom_b[i] = (uint32_t)pairs[i].idx[1];
-    }
     if (count && !flags && md_array_size(rep->bond_flags) == count) {
         // As the filter gave them (VIAL): of a bond found for the frame too, a hydrogen, ionic or halogen bond in its dashes
         md_bond_flags_t* given = (md_bond_flags_t*)md_vm_arena_push(state->allocator.frame, sizeof(md_bond_flags_t) * count);
@@ -1069,7 +1068,7 @@ void representation_set_weak_bonds(ApplicationState* state, Representation* rep)
         }
         flags = found;
     }
-    md_gl_rep_set_weak_bonds(rep->md_rep, (uint32_t)count, atom_a, atom_b, nullptr, flags);
+    md_gl_bonds_set(&rep->gl_bonds, pairs, flags, count, sys.atom.count, state->allocator.persistent);
 }
 
 size_t representation_weak_bond_count(const ApplicationState& state, const Representation& rep) {
@@ -1103,46 +1102,6 @@ bool representation_weak_bond_pair(md_atom_pair_t* pair, const ApplicationState&
     // Those of a licorice are the interactions of the system, all of them in order
     *pair = rep.type == RepresentationType::Bonds ? rep.bond_pairs[i] : md_bond_interaction_pairs(&state.mold.sys.bond)[i];
     return true;
-}
-
-void representation_weak_bond_draw_ops(md_array(md_gl_draw_op_t)* ops, const ApplicationState& state, const Representation& rep, md_allocator_i* alloc) {
-    MD_ASSERT(ops);
-    const size_t count = representation_weak_bond_count(state, rep);
-    if (count == 0) return;
-    // The range reserved for its weak bonds as the frame began: they may have changed since (a filter evaluated in the
-    // frame), and those past its end would pick as what follows it
-    const PickingSpace* space = picking_handler_find_space(state.picking_handler, state.picking_handler.frame_idx);
-    const PickingRange* range = space ? picking_space_find_range(*space, PickingDomain_Bond, rep.node.id) : nullptr;
-    md_gl_draw_op_t op = {
-        .type = MD_GL_REP_WEAK_BONDS,
-        .args = {},
-        .rep = rep.md_rep,
-    };
-    if (rep.type == RepresentationType::Licorice || rep.type == RepresentationType::BallAndStick) {
-        // The interactions of the system among its atoms, in their colours: thinner than its sticks, each in the
-        // style of its kind (md_gl), between the joints or the balls
-        const md_gl_draw_op_t sticks = representation_draw_op(rep);
-        const bool licorice = rep.type == RepresentationType::Licorice;
-        op.args.weak_bonds.radius = 0.2f * (licorice ? rep.scale.x : rep.scale.y);
-        op.args.weak_bonds.dashes = MD_GL_DASHES_BY_KIND;
-        op.args.weak_bonds.end_radius = op.args.weak_bonds.radius;
-        op.args.weak_bonds.end_radius_scale = licorice ? 0.0f : 0.2f * rep.scale.x;
-        op.args.weak_bonds.color_mode    = licorice ? sticks.args.licorice.color_mode    : sticks.args.ball_and_stick.color_mode;
-        op.args.weak_bonds.sharpness     = licorice ? sticks.args.licorice.sharpness     : sticks.args.ball_and_stick.sharpness;
-        op.args.weak_bonds.uniform_color = licorice ? sticks.args.licorice.uniform_color : sticks.args.ball_and_stick.uniform_color;
-    } else {
-        // As thick as the sticks of a licorice of the same scale, the dashed ones as its dashed bonds are relative to them
-        op.args.weak_bonds.radius = 0.2f * rep.scale.x;
-        op.args.weak_bonds.dashes = (md_gl_dashes_t)rep.bond_dashes;
-        op.args.weak_bonds.color_mode = (md_gl_bond_mode_t)rep.bond_color;
-        op.args.weak_bonds.sharpness = rep.bond_sharpness;
-        op.args.weak_bonds.uniform_color = convert_color(rep.bond_base_color);
-        if (rep.tint_scale > 0.0f || rep.saturation < 1.0f) {
-            tint_colors(&op.args.weak_bonds.uniform_color, 1, convert_color(rep.tint_color), rep.tint_scale, rep.saturation);
-        }
-    }
-    op.args.weak_bonds.picking_base = range && range->end - range->beg >= count ? range->beg : UINT32_MAX;
-    md_array_push(*ops, op, alloc);
 }
 
 void update_all_representations(ApplicationState* state) {

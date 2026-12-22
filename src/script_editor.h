@@ -3,10 +3,11 @@
 // viamd's side of the script editor.
 //
 // The editor widget (ext/ImGuiColorTextEdit, https://github.com/goossens/ImGuiColorTextEdit) is vendored so that it can
-// be updated by copying in a newer version, with two additions to carry over when that is done: line decorations can go
-// left of the line numbers (SetDecorationsBeforeLineNumbers), where the marks of the properties are, and what a drop
-// needs to know of where the mouse is (GetCursorPosAtMousePos, GetScreenPosOfDocPos). Everything viamd needs on top of
-// it lives here: the mdscript language definition, autocompletion, markers for compiler errors, warnings and
+// be updated by copying in a newer version, with three changes to carry over when that is done: line decorations can go
+// left of the line numbers (SetDecorationsBeforeLineNumbers), where the marks of the properties are, what a drop needs
+// to know of where the mouse is (GetCursorPosAtMousePos, GetScreenPosOfDocPos), and its delays are timed with
+// ImGui::GetTime() rather than std::chrono, as <chrono> brings <format> into everything that includes viamd.h and
+// takes longer to compile than the rest of the header. Everything viamd needs on top of it lives here: the mdscript language definition, autocompletion, markers for compiler errors, warnings and
 // visualization tokens, dropping text in, and a few helpers.
 //
 // Markers are kept here rather than in the editor. The editor is only asked two things: which glyph the mouse is over

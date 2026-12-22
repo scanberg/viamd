@@ -19,8 +19,8 @@
 #include <algorithm>
 
 /* The cartoon of the lipids is built on the CPU (the points, which atoms each stands for, the tubes through them) and
- * placed on the GPU. Without a GL molecule to derive the points from, cartoon_glyphs_init builds the first part and
- * stops, which is what these check: the anatomy of the lipids turned into spheres and tubes. */
+ * drawn from buffers on the GPU (cartoon_glyphs_upload). The first part needs no GL, and is what these check: the
+ * anatomy of the lipids turned into spheres and tubes. */
 
 static uint32_t count_points(const CartoonGlyphs& g, CartoonGlyphKind kind, CartoonGlyphVariant variant, bool sphere) {
     uint32_t n = 0;
@@ -53,8 +53,7 @@ UTEST(cartoon_glyphs, dppc_heads_split_at_the_phosphate) {
     ASSERT_EQ(64, (int)sys.lipid.count);
 
     CartoonGlyphs g = {};
-    cartoon_glyphs_init(&g, sys, md_gl_mol_t{}, alloc);
-    EXPECT_EQ(0u, g.gl_mol.id);
+    cartoon_glyphs_init(&g, sys, alloc);
 
     // Every head splits: one sphere for it, or the phosphocholine and the glycerol with its esters
     EXPECT_EQ(64u, g.num_split_heads);
@@ -109,7 +108,7 @@ UTEST(cartoon_glyphs, martini_phospholipids_split_and_sterols_do_not) {
     ASSERT_TRUE(md_system_infer(&sys, &st, NULL));
 
     CartoonGlyphs g = {};
-    cartoon_glyphs_init(&g, sys, md_gl_mol_t{}, alloc);
+    cartoon_glyphs_init(&g, sys, alloc);
 
     // POPC, POPE and POPS at their PO4: the head group bead and PO4, GL1 and GL2. CHOL has no phosphate.
     EXPECT_EQ(32u + 16u + 8u, g.num_split_heads);
@@ -166,7 +165,7 @@ UTEST(cartoon_glyphs, martini_cholesterol_of_dummies_drawn_as_of_beads) {
     ASSERT_EQ(2u, (uint32_t)sys.lipid.count);
 
     CartoonGlyphs g = {};
-    cartoon_glyphs_init(&g, sys, md_gl_mol_t{}, alloc);
+    cartoon_glyphs_init(&g, sys, alloc);
     ASSERT_EQ(2u, g.num_tubes);
     // Alike: the head, the sections of the slab, C1 and C2
     EXPECT_EQ(g.tube_offset[2] - g.tube_offset[1], g.tube_offset[1] - g.tube_offset[0]);
@@ -207,7 +206,7 @@ UTEST(cartoon_glyphs, nucleic_acids_are_a_band_with_sugar_and_base_slabs) {
     }
 
     CartoonGlyphs g = {};
-    cartoon_glyphs_init(&g, sys, md_gl_mol_t{}, alloc);
+    cartoon_glyphs_init(&g, sys, alloc);
     EXPECT_EQ(expected_slabs, g.num_slabs);
     // A control point per nucleotide, which faces its base and which the band passes through
     EXPECT_EQ(nucleotides, g.num_tube_points);
@@ -297,8 +296,8 @@ UTEST(cartoon_glyphs, nucleic_acids_without_residues) {
 
     CartoonGlyphs g_ref = {};
     CartoonGlyphs g = {};
-    cartoon_glyphs_init(&g_ref, ref, md_gl_mol_t{}, alloc);
-    cartoon_glyphs_init(&g, sys, md_gl_mol_t{}, alloc);
+    cartoon_glyphs_init(&g_ref, ref, alloc);
+    cartoon_glyphs_init(&g, sys, alloc);
     ASSERT_GT(g_ref.num_slabs, 0u);
     EXPECT_EQ(g_ref.num_points, g.num_points);
     EXPECT_EQ(g_ref.num_tubes, g.num_tubes);
@@ -357,7 +356,7 @@ UTEST(cartoon_glyphs, martini_nucleic_acids_have_the_rings_of_ideal_bases) {
         }
 
         CartoonGlyphs g = {};
-        cartoon_glyphs_init(&g, sys, md_gl_mol_t{}, alloc);
+        cartoon_glyphs_init(&g, sys, alloc);
         EXPECT_EQ_MSG(expected_slabs, g.num_slabs, names[n]);
         EXPECT_EQ(2u, g.num_tubes);
         EXPECT_EQ((uint32_t)bb.segment.count, g.num_tube_points);

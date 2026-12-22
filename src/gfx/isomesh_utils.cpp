@@ -2,6 +2,9 @@
 
 #include <gfx/gl.h>
 #include <gfx/gl_utils.h>
+#include <gfx/view_param.h>
+
+#include <md_gl_gbuffer.h>
 
 #include <core/md_common.h>
 #include <core/md_allocator.h>
@@ -27,65 +30,50 @@ void main() {
 }
 )");
 
-// The mean of the frames over the target (isomesh_accumulate.frag): the radiance scaled to the exact coverage
-// of the surfaces (Enderton's alpha correction), and the coverage of the surfaces and what they enclose
-static constexpr md_str_t f_shader_src_composite = MD_STR_LIT(R"(
-#version 410 core
-uniform sampler2D u_tex_color;
-uniform sampler2D u_tex_t;
-layout(location = 0) out vec4 out_color;
-void main() {
-    ivec2 px = ivec2(gl_FragCoord.xy);
-    vec4 c = texelFetch(u_tex_color, px, 0);
-    vec2 t = texelFetch(u_tex_t, px, 0).rg;
-    float coverage = 1.0 - t.r;
-    vec3 L = (c.a > 1.0e-4) ? c.rgb * (coverage / c.a) : c.rgb;
-    out_color = vec4(L, 1.0 - t.g);
-}
-)");
-
 // Extinction per world unit (Ångström) of unit optical density, as the raycaster's (ISO_OPTICAL_SCALE)
 static constexpr float OPTICAL_SCALE = 150.0f;
 static constexpr int   BLUE_NOISE_SIZE = 64;    // BLUE_NOISE_SIZE in isomesh.frag
 
-enum Pass {     // isomesh.frag
-    Pass_Transmittance = 0,
-    Pass_Peel0         = 1,
-    Pass_Peel1         = 2,
-    Pass_Depth         = 3,
-    Pass_Accumulate    = 4,
+enum Pass {     // isomesh.frag, in the order they are drawn
+    Pass_Peel0         = 0,
+    Pass_Peel1         = 1,
+    Pass_Depth         = 2,
+    Pass_Medium        = 3,
+    Pass_Transmittance = 4,
+    Pass_Accumulate    = 5,
+    Pass_Count,             // and PASS_OPAQUE
 };
 
-// isomesh.frag, built for each pass (ISOMESH_TRANSMITTANCE, ISOMESH_PASS). A uniform a pass's program has not got is
+// isomesh.frag, built for each pass (ISOMESH_PASS). A uniform a pass's program has not got is
 // at -1, which glUniform ignores, so all of them are set up alike.
 struct MeshProgram {
     GLuint program = 0;
     GLint model, view, proj;
     GLint color, coloring, world_to_volume, tex_color_volume, tex_field, tex_field_colormap, field_beg, field_inv_ext;
     GLint tex_depth, use_depth, frame, surface_id;
-    GLint tex_tod, tau, od_ref, inv_proj, inv_res, ortho, tex_blue_noise;
-    GLint tex_peel_depth0, tex_peel_depth1, tex_peel_opacity;
+    GLint tex_od, tau, eye_outside, inv_proj, inv_res, ortho, tex_blue_noise;
+    GLint medium_id, medium_count, bounds_min, bounds_max, inv_view, tex_medium_last, tex_medium_first;
+    GLint tex_stochastic_depth, tex_peel_depth0, tex_peel_depth1, tex_peel_opacity;
     GLint light_dir, dir_radiance, sky_radiance, ground_radiance, roughness, F0;
     GLint basic, basic_ambient, basic_specular, linear_colors, light_strength;
     GLint isoline_count, isoline_values, isoline_hover, isoline_hover_value, isoline_width;
 };
 
-struct AccumulateProgram {
+// isomesh_accumulate.frag, the frame into the mean and that over the caller's target, or the mean as it is over them
+// (ISOMESH_COMPOSITE)
+struct MeanProgram {
     GLuint program = 0;
-    GLint tex_color, tex_tod, tex_history_color, tex_history_t, weight;
+    GLint tex_color, tex_t, tex_history_color, tex_history_t, weight;
 };
 
 static struct {
-    MeshProgram mesh_tod;   // PASS_TRANSMITTANCE
-    MeshProgram pass[5];    // PASS_PEEL0 .. PASS_ACCUMULATE, by Pass
-    AccumulateProgram accumulate;
-    struct {
-        GLuint program = 0;
-        GLint tex_color, tex_t;
-    } composite;
+    MeshProgram pass[Pass_Count];
+    MeshProgram opaque;     // PASS_OPAQUE, into the G-buffer
+    MeanProgram accumulate;
+    MeanProgram composite;
     GLuint tex_blue_noise = 0;
     GLuint vao = 0;     // empty, for the fullscreen triangle
-    GLuint fbo = 0;     // onto the caller's colour target
+    GLuint fbo = 0;     // onto the caller's target
     bool   ok  = false;
 } gl;
 
@@ -208,9 +196,13 @@ static void mesh_locations(MeshProgram* mp) {
     m.field_beg = LOC(p, "u_field_beg"); m.field_inv_ext = LOC(p, "u_field_inv_ext");
     m.tex_depth = LOC(p, "u_tex_depth"); m.use_depth = LOC(p, "u_use_depth"); m.frame = LOC(p, "u_frame");
     m.surface_id = LOC(p, "u_surface_id");
-    m.tex_tod = LOC(p, "u_tex_tod"); m.tau = LOC(p, "u_tau"); m.od_ref = LOC(p, "u_od_ref");
+    m.tex_od = LOC(p, "u_tex_od"); m.tau = LOC(p, "u_tau"); m.eye_outside = LOC(p, "u_eye_outside");
     m.inv_proj = LOC(p, "u_inv_proj"); m.inv_res = LOC(p, "u_inv_res"); m.ortho = LOC(p, "u_ortho");
     m.tex_blue_noise = LOC(p, "u_tex_blue_noise");
+    m.medium_id = LOC(p, "u_medium_id"); m.medium_count = LOC(p, "u_medium_count");
+    m.tex_medium_last = LOC(p, "u_tex_medium_last"); m.tex_medium_first = LOC(p, "u_tex_medium_first");
+    m.bounds_min = LOC(p, "u_bounds_min"); m.bounds_max = LOC(p, "u_bounds_max"); m.inv_view = LOC(p, "u_inv_view");
+    m.tex_stochastic_depth = LOC(p, "u_tex_stochastic_depth");
     m.tex_peel_depth0 = LOC(p, "u_tex_peel_depth0"); m.tex_peel_depth1 = LOC(p, "u_tex_peel_depth1");
     m.tex_peel_opacity = LOC(p, "u_tex_peel_opacity");
     m.light_dir = LOC(p, "u_light_dir"); m.dir_radiance = LOC(p, "u_dir_radiance"); m.sky_radiance = LOC(p, "u_sky_radiance");
@@ -222,10 +214,10 @@ static void mesh_locations(MeshProgram* mp) {
     m.isoline_width = LOC(p, "u_isoline_width");
 }
 
-static void accumulate_locations(AccumulateProgram* ap) {
+static void mean_locations(MeanProgram* ap) {
     auto& a = *ap;
     const GLuint p = a.program;
-    a.tex_color = LOC(p, "u_tex_color"); a.tex_tod = LOC(p, "u_tex_tod");
+    a.tex_color = LOC(p, "u_tex_color"); a.tex_t = LOC(p, "u_tex_t");
     a.tex_history_color = LOC(p, "u_tex_history_color"); a.tex_history_t = LOC(p, "u_tex_history_t"); a.weight = LOC(p, "u_weight");
 }
 #undef LOC
@@ -237,26 +229,26 @@ void initialize() {
 
     shutdown();
 
-    static const char* const pass_defines[5] = {"", "#define ISOMESH_PASS 1", "#define ISOMESH_PASS 2", "#define ISOMESH_PASS 3",
-                                                "#define ISOMESH_PASS 4"};
-    for (int p = Pass_Peel0; p <= Pass_Accumulate; ++p) {
-        gl.pass[p].program = link(vert, frag, "pass", md_str_from_cstr(pass_defines[p]));
+    // The passes and, after them, PASS_OPAQUE, which writes the G-buffer
+    static const char* const pass_names[Pass_Count + 1] = {"first peel", "second peel", "stochastic depth", "medium", "transmittance", "radiance", "opaque"};
+    const md_str_t shared = {(const char*)isosurface_glsl, isosurface_glsl_size - 1};       // without its terminating zero
+    for (int p = 0; p <= Pass_Count; ++p) {
+        md_temp_scope_t temp = md_temp_begin();
+        const md_str_t output  = p == Pass_Count ? md_gl_gbuffer_glsl() : md_str_t{};
+        const md_str_t defines = md_alloc_printf(md_temp_allocator(temp), "#define ISOMESH_PASS %d\n" MD_STR_FMT "\n" MD_STR_FMT, p, MD_STR_ARG(output), MD_STR_ARG(shared));
+        (p == Pass_Count ? gl.opaque : gl.pass[p]).program = link(vert, frag, pass_names[p], defines);
+        md_temp_end(temp);
     }
-    gl.mesh_tod.program   = link(vert, frag, "transmittance", MD_STR_LIT("#define ISOMESH_TRANSMITTANCE"));
     gl.accumulate.program = link(v_shader_src_fs_triangle, acc, "accumulate");
-    gl.composite.program  = link(v_shader_src_fs_triangle, f_shader_src_composite, "composite");
-    gl.ok = gl.pass[Pass_Peel0].program && gl.pass[Pass_Peel1].program && gl.pass[Pass_Depth].program &&
-            gl.pass[Pass_Accumulate].program && gl.mesh_tod.program && gl.accumulate.program && gl.composite.program;
+    gl.composite.program  = link(v_shader_src_fs_triangle, acc, "composite", MD_STR_LIT("#define ISOMESH_COMPOSITE"));
+    gl.ok = gl.opaque.program && gl.accumulate.program && gl.composite.program;
+    for (const MeshProgram& m : gl.pass) gl.ok = gl.ok && m.program;
     if (!gl.ok) return;
 
-#define LOC(prog, name) glGetUniformLocation(prog, name)
-    MeshProgram* const mesh_programs[] = {&gl.mesh_tod, &gl.pass[Pass_Peel0], &gl.pass[Pass_Peel1], &gl.pass[Pass_Depth],
-                                          &gl.pass[Pass_Accumulate]};
-    for (MeshProgram* mp : mesh_programs) mesh_locations(mp);
-    accumulate_locations(&gl.accumulate);
-    gl.composite.tex_color = LOC(gl.composite.program, "u_tex_color");
-    gl.composite.tex_t     = LOC(gl.composite.program, "u_tex_t");
-#undef LOC
+    for (MeshProgram& m : gl.pass) mesh_locations(&m);
+    mesh_locations(&gl.opaque);
+    mean_locations(&gl.accumulate);
+    mean_locations(&gl.composite);
 
     glGenVertexArrays(1, &gl.vao);
     glGenFramebuffers(1, &gl.fbo);
@@ -276,9 +268,11 @@ void initialize() {
 }
 
 void shutdown() {
-    GLuint* programs[] = {&gl.mesh_tod.program, &gl.pass[Pass_Peel0].program, &gl.pass[Pass_Peel1].program,
-                          &gl.pass[Pass_Depth].program, &gl.pass[Pass_Accumulate].program, &gl.accumulate.program,
-                          &gl.composite.program};
+    for (MeshProgram& m : gl.pass) {
+        if (m.program) glDeleteProgram(m.program);
+        m.program = 0;
+    }
+    GLuint* programs[] = {&gl.opaque.program, &gl.accumulate.program, &gl.composite.program};
     for (GLuint* p : programs) {
         if (*p) glDeleteProgram(*p);
         *p = 0;
@@ -426,11 +420,12 @@ void mesh_free(Mesh* mesh) {
 
 void target_free(Target* t) {
     MD_ASSERT(t);
-    GLuint* fbos[] = {&t->fbo_color, &t->fbo_tod, &t->fbo, &t->fbo_peel[0], &t->fbo_peel[1]};
+    GLuint* fbos[] = {&t->fbo_color, &t->fbo_depth, &t->fbo_medium, &t->fbo_t, &t->fbo, &t->fbo_peel[0], &t->fbo_peel[1]};
     for (GLuint* f : fbos) {
         if (*f) glDeleteFramebuffers(1, f);
     }
-    GLuint* textures[] = {&t->tex_frame_color, &t->tex_frame_tod, &t->tex_frame_depth, &t->tex_peel_depth[0], &t->tex_peel_depth[1],
+    GLuint* textures[] = {&t->tex_frame_color, &t->tex_frame_t, &t->tex_frame_od, &t->tex_frame_depth, &t->tex_frame_z, &t->tex_frame_medium[0], &t->tex_frame_medium[1],
+                          &t->tex_peel_depth[0], &t->tex_peel_depth[1],
                           &t->tex_peel_opacity, &t->tex_history_color[0], &t->tex_history_color[1],
                           &t->tex_history_t[0], &t->tex_history_t[1]};
     for (GLuint* tex : textures) {
@@ -449,11 +444,6 @@ static bool fbo_complete(GLuint fbo, const char* name) {
     return true;
 }
 
-// The program of a pass
-static const MeshProgram& mesh_program(Pass pass) {
-    return (pass == Pass_Transmittance) ? gl.mesh_tod : gl.pass[pass];
-}
-
 // The radical inverse of i in base b: Halton's sequence, in [0, 1)
 static float halton(uint32_t i, uint32_t b) {
     float f = 1.0f, r = 0.0f;
@@ -469,12 +459,12 @@ static float halton(uint32_t i, uint32_t b) {
 // implementation may give it more)
 static GLuint texture_frame(GLenum format, uint32_t width, uint32_t height) {
     const bool depth  = format == GL_DEPTH_COMPONENT24 || format == GL_DEPTH_COMPONENT32F;
-    const GLenum base = depth ? GL_DEPTH_COMPONENT : (format == GL_RG16F ? GL_RG : GL_RGBA);
-    const GLenum type = depth ? GL_FLOAT : GL_HALF_FLOAT;
+    const bool r      = format == GL_R16F || format == GL_R32F;
+    const GLenum base = depth ? GL_DEPTH_COMPONENT : r ? GL_RED : (format == GL_RG16F || format == GL_RG32F) ? GL_RG : GL_RGBA;
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)format, (GLsizei)width, (GLsizei)height, 0, base, type, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)format, (GLsizei)width, (GLsizei)height, 0, base, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -488,8 +478,12 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
 
     const GLenum target = GL_TEXTURE_2D;
     t->tex_frame_color = texture_frame(GL_RGBA16F, width, height);
-    t->tex_frame_tod   = texture_frame(GL_RG16F, width, height);
+    t->tex_frame_t     = texture_frame(GL_R16F, width, height);
+    t->tex_frame_od    = texture_frame(GL_RGBA16F, width, height);
     t->tex_frame_depth = texture_frame(GL_DEPTH_COMPONENT24, width, height);
+    t->tex_frame_z      = texture_frame(GL_R32F, width, height);
+    t->tex_frame_medium[0] = texture_frame(GL_RG32F, width, height);
+    t->tex_frame_medium[1] = texture_frame(GL_R32F, width, height);
     t->tex_peel_depth[0] = texture_frame(GL_DEPTH_COMPONENT32F, width, height);
     t->tex_peel_depth[1] = texture_frame(GL_DEPTH_COMPONENT32F, width, height);
     t->tex_peel_opacity  = texture_frame(GL_RG16F, width, height);
@@ -498,9 +492,18 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_color);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_color, 0);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,  target, t->tex_frame_depth, 0);
-    glGenFramebuffers(1, &t->fbo_tod);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_tod);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_tod, 0);
+    glGenFramebuffers(1, &t->fbo_depth);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_depth);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_z, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,  target, t->tex_frame_depth, 0);
+    glGenFramebuffers(1, &t->fbo_medium);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_medium);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_medium[0], 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, target, t->tex_frame_medium[1], 0);
+    glGenFramebuffers(1, &t->fbo_t);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_t);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_t, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, target, t->tex_frame_od, 0);
     for (int i = 0; i < 2; ++i) {
         glGenFramebuffers(1, &t->fbo_peel[i]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_peel[i]);
@@ -510,7 +513,7 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
 
     for (int i = 0; i < 2; ++i) {
         gl::init_texture_2D(&t->tex_history_color[i], (int)width, (int)height, GL_RGBA16F);
-        gl::init_texture_2D(&t->tex_history_t[i],     (int)width, (int)height, GL_RG16F);
+        gl::init_texture_2D(&t->tex_history_t[i],     (int)width, (int)height, GL_R16F);
     }
     glGenFramebuffers(1, &t->fbo);
 
@@ -520,7 +523,8 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
     t->hash    = 0;
     t->cur     = 0;
 
-    if (!fbo_complete(t->fbo_color, "colour") || !fbo_complete(t->fbo_tod, "transmittance") ||
+    if (!fbo_complete(t->fbo_color, "colour") || !fbo_complete(t->fbo_t, "transmittance") ||
+        !fbo_complete(t->fbo_depth, "stochastic depth") || !fbo_complete(t->fbo_medium, "medium") ||
         !fbo_complete(t->fbo_peel[0], "first peel") || !fbo_complete(t->fbo_peel[1], "second peel")) {
         target_free(t);
         return false;
@@ -608,12 +612,15 @@ static void bind_texture(int unit, GLenum target, GLuint tex) {
     glBindTexture(target, tex);
 }
 
-static void attach(GLuint fbo, GLuint tex0, GLuint tex1) {
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex0, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, tex1, 0);
-    const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glDrawBuffers(2, bufs);
+// Draws to the first 'count' colour attachments
+static void draw_buffers(int count) {
+    const GLenum bufs[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+    glDrawBuffers(count, bufs);
+}
+
+static void clear_color(int buffer, float r = 0) {
+    const GLfloat value[4] = {r, 0, 0, 0};
+    glClearBufferfv(GL_COLOR, buffer, value);
 }
 
 static uint64_t desc_hash(const RenderDesc& desc) {
@@ -658,9 +665,45 @@ static bool drawable(const Surface& s) {
     return s.mesh && s.mesh->vao && s.index_count > 0 && s.index_offset + s.index_count <= s.mesh->index_count;
 }
 
-static void draw_surface(const Surface& s) {
-    glBindVertexArray(s.mesh->vao);
-    glDrawElements(GL_TRIANGLES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
+// The surfaces, by the program in use: what differs between them, their textures at units 2 to 4
+static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t num_surfaces) {
+    GLint medium = 0;
+    for (size_t i = 0; i < num_surfaces; ++i) {
+        const Surface& s = surfaces[i];
+        if (!drawable(s)) continue;
+        int coloring = 0;
+        if (s.coloring == Coloring_ColorVolume && s.color_volume) {
+            coloring = 1;
+            bind_texture(2, GL_TEXTURE_3D, s.color_volume);
+        } else if (s.coloring == Coloring_VertexField && s.mesh->vbo_value && s.field_colormap) {
+            coloring = 3;
+            bind_texture(4, GL_TEXTURE_2D, s.field_colormap);
+        } else if (s.coloring == Coloring_Field && s.field_volume && s.field_colormap) {
+            coloring = 2;
+            bind_texture(3, GL_TEXTURE_3D, s.field_volume);
+            bind_texture(4, GL_TEXTURE_2D, s.field_colormap);
+        }
+        const float ext = s.field_range_end - s.field_range_beg;
+        glUniformMatrix4fv(m.model, 1, GL_FALSE, s.model.elem[0]);
+        glUniform4fv(m.color, 1, s.color.elem);
+        glUniform1i(m.coloring, coloring);
+        glUniformMatrix4fv(m.world_to_volume, 1, GL_FALSE, s.world_to_volume.elem[0]);
+        glUniform1f(m.field_beg, s.field_range_beg);
+        glUniform1f(m.field_inv_ext, ext != 0.0f ? 1.0f / ext : 0.0f);
+        glUniform1f(m.tau, MD_MAX(s.optical_density, 0.0f) * OPTICAL_SCALE);
+        glUniform1i(m.medium_id, s.optical_density > 0.0f ? medium++ : -1);
+        glUniform1ui(m.surface_id, (GLuint)i);
+        // Lines only on the values of the vertices: they carry the gradient the width is taken from
+        const bool lines = coloring == 3 && isolines_active(s.isolines);
+        const GLint line_count = lines ? (GLint)MD_MIN(s.isolines.count, (uint32_t)ISOLINES_MAX) : 0;
+        glUniform1i(m.isoline_count, line_count);
+        if (line_count > 0) glUniform1fv(m.isoline_values, line_count, s.isolines.values);
+        glUniform1i(m.isoline_hover, lines && s.isolines.hover ? 1 : 0);
+        glUniform1f(m.isoline_hover_value, s.isolines.hover_value);
+        glUniform1f(m.isoline_width, MD_MAX(s.isolines.width, 0.0f));
+        glBindVertexArray(s.mesh->vao);
+        glDrawElements(GL_TRIANGLES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
+    }
 }
 
 bool render(Target* t, const RenderDesc& desc, bool* converged) {
@@ -684,13 +727,15 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
 
     bool any = false;
     uint64_t tris = 0;
+    int num_media = 0;      // the surfaces with an optical density
     md_float3_t lo = {FLT_MAX, FLT_MAX, FLT_MAX}, hi = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
     for (size_t i = 0; i < desc.num_surfaces; ++i) {
         const Surface& s = desc.surfaces[i];
         if (!drawable(s)) continue;
         any = true;
         tris += s.index_count / 3;
-        // world space bounds, for the reference distance of the optical depth
+        if (s.optical_density > 0.0f) ++num_media;
+        // world space bounds
         for (int c = 0; c < 8; ++c) {
             const md_float3_t p = {(c & 1) ? s.mesh->bounds_max.x : s.mesh->bounds_min.x,
                               (c & 2) ? s.mesh->bounds_max.y : s.mesh->bounds_min.y,
@@ -704,17 +749,17 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     t->triangles = tris;
 
     // The pixels the surfaces can cover: their bounds projected (as the mean is keyed on, unjittered), with a margin for
-    // the jitter, or all of the target when the bounds reach behind the eye. The mean and the composite are of these
+    // the jitter, or all of the target when the bounds reach through the near plane. The mean and the composite are of these
     // alone: what lies outside is not read, and a new view or new bounds is a new mean.
     int rect[4] = {0, 0, (int)w, (int)h};  // x, y, width, height
+    bool eye_outside = true;               // the near plane, where the rays start, is in front of all the surfaces
     if (any) {
         const md_float4x4_t PV = desc.matrix.proj_no_jitter * desc.matrix.view;
         float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
-        bool behind = false;
-        for (int k = 0; k < 8 && !behind; ++k) {
+        for (int k = 0; k < 8 && eye_outside; ++k) {
             const md_float4_t q = PV * md_float4_t{(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z, 1.0f};
-            if (q.w <= 1.0e-6f) {
-                behind = true;
+            if (q.z <= -q.w) {
+                eye_outside = false;
                 break;
             }
             const float x = MD_CLAMP((q.x / q.w * 0.5f + 0.5f) * (float)w, -4.0f, (float)w + 4.0f);
@@ -724,7 +769,7 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             y0 = MD_MIN(y0, y);
             y1 = MD_MAX(y1, y);
         }
-        if (!behind) {
+        if (eye_outside) {
             const int ix0 = MD_CLAMP((int)floorf(x0) - 2, 0, (int)w);
             const int iy0 = MD_CLAMP((int)floorf(y0) - 2, 0, (int)h);
             const int ix1 = MD_CLAMP((int)ceilf(x1) + 2, 0, (int)w);
@@ -759,20 +804,17 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         const bool use_depth = desc.render_target.depth != 0;
         glViewport(0, 0, (GLsizei)w, (GLsizei)h);
 
-        // Distances along the rays are taken from the nearest point of the bounds (or the eye, inside them)
-        const bool  ortho = P.elem[3][3] == 1.0f;
-        const md_float3_t center = md_float3_lerp(lo, hi, 0.5f);
-        const float radius = md_float3_length(hi - lo) * 0.5f;
-        const md_float3_t center_view = md_float3_from_float4(V * md_float4_from_float3(center, 1.0f));
-        const float od_ref = MD_MAX(0.0f, (ortho ? -center_view.z : md_float3_length(center_view)) - radius);
+        const bool ortho = P.elem[3][3] == 1.0f;
 
-        const postprocess_pipeline::Lighting light = postprocess_pipeline::lighting(desc.shading.mode);
-        const float env = MD_MAX(desc.shading.environment, 0.0f);
+        const md_gl_shading_t& look = desc.shading.look;
+        const md_gl_lighting_t light = md_gl_lighting(look.mode);
+        const float env = MD_MAX(look.environment, 0.0f);
         const md_float3_t sky    = light.sky_radiance * env;
         const md_float3_t ground = light.ground_radiance * env;
         const float n2 = desc.shading.ior;
         const float F0 = powf((1.0f - n2) / (1.0f + n2), 2.0f);
         const md_float4x4_t inv_proj = md_float4x4_inverse(P);
+        const md_float4x4_t inv_view = md_float4x4_inverse(V);
         const float inv_res[2] = {1.0f / (float)w, 1.0f / (float)h};
 
         bind_texture(0, GL_TEXTURE_2D, desc.render_target.depth);
@@ -782,7 +824,7 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         auto set_frame_uniforms = [&](const MeshProgram& m) {
             glUseProgram(m.program);
             glUniform1i(m.tex_depth, 0);
-            glUniform1i(m.tex_tod, 1);
+            glUniform1i(m.tex_od, 1);
             glUniform1i(m.tex_color_volume, 2);
             glUniform1i(m.tex_field, 3);
             glUniform1i(m.tex_field_colormap, 4);
@@ -790,6 +832,13 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glUniform1i(m.tex_peel_depth0, 6);
             glUniform1i(m.tex_peel_depth1, 7);
             glUniform1i(m.tex_peel_opacity, 8);
+            glUniform1i(m.tex_stochastic_depth, 9);
+            glUniform1i(m.tex_medium_last, 10);
+            glUniform1i(m.tex_medium_first, 11);
+            glUniform1i(m.medium_count, num_media);
+            glUniform3fv(m.bounds_min, 1, lo.elem);
+            glUniform3fv(m.bounds_max, 1, hi.elem);
+            glUniformMatrix4fv(m.inv_view, 1, GL_FALSE, inv_view.elem[0]);
             glUniform1i(m.use_depth, use_depth ? 1 : 0);
             glUniform1ui(m.frame, t->frame);
             glUniformMatrix4fv(m.view, 1, GL_FALSE, V.elem[0]);
@@ -797,74 +846,26 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glUniformMatrix4fv(m.inv_proj, 1, GL_FALSE, inv_proj.elem[0]);
             glUniform2fv(m.inv_res, 1, inv_res);
             glUniform1i(m.ortho, ortho ? 1 : 0);
-            glUniform1f(m.od_ref, od_ref);
+            glUniform1i(m.eye_outside, eye_outside ? 1 : 0);
             glUniform3fv(m.light_dir, 1, light.light_dir.elem);
             glUniform3fv(m.dir_radiance, 1, light.light_irradiance.elem);
             glUniform3fv(m.sky_radiance, 1, sky.elem);
             glUniform3fv(m.ground_radiance, 1, ground.elem);
             glUniform1f(m.roughness, desc.shading.roughness);
             glUniform1f(m.F0, F0);
-            glUniform1f(m.basic, desc.shading.mode == postprocess_pipeline::ShadingMode_Basic ? 1.0f : 0.0f);
-            glUniform1f(m.basic_ambient, MD_CLAMP(desc.shading.ambient, 0.0f, 1.0f));
-            glUniform1f(m.basic_specular, MD_MAX(desc.shading.specular, 0.0f));
-            glUniform1f(m.linear_colors, desc.shading.colors == postprocess_pipeline::ColorSpace_Linear ? 1.0f : 0.0f);
-            glUniform1f(m.light_strength, MD_MAX(desc.shading.light, 0.0f));
+            glUniform1f(m.basic, look.mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
+            glUniform1f(m.basic_ambient, MD_CLAMP(look.ambient, 0.0f, 1.0f));
+            glUniform1f(m.basic_specular, MD_MAX(look.specular, 0.0f));
+            glUniform1f(m.linear_colors, look.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
+            glUniform1f(m.light_strength, MD_MAX(look.light, 0.0f));
         };
 
         // A pass: its program, then the surfaces
-        auto draw_surfaces = [&](Pass pass) {
-            const MeshProgram& m = mesh_program(pass);
+        auto draw_pass = [&](Pass pass) {
+            const MeshProgram& m = gl.pass[pass];
             set_frame_uniforms(m);
-            for (size_t i = 0; i < desc.num_surfaces; ++i) {
-                const Surface& s = desc.surfaces[i];
-                if (!drawable(s)) continue;
-                int coloring = 0;
-                if (s.coloring == Coloring_ColorVolume && s.color_volume) {
-                    coloring = 1;
-                    bind_texture(2, GL_TEXTURE_3D, s.color_volume);
-                } else if (s.coloring == Coloring_VertexField && s.mesh->vbo_value && s.field_colormap) {
-                    coloring = 3;
-                    bind_texture(4, GL_TEXTURE_2D, s.field_colormap);
-                } else if (s.coloring == Coloring_Field && s.field_volume && s.field_colormap) {
-                    coloring = 2;
-                    bind_texture(3, GL_TEXTURE_3D, s.field_volume);
-                    bind_texture(4, GL_TEXTURE_2D, s.field_colormap);
-                }
-                const float ext = s.field_range_end - s.field_range_beg;
-                glUniformMatrix4fv(m.model, 1, GL_FALSE, s.model.elem[0]);
-                glUniform4fv(m.color, 1, s.color.elem);
-                glUniform1i(m.coloring, coloring);
-                glUniformMatrix4fv(m.world_to_volume, 1, GL_FALSE, s.world_to_volume.elem[0]);
-                glUniform1f(m.field_beg, s.field_range_beg);
-                glUniform1f(m.field_inv_ext, ext != 0.0f ? 1.0f / ext : 0.0f);
-                glUniform1f(m.tau, MD_MAX(s.optical_density, 0.0f) * OPTICAL_SCALE);
-                glUniform1ui(m.surface_id, (GLuint)i);
-                // Lines only on the values of the vertices: they carry the gradient the width is taken from
-                const bool lines = coloring == 3 && isolines_active(s.isolines);
-                const GLint line_count = lines ? (GLint)MD_MIN(s.isolines.count, (uint32_t)ISOLINES_MAX) : 0;
-                glUniform1i(m.isoline_count, line_count);
-                if (line_count > 0) glUniform1fv(m.isoline_values, line_count, s.isolines.values);
-                glUniform1i(m.isoline_hover, lines && s.isolines.hover ? 1 : 0);
-                glUniform1f(m.isoline_hover_value, s.isolines.hover_value);
-                glUniform1f(m.isoline_width, MD_MAX(s.isolines.width, 0.0f));
-                draw_surface(s);
-            }
+            draw_surfaces(m, desc.surfaces, desc.num_surfaces);
         };
-
-        // The coverage of all the surfaces together and the optical depth of what they enclose
-        PUSH_GPU_SECTION("Transmittance")
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_tod);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        {
-            const GLfloat zero[4] = {0, 0, 0, 0};
-            glClearBufferfv(GL_COLOR, 0, zero);
-        }
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE);
-        draw_surfaces(Pass_Transmittance);
-        POP_GPU_SECTION()
 
         // The two nearest layers, exactly: their depths and opacities in each sample
         PUSH_GPU_SECTION("Peel")
@@ -877,15 +878,11 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             PUSH_GPU_SECTION(k == 0 ? "Peel 0" : "Peel 1")
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_peel[k]);
             glDrawBuffer(GL_COLOR_ATTACHMENT0);
-            if (k == 0) {
-                const GLfloat zero[4] = {0, 0, 0, 0};
-                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                glClearBufferfv(GL_COLOR, 0, zero);     // opacity 0: no layer
-            }
+            if (k == 0) clear_color(0);     // opacity 0: no layer
             glClear(GL_DEPTH_BUFFER_BIT);
             glColorMask(k == 0, k == 1, GL_FALSE, GL_FALSE);
             if (k == 1) bind_texture(6, GL_TEXTURE_2D, t->tex_peel_depth[0]);
-            draw_surfaces(k == 0 ? Pass_Peel0 : Pass_Peel1);
+            draw_pass(k == 0 ? Pass_Peel0 : Pass_Peel1);
             POP_GPU_SECTION()
         }
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -893,29 +890,56 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
 
         // The stochastic depth of the layers behind them
         PUSH_GPU_SECTION("Stochastic depth")
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_color);
-        glDrawBuffer(GL_NONE);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_depth);
+        draw_buffers(1);
+        clear_color(0, 1.0f);
         glClear(GL_DEPTH_BUFFER_BIT);
         bind_texture(7, GL_TEXTURE_2D, t->tex_peel_depth[1]);
-        draw_surfaces(Pass_Depth);
+        draw_pass(Pass_Depth);
+        bind_texture(9, GL_TEXTURE_2D, t->tex_frame_z);
         POP_GPU_SECTION()
 
-        // Every surface times its visibility
-        PUSH_GPU_SECTION("Accumulate")
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        {
-            const GLfloat zero[4] = {0, 0, 0, 0};
-            glClearBufferfv(GL_COLOR, 0, zero);
-        }
+        glDisable(GL_DEPTH_TEST);
         glDepthMask(GL_FALSE);
-        glDepthFunc(GL_LEQUAL);
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE);
-        bind_texture(1, GL_TEXTURE_2D, t->tex_frame_tod);
+
+        // Where the ray entered the surfaces it is in at a random distance behind the second layer: the maximum of every fragment
+        if (num_media > 0) {
+            PUSH_GPU_SECTION("Medium")
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_medium);
+            draw_buffers(2);
+            clear_color(0);
+            clear_color(1, -2.0f);
+            glBlendEquation(GL_MAX);
+            draw_pass(Pass_Medium);
+            glBlendEquation(GL_FUNC_ADD);
+            POP_GPU_SECTION()
+        }
+
+        // The coverage of all the surfaces together, and the optical depth of what they enclose in front of each of those layers
+        PUSH_GPU_SECTION("Transmittance")
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_t);
+        draw_buffers(2);
+        clear_color(0);
+        clear_color(1);
+        draw_pass(Pass_Transmittance);
+        POP_GPU_SECTION()
+
+        // Those layers times their visibility, and what they enclose. Where the ray starts inside of a surface, by its back wherever
+        // that is
+        PUSH_GPU_SECTION("Accumulate")
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_color);
+        draw_buffers(1);
+        clear_color(0);
+        if (eye_outside) glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        bind_texture(1, GL_TEXTURE_2D, t->tex_frame_od);
         bind_texture(8, GL_TEXTURE_2D, t->tex_peel_opacity);
-        draw_surfaces(Pass_Accumulate);
-        const int frame_units[4] = {1, 6, 7, 8};
-        for (int unit : frame_units) bind_texture(unit, GL_TEXTURE_2D, 0);
+        bind_texture(10, GL_TEXTURE_2D, t->tex_frame_medium[0]);
+        bind_texture(11, GL_TEXTURE_2D, t->tex_frame_medium[1]);
+        draw_pass(Pass_Accumulate);
+        for (int unit = 6; unit < 12; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_DEPTH_TEST);
         glDepthFunc(GL_LESS);
         glDisable(GL_BLEND);
@@ -924,20 +948,18 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         // Resolved into the running mean
         PUSH_GPU_SECTION("Mean")
         const uint32_t next = 1 - t->cur;
-        attach(t->fbo, t->tex_history_color[next], t->tex_history_t[next]);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex_history_color[next], 0);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t->tex_history_t[next], 0);
         // and the new mean over the caller's target in the same pass (out_composite), blended there alone
-        {
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, desc.render_target.color, 0);
-            const GLenum bufs[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
-            glDrawBuffers(3, bufs);
-            composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-            if (!composited) {
-                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
-                glDrawBuffers(2, bufs);
-            } else if (desc.render_target.clear_color) {
-                const GLfloat zero[4] = {0, 0, 0, 0};
-                glClearBufferfv(GL_COLOR, 2, zero);
-            }
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, desc.render_target.color, 0);
+        draw_buffers(3);
+        composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        if (!composited) {
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
+            draw_buffers(2);
+        } else if (desc.render_target.clear_color) {
+            clear_color(2);
         }
         glEnable(GL_SCISSOR_TEST);
         glScissor(rect[0], rect[1], rect[2], rect[3]);
@@ -945,25 +967,18 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glEnablei(GL_BLEND, 2);
             glBlendFunci(2, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         }
-        auto& a = gl.accumulate;
+        const MeanProgram& a = gl.accumulate;
         glUseProgram(a.program);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, t->tex_frame_color);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, t->tex_frame_tod);
-        bind_texture(2, GL_TEXTURE_2D, t->tex_history_color[t->cur]);
-        bind_texture(3, GL_TEXTURE_2D, t->tex_history_t[t->cur]);
-        glUniform1i(a.tex_color, 0);
-        glUniform1i(a.tex_tod, 1);
-        glUniform1i(a.tex_history_color, 2);
-        glUniform1i(a.tex_history_t, 3);
+        const GLuint mean_textures[4] = {t->tex_frame_color, t->tex_frame_t, t->tex_history_color[t->cur], t->tex_history_t[t->cur]};
+        const GLint mean_samplers[4] = {a.tex_color, a.tex_t, a.tex_history_color, a.tex_history_t};
+        for (int unit = 0; unit < 4; ++unit) {
+            bind_texture(unit, GL_TEXTURE_2D, mean_textures[unit]);
+            glUniform1i(mean_samplers[unit], unit);
+        }
         glUniform1f(a.weight, 1.0f / (float)(MD_MIN(t->frame, MAX_FRAMES - 1) + 1));   // past MAX_FRAMES: keep_drawing
         glBindVertexArray(gl.vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, 0);
+        for (int unit = 0; unit < 4; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_SCISSOR_TEST);
         if (composited) {
             glDisable(GL_BLEND);
@@ -983,14 +998,11 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     if (!composited) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, desc.render_target.color, 0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        draw_buffers(1);
         const GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
         if (status == GL_FRAMEBUFFER_COMPLETE) {
             glViewport(0, 0, (GLsizei)w, (GLsizei)h);
-            if (desc.render_target.clear_color) {
-                glClearColor(0, 0, 0, 0);
-                glClear(GL_COLOR_BUFFER_BIT);
-            }
+            if (desc.render_target.clear_color) clear_color(0);
             if (any && t->frame > 0) {
                 glEnable(GL_SCISSOR_TEST);
                 glScissor(rect[0], rect[1], rect[2], rect[3]);
@@ -999,8 +1011,8 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
                 glUseProgram(gl.composite.program);
                 bind_texture(0, GL_TEXTURE_2D, t->tex_history_color[t->cur]);
                 bind_texture(1, GL_TEXTURE_2D, t->tex_history_t[t->cur]);
-                glUniform1i(gl.composite.tex_color, 0);
-                glUniform1i(gl.composite.tex_t, 1);
+                glUniform1i(gl.composite.tex_history_color, 0);
+                glUniform1i(gl.composite.tex_history_t, 1);
                 glBindVertexArray(gl.vao);
                 glDrawArrays(GL_TRIANGLES, 0, 3);
                 glDisable(GL_SCISSOR_TEST);
@@ -1021,6 +1033,34 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
 
     if (converged) *converged = !any || (t->frame >= MAX_FRAMES && !desc.keep_drawing);
     return done;
+}
+
+void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer) {
+    if (!gl.ok || num_surfaces == 0) return;
+    const SavedState saved = save_state();
+
+    PUSH_GPU_SECTION("ISOSURFACE MESHES")
+    md_gl_gbuffer_bind(&gbuffer);
+    glDisable(GL_CULL_FACE);    // the inside of a surface too, seen where it is open or the near plane cuts it
+
+    const MeshProgram& m = gl.opaque;
+    const md_float4x4_t& P = view.matrix.curr.proj;
+    const md_float4x4_t inv_proj = md_float4x4_inverse(P);
+    glUseProgram(m.program);
+    const md_gl_camera_t camera = gl_camera(view);
+    md_gl_gbuffer_set_uniforms(m.program, &camera);
+    glUniform1i(m.tex_color_volume, 2);
+    glUniform1i(m.tex_field, 3);
+    glUniform1i(m.tex_field_colormap, 4);
+    glUniformMatrix4fv(m.view, 1, GL_FALSE, view.matrix.curr.view.elem[0]);
+    glUniformMatrix4fv(m.proj, 1, GL_FALSE, P.elem[0]);
+    glUniformMatrix4fv(m.inv_proj, 1, GL_FALSE, inv_proj.elem[0]);
+    glUniform2f(m.inv_res, 1.0f / (float)gbuffer.width, 1.0f / (float)gbuffer.height);
+    glUniform1i(m.ortho, P.elem[3][3] == 1.0f ? 1 : 0);
+    draw_surfaces(m, surfaces, num_surfaces);
+    POP_GPU_SECTION()
+
+    restore_state(saved);
 }
 
 }  // namespace isomesh

@@ -21,4 +21,9 @@ target_include_directories(implot
 
 target_compile_features(implot PRIVATE cxx_std_11)
 
+# The types the plots are instantiated for: every plot function is compiled once per type, and those of viamd only take
+# floats and doubles. The default is all ten numeric types, and made this the slowest file of the build. Plotting another
+# type is an unresolved symbol: add it to the list.
+target_compile_definitions(implot PRIVATE "IMPLOT_CUSTOM_NUMERIC_TYPES=(float)(double)")
+
 target_link_libraries(implot PRIVATE imgui ${VIAMD_STDLIBS})

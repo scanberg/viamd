@@ -137,6 +137,7 @@ enum OutputFlags : uint32_t {
     OUTPUT_PERIODIC     = 0x0008,   // temporal values that wrap, such as angles; see script/<name>/period and /seam
     OUTPUT_SDF          = 0x0010,
     OUTPUT_MATRIX       = 0x0020,   // two dimensions: rows /labels, columns /column_labels; truths per frame by eval_pairs
+    OUTPUT_POINT_CLOUD  = 0x0040,   // v2: a volume published as its points (script/<name>/points/...), made from them on demand
 };
 
 size_t       num_outputs(const Program* prog);

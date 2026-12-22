@@ -5,7 +5,7 @@
 #include <gfx/gl.h>
 #include <gfx/gl_utils.h>
 #include <gfx/view_param.h>
-#include <gfx/gbuffer.h>
+#include <md_gl_gbuffer.h>
 
 #include <md_system.h>
 #include <md_system_state.h>
@@ -494,6 +494,13 @@ static struct {
     GLuint shade[2] = {};
     GLuint vao = 0;
     bool   failed = false;
+    struct {
+        GLuint fbo_index = 0, fbo_color = 0;
+        GLuint index = 0;           // R32UI, the sphere + 1 of each pixel, 0 none
+        GLuint gbuffer = 0;         // The G-buffer's (its fbo) they are of
+        int    width = 0, height = 0;
+        bool   complete = false;
+    } target;
 } gl_state;
 
 static constexpr md_str_t shade_vert_src = MD_STR_LIT(
@@ -527,7 +534,7 @@ static bool ensure_programs() {
         const md_str_t vert = {(const char*)vdw_surface_vert, vdw_surface_vert_size};
         const md_str_t frag_sphere = {(const char*)vdw_surface_frag, vdw_surface_frag_size};
         const md_str_t frag_shade  = {(const char*)vdw_shade_frag, vdw_shade_frag_size};
-        gl_state.sphere   = link_program(vert, frag_sphere, {}, "sphere");
+        gl_state.sphere   = link_program(vert, frag_sphere, md_gl_gbuffer_glsl(), "sphere");
         gl_state.shade[0] = link_program(shade_vert_src, frag_shade, {}, "colour");
         gl_state.shade[1] = link_program(shade_vert_src, frag_shade, MD_STR_LIT("#define ISOLINES"), "colour (isolines)");
         if (!gl_state.sphere || !gl_state.shade[0] || !gl_state.shade[1]) {
@@ -539,15 +546,41 @@ static bool ensure_programs() {
     return true;
 }
 
-static void jitter_uv(float out[2], const md_float4x4_t& P) {
-    // As md_gl reads it off the projection
-    if (P.elem[2][3] == 0.0f) {
-        out[0] = -P.elem[3][0] * 0.5f;
-        out[1] = -P.elem[3][1] * 0.5f;
-    } else {
-        out[0] = P.elem[2][0] * 0.5f;
-        out[1] = P.elem[2][1] * 0.5f;
+// The targets of a surface coloured by its points: those of the G-buffer with the index of the sphere of each pixel, and the
+// colour alone, for a pass which reads the index while it writes the colour. Of the G-buffer drawn into last.
+static bool ensure_targets(const md_gl_gbuffer_t& g) {
+    auto& t = gl_state.target;
+    if (t.fbo_index && t.gbuffer == g.fbo && t.width == g.width && t.height == g.height) return t.complete;
+    t.gbuffer = g.fbo;
+    t.width   = g.width;
+    t.height  = g.height;
+
+    if (!t.index) glGenTextures(1, &t.index);
+    glBindTexture(GL_TEXTURE_2D, t.index);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, g.width, g.height, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    const GLuint textures[] = {g.color, g.normal, g.velocity, g.pick, t.index};
+    GLenum buffers[MD_COUNTOF(textures)];
+    if (!t.fbo_index) glGenFramebuffers(1, &t.fbo_index);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo_index);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, g.depth, 0);
+    for (int i = 0; i < (int)MD_COUNTOF(textures); ++i) {
+        buffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[i], GL_TEXTURE_2D, textures[i], 0);
     }
+    glDrawBuffers((GLsizei)MD_COUNTOF(buffers), buffers);
+    t.complete = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+
+    if (!t.fbo_color) glGenFramebuffers(1, &t.fbo_color);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo_color);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.color, 0);
+    t.complete &= glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.fbo);
+    if (!t.complete) MD_LOG_ERROR("VdW Surface: its framebuffers are not complete");
+    return t.complete;
 }
 
 static void bind_buffer(GLuint prog, int unit, const char* name, GLenum target, GLuint tex) {
@@ -556,22 +589,14 @@ static void bind_buffer(GLuint prog, int unit, const char* name, GLenum target, 
     glUniform1i(glGetUniformLocation(prog, name), unit);
 }
 
-void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, const GBuffer& gbuffer, uint32_t atom_base, const IsolineDesc& isolines) {
+void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, const md_gl_gbuffer_t& gbuffer, uint32_t atom_base, const IsolineDesc& isolines) {
     VdwSurfaceData* d = v.data;
     if (!d || d->num_spheres == 0 || !d->tex[BUF_SPHERE] || !ensure_programs()) return;
-    const bool by_points = v.quantity != MD_ATTRIBUTE_INVALID && d->num_points > 0 && d->tex[BUF_POINT];
+    const bool by_points = v.quantity != MD_ATTRIBUTE_INVALID && d->num_points > 0 && d->tex[BUF_POINT] && ensure_targets(gbuffer);
     const bool lines = by_points && isolines_active(isolines);
 
     const md_float4x4_t& P = view.matrix.curr.proj;
-    const md_float4x4_t curr_view_to_prev_clip = view.matrix.prev.proj * view.matrix.prev.view * view.matrix.inv.view;
-    float jit[4];
-    jitter_uv(jit + 0, view.matrix.curr.proj);
-    jitter_uv(jit + 2, view.matrix.prev.proj);
     const bool ortho = P.elem[2][3] == 0.0f;
-
-    // The draw buffers as the caller had them, to give back
-    GLint prev_buffers[5];
-    for (int i = 0; i < 5; ++i) glGetIntegerv(GL_DRAW_BUFFER0 + i, &prev_buffers[i]);
 
     // 1: the spheres, into the G-buffer; coloured by the points, each pixel marked with its sphere (+ 1) instead
     {
@@ -581,21 +606,17 @@ void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, 
         bind_buffer(prog, 1, "u_sphere_color", GL_TEXTURE_BUFFER, d->tex[BUF_SPHERE_COLOR]);
         bind_buffer(prog, 2, "u_sphere_atom",  GL_TEXTURE_BUFFER, d->tex[BUF_SPHERE_ATOM]);
         glUniformMatrix4fv(glGetUniformLocation(prog, "u_world_to_view"), 1, GL_FALSE, &view.matrix.curr.view.elem[0][0]);
-        glUniformMatrix4fv(glGetUniformLocation(prog, "u_view_to_clip"), 1, GL_FALSE, &P.elem[0][0]);
-        glUniformMatrix4fv(glGetUniformLocation(prog, "u_curr_view_to_prev_clip"), 1, GL_FALSE, &curr_view_to_prev_clip.elem[0][0]);
-        glUniform4fv(glGetUniformLocation(prog, "u_jitter_uv"), 1, jit);
+        const md_gl_camera_t camera = gl_camera(view);
+        md_gl_gbuffer_set_uniforms(prog, &camera);
         glUniform1i(glGetUniformLocation(prog, "u_ortho"), ortho ? 1 : 0);
         glUniform1ui(glGetUniformLocation(prog, "u_pick_base"), atom_base);
 
-        const GLenum buffers[5] = {GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
-                                   GL_COLOR_ATTACHMENT_PICKING, by_points ? (GLenum)GL_COLOR_ATTACHMENT_INDEX : (GLenum)GL_NONE};
-        glDrawBuffers(5, buffers);
+        md_gl_gbuffer_bind(&gbuffer);
         if (by_points) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_state.target.fbo_index);
             const GLuint zero[4] = {0, 0, 0, 0};
             glClearBufferuiv(GL_COLOR, 4, zero);
         }
-        glEnable(GL_DEPTH_TEST);
-        glDepthMask(GL_TRUE);
         glDisable(GL_CULL_FACE);
         glBindVertexArray(gl_state.vao);
         glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)d->num_spheres);
@@ -610,13 +631,13 @@ void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, 
         bind_buffer(prog, 2, "u_point_w",  GL_TEXTURE_BUFFER, d->tex[BUF_POINT_W]);
         bind_buffer(prog, 3, "u_cell",     GL_TEXTURE_BUFFER, d->tex[BUF_CELL]);
         bind_buffer(prog, 4, "u_colormap", GL_TEXTURE_2D, colormap_texture(d, v.color_scale.colormap));
-        bind_buffer(prog, 5, "u_index",    GL_TEXTURE_2D, gbuffer.tex.index);
+        bind_buffer(prog, 5, "u_index",    GL_TEXTURE_2D, gl_state.target.index);
 
         const md_float4x4_t clip_to_view = md_float4x4_inverse(P);
         glUniformMatrix4fv(glGetUniformLocation(prog, "u_world_to_view"), 1, GL_FALSE, &view.matrix.curr.view.elem[0][0]);
         glUniformMatrix4fv(glGetUniformLocation(prog, "u_view_to_world"), 1, GL_FALSE, &view.matrix.inv.view.elem[0][0]);
         glUniformMatrix4fv(glGetUniformLocation(prog, "u_clip_to_view"), 1, GL_FALSE, &clip_to_view.elem[0][0]);
-        glUniform2f(glGetUniformLocation(prog, "u_inv_res"), 1.0f / (float)MD_MAX(gbuffer.width, 1u), 1.0f / (float)MD_MAX(gbuffer.height, 1u));
+        glUniform2f(glGetUniformLocation(prog, "u_inv_res"), 1.0f / (float)gbuffer.width, 1.0f / (float)gbuffer.height);
         glUniform2f(glGetUniformLocation(prog, "u_range"), v.color_scale.range_beg, v.color_scale.range_end);
         glUniform3fv(glGetUniformLocation(prog, "u_grid_origin"), 1, d->grid_origin);
         glUniform1f(glGetUniformLocation(prog, "u_grid_cell"), d->grid_cell);
@@ -629,21 +650,12 @@ void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, 
             glUniform1f(glGetUniformLocation(prog, "u_isoline_width"), isolines.width);
         }
 
-        // The G-buffer's colour alone bound, so that its index (and anything else) can be read
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo_color);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_state.target.fbo_color);
         glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuffer.fbo);
-        glEnable(GL_DEPTH_TEST);
-        glDepthMask(GL_TRUE);
     }
 
     glBindVertexArray(0);
-    glEnable(GL_CULL_FACE);
-    GLenum buffers[5];
-    for (int i = 0; i < 5; ++i) buffers[i] = (GLenum)prev_buffers[i];
-    glDrawBuffers(5, buffers);
     for (int i = 0; i < 6; ++i) {
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(GL_TEXTURE_BUFFER, 0);
@@ -651,4 +663,5 @@ void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, 
     }
     glActiveTexture(GL_TEXTURE0);
     glUseProgram(0);
+    md_gl_gbuffer_bind(&gbuffer);
 }

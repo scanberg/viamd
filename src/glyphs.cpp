@@ -3,30 +3,19 @@
 #include <qm_placement.h>
 #include <display_units.h>
 
-#include <gfx/gl.h>
-#include <gfx/gl_utils.h>
-#include <gfx/gbuffer.h>
-#include <gfx/view_param.h>
-
+#include <md_gl.h>
 #include <md_system.h>
 #include <md_system_state.h>
 #include <core/md_common.h>
-#include <core/md_log.h>
 #include <core/md_hash.h>
 #include <core/md_allocator.h>
 #include <core/md_vec_math.h>
-
-#include <imgui.h>
-#include <implot.h>
-
-#include <shaders.inl>
 
 #include <math.h>
 #include <float.h>
 #include <vector>
 #include <algorithm>
 
-static const float GLYPH_MIN_PX = 1.5f;     // pixels: the radius a glyph is never thinner than, to be seen and hovered
 static const double REF_PERCENTILE = 0.99;  // the magnitude a quantity that is not a length or an area maps to its scale at
 
 struct GlyphData {
@@ -43,17 +32,16 @@ struct GlyphData {
 
     uint64_t size_hash = 0;
     ColorScaleSpan span = {};
+    std::vector<float> radius, height;      // per point: Angstrom, the height signed
     std::vector<float> color_value;         // per point, the colour's quantity (NAN-free: 0 where it has none)
+    uint64_t color_hash = 0;
 
-    // GPU
-    GLuint buf[3] = {};             // point, normal (and colour value), size (radius, height)
-    GLuint tex[3] = {};
-    GLuint colormap_tex = 0;
-    int    colormap = -1;
-    uint32_t version = 0;
+    // What is drawn: a sphere per point, at it, or a cylinder between the points 2i and 2i + 1
+    bool cylinders = false;
+    md_gl_points_t gl = {};
+    uint32_t highlight = UINT32_MAX;        // the point whose glyph has the flag
+    uint32_t version = 0;                   // of what was uploaded but the flags
 };
-
-enum { BUF_POINT, BUF_NORMAL, BUF_SIZE, BUF_COUNT };
 
 // ---------------------------------------------------------------------------
 // The point sets and their quantities
@@ -298,19 +286,6 @@ static bool read_points(GlyphData* d, const md_system_t& sys, md_attribute_id_t 
     return true;
 }
 
-static void upload_buffer(GlyphData* d, int i, GLenum format, const void* data, size_t bytes) {
-    if (!d->buf[i]) glGenBuffers(1, &d->buf[i]);
-    if (!d->tex[i]) glGenTextures(1, &d->tex[i]);
-    glBindBuffer(GL_TEXTURE_BUFFER, d->buf[i]);
-    // A buffer texture of nothing is not allowed to be bound: one element at least
-    static const uint32_t zero[4] = {};
-    glBufferData(GL_TEXTURE_BUFFER, bytes ? bytes : sizeof(zero), bytes ? data : zero, GL_STATIC_DRAW);
-    glBindTexture(GL_TEXTURE_BUFFER, d->tex[i]);
-    glTexBuffer(GL_TEXTURE_BUFFER, format, d->buf[i]);
-    glBindTexture(GL_TEXTURE_BUFFER, 0);
-    glBindBuffer(GL_TEXTURE_BUFFER, 0);
-}
-
 // A point and its normal where they are now (world, Angstrom), as read (p, q: as published, in and out), placed by pl
 // (QmFrame: made by place_frame)
 static void place_frame(QmPlacement* pl, const GlyphData* d, const md_system_state_t& state) {
@@ -331,23 +306,27 @@ static void place_point(const GlyphData* d, const QmPlacement& pl, const md_syst
     }
 }
 
-// The points and normals where they are now (world, Angstrom), and the colour's values beside the normals
+// The glyphs where they are now (world, Angstrom): a sphere's centre, or the ends of a cylinder, from its point along the normal
 static void upload_placed(GlyphData* d, const md_system_state_t& state) {
     const uint32_t n = d->num;
     QmPlacement pl;
     place_frame(&pl, d, state);
-    std::vector<float> a(4 * (size_t)n), b(4 * (size_t)n, 0.0f);
+    std::vector<md_float3_t> xyz;
+    xyz.reserve((d->cylinders ? 2 : 1) * (size_t)n);
     for (uint32_t j = 0; j < n; ++j) {
         double p[3] = {d->pos[3 * j], d->pos[3 * j + 1], d->pos[3 * j + 2]};
         double q[3] = {0, 0, 0};
         if (!d->nrm.empty()) for (int k = 0; k < 3; ++k) q[k] = d->nrm[3 * j + k];
         place_point(d, pl, state, j, p, q);
-        for (int k = 0; k < 3; ++k) { a[4 * j + k] = (float)p[k]; b[4 * j + k] = (float)q[k]; }
-        a[4 * j + 3] = 1.0f;
-        b[4 * j + 3] = j < d->color_value.size() ? d->color_value[j] : 0.0f;
+        xyz.push_back({(float)p[0], (float)p[1], (float)p[2]});
+        if (!d->cylinders) continue;
+        // Of no height it still has a length, as a disc
+        const double h = copysign(MD_MAX(fabs(d->height[j]), 1.0e-3), d->height[j]);
+        const double l = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
+        if (l > 0.0) for (int k = 0; k < 3; ++k) q[k] /= l; else q[2] = 1.0;
+        xyz.push_back({(float)(p[0] + h * q[0]), (float)(p[1] + h * q[1]), (float)(p[2] + h * q[2])});
     }
-    upload_buffer(d, BUF_POINT,  GL_RGBA32F, a.data(), a.size() * sizeof(float));
-    upload_buffer(d, BUF_NORMAL, GL_RGBA32F, b.data(), b.size() * sizeof(float));
+    md_gl_points_set_xyz(&d->gl, xyz.data(), xyz.size(), NULL);
 }
 
 std::vector<float> glyphs_place_points(const md_system_t& sys, const md_system_state_t& state, md_attribute_id_t points) {
@@ -415,14 +394,11 @@ static void sizes(std::vector<float>* out, const md_system_t& sys, uint32_t n, c
     }
 }
 
+// The sizes and the values of the colour, as they are mapped, and what does not depend on where the points are uploaded
 static void upload_sizes(GlyphData* d, const md_system_t& sys, const GlyphRepresentation& g) {
     const uint32_t n = d->num;
-    std::vector<float> r, h;
-    sizes(&r, sys, n, g.radius, true);
-    sizes(&h, sys, n, g.height, false);
-    std::vector<float> s(4 * (size_t)n, 0.0f);
-    for (uint32_t j = 0; j < n; ++j) { s[4 * j + 0] = r[j]; s[4 * j + 1] = h[j]; }
-    upload_buffer(d, BUF_SIZE, GL_RGBA32F, s.data(), s.size() * sizeof(float));
+    sizes(&d->radius, sys, n, g.radius, true);
+    sizes(&d->height, sys, n, g.height, false);
 
     d->span = {};
     d->color_value.assign(n, 0.0f);
@@ -431,37 +407,34 @@ static void upload_sizes(GlyphData* d, const md_system_t& sys, const GlyphRepres
         for (uint32_t j = 0; j < n && j < v.size(); ++j) d->color_value[j] = isfinite(v[j]) ? (float)v[j] : 0.0f;
         d->span = span_of(v);
     }
+
+    // Either end of a cylinder has its radius, and picks as its point
+    const uint32_t ends = d->cylinders ? 2 : 1;
+    std::vector<float>    radius(ends * (size_t)n);
+    std::vector<uint32_t> pick(ends * (size_t)n);
+    for (uint32_t i = 0; i < ends * n; ++i) {
+        radius[i] = d->radius[i / ends];
+        pick[i]   = i / ends;
+    }
+    md_gl_points_set_radius(&d->gl, radius.data(), radius.size());
+    md_gl_buffer_set(&d->gl.pick, MD_GL_U32, pick.size(), pick.data());
+
+    // The flags are of as many points as there were
+    md_gl_buffer_free(&d->gl.flags);
+    md_gl_subset_free(&d->gl.marked);
+    d->highlight = UINT32_MAX;
 }
 
-static void free_gpu(GlyphData* d) {
-    for (int i = 0; i < BUF_COUNT; ++i) {
-        if (d->tex[i]) glDeleteTextures(1, &d->tex[i]);
-        if (d->buf[i]) glDeleteBuffers(1, &d->buf[i]);
-        d->tex[i] = d->buf[i] = 0;
+static void upload_colors(GlyphData* d, const GlyphRepresentation& g) {
+    const uint32_t GREY  = 0x00BFBFBF;
+    const uint32_t alpha = g.unlit ? 1 : 255;   // 1: the colour as it is (md_gl_gbuffer.h)
+    const uint32_t ends  = d->cylinders ? 2 : 1;
+    std::vector<uint32_t> color(ends * (size_t)d->num);
+    for (uint32_t i = 0; i < ends * d->num; ++i) {
+        const uint32_t c = g.color == MD_ATTRIBUTE_INVALID ? GREY : color_scale_color_u32(g.scale, d->color_value[i / ends]);
+        color[i] = (c & 0x00FFFFFF) | (alpha << 24);
     }
-    if (d->colormap_tex) glDeleteTextures(1, &d->colormap_tex);
-    d->colormap_tex = 0;
-    d->colormap = -1;
-}
-
-static GLuint colormap_texture(GlyphData* d, int colormap) {
-    if (d->colormap_tex && d->colormap == colormap) return d->colormap_tex;
-    uint32_t pixels[256];
-    for (int i = 0; i < 256; ++i) {
-        ImVec4 col = ImPlot::SampleColormap((float)i / 255.0f, colormap);
-        col.w = 1.0f;
-        pixels[i] = ImGui::ColorConvertFloat4ToU32(col);
-    }
-    if (!d->colormap_tex) {
-        gl::init_texture_2D(&d->colormap_tex, 256, 1, GL_RGBA8);
-        glBindTexture(GL_TEXTURE_2D, d->colormap_tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
-    gl::set_texture_2D_data(d->colormap_tex, 0, pixels, GL_RGBA8);
-    d->colormap = colormap;
-    return d->colormap_tex;
+    md_gl_buffer_set(&d->gl.color, MD_GL_RGBA8, color.size(), color.data());
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +453,14 @@ static uint64_t size_hash(const md_system_t& sys, const GlyphRepresentation& g) 
     return h;
 }
 
+static uint64_t color_hash(const GlyphRepresentation& g) {
+    uint64_t h = md_hash64(&g.color, sizeof(g.color), 0);
+    h = md_hash64(&g.scale.colormap, sizeof(g.scale.colormap), h);
+    h = md_hash64(&g.scale.range_beg, sizeof(g.scale.range_beg), h);
+    h = md_hash64(&g.scale.range_end, sizeof(g.scale.range_end), h);
+    return md_hash64(&g.unlit, sizeof(g.unlit), h);
+}
+
 bool glyphs_update(GlyphRepresentation* g, const md_system_t& sys, const md_system_state_t& state) {
     if (!coordinate(sys, g->points)) return false;
     if (!g->data) g->data = new GlyphData();
@@ -487,21 +468,21 @@ bool glyphs_update(GlyphRepresentation* g, const md_system_t& sys, const md_syst
 
     const uint64_t h = source_hash(sys, g->points);
     if (h != d->source_hash) {
-        free_gpu(d);
+        md_gl_points_free(&d->gl);
         *d = GlyphData{};
         d->source_hash = h;
         if (!read_points(d, sys, g->points)) return false;
     }
     if (d->num == 0) return false;
 
-    // Sizes and colours when their mapping (or what it maps) changed; then the points placed again, beside which the
-    // colours are
-    bool place = false;
+    // The sizes, and the values of the colours, when their mapping (or what it maps) or the shape changed: then all of it
     const uint64_t sh = size_hash(sys, *g);
-    if (sh != d->size_hash || !d->tex[BUF_SIZE]) {
+    const bool cylinders = g->shape == GlyphShape::Cylinder && !d->nrm.empty();
+    const bool all = sh != d->size_hash || cylinders != d->cylinders || !d->gl.xyz.id;
+    if (all) {
         d->size_hash = sh;
+        d->cylinders = cylinders;
         upload_sizes(d, sys, *g);
-        place = true;
     }
     // Placed on the atoms as they are
     uint64_t ph = (uint64_t)d->place + 1;
@@ -510,12 +491,19 @@ bool glyphs_update(GlyphRepresentation* g, const md_system_t& sys, const md_syst
             if (i < state.num_atoms) ph = md_hash64(&state.xyz[i], sizeof(md_float3_t), ph);
         }
     }
-    if (place || ph != d->placement_hash || !d->tex[BUF_POINT]) {
+    if (all || ph != d->placement_hash) {
         d->placement_hash = ph;
         upload_placed(d, state);
         d->version++;
     }
+    // Coloured by the scale, whose range may follow the values
     color_scale_update_range(&g->scale, d->span);
+    const uint64_t ch = color_hash(*g);
+    if (all || ch != d->color_hash) {
+        d->color_hash = ch;
+        upload_colors(d, *g);
+        d->version++;
+    }
     return true;
 }
 
@@ -525,7 +513,7 @@ void glyphs_invalidate(GlyphRepresentation* g) {
 
 void glyphs_free(GlyphRepresentation* g) {
     if (!g->data) return;
-    free_gpu(g->data);
+    md_gl_points_free(&g->data->gl);
     delete g->data;
     g->data = nullptr;
 }
@@ -552,136 +540,34 @@ uint32_t glyphs_count(const GlyphRepresentation& g) { return g.data ? g.data->nu
 // Drawing
 // ---------------------------------------------------------------------------
 
-static struct {
-    GLuint program = 0;
-    GLuint vao = 0;
-    bool   failed = false;
-} gl_state;
+bool glyphs_batch(md_gl_batch_t* out, const GlyphRepresentation& g, uint32_t pick) {
+    // With flat ends, of the radius of its points
+    static const md_gl_stick_style_t cylinder = { .shape = MD_GL_STICK_CONE, .radius = 1.0f };
 
-static bool ensure_program() {
-    if (gl_state.failed) return false;
-    if (!gl_state.program) {
-        GLuint vs = gl::compile_shader_from_source({(const char*)point_glyph_vert, point_glyph_vert_size}, GL_VERTEX_SHADER);
-        GLuint fs = gl::compile_shader_from_source({(const char*)point_glyph_frag, point_glyph_frag_size}, GL_FRAGMENT_SHADER);
-        if (vs && fs) {
-            gl_state.program = glCreateProgram();
-            const GLuint shaders[] = {vs, fs};
-            if (!gl::attach_link_detach(gl_state.program, shaders, 2)) {
-                MD_LOG_ERROR("Glyphs: the glyph program did not link");
-                glDeleteProgram(gl_state.program);
-                gl_state.program = 0;
-            }
-        }
-        if (vs) glDeleteShader(vs);
-        if (fs) glDeleteShader(fs);
-        if (!gl_state.program) {
-            gl_state.failed = true;
-            return false;
-        }
+    const GlyphData* d = g.data;
+    if (!d || d->num == 0 || !d->gl.xyz.id) return false;
+    *out = {};
+    out->kind        = d->cylinders ? MD_GL_STICKS : MD_GL_SPHERES;
+    out->count       = d->num;
+    out->points      = d->gl;
+    out->pick_points = pick;
+    out->pick_prims  = UINT32_MAX;
+    if (d->cylinders) {
+        out->sticks.styles      = &cylinder;
+        out->sticks.style_count = 1;
+        out->sticks.radius      = 1.0f;
+    } else {
+        out->spheres.scale = 1.0f;
     }
-    if (!gl_state.vao) glGenVertexArrays(1, &gl_state.vao);
     return true;
 }
 
-static void jitter_uv(float out[2], const md_float4x4_t& P) {
-    // As md_gl reads it off the projection
-    if (P.elem[2][3] == 0.0f) {
-        out[0] = -P.elem[3][0] * 0.5f;
-        out[1] = -P.elem[3][1] * 0.5f;
-    } else {
-        out[0] = P.elem[2][0] * 0.5f;
-        out[1] = P.elem[2][1] * 0.5f;
-    }
-}
-
-// The program with its buffers and uniforms, for the G-buffer (proj, jittered) or the marks (unjittered)
-static void bind_program(const GlyphRepresentation& g, const GlyphData& d, const ViewParam& view, const md_float4x4_t& proj, bool marks) {
-    const GLuint prog = gl_state.program;
-    glUseProgram(prog);
-    const char* names[BUF_COUNT] = {"u_point", "u_normal", "u_size"};
-    for (int i = 0; i < BUF_COUNT; ++i) {
-        glActiveTexture(GL_TEXTURE0 + i);
-        glBindTexture(GL_TEXTURE_BUFFER, d.tex[i]);
-        glUniform1i(glGetUniformLocation(prog, names[i]), i);
-    }
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, colormap_texture((GlyphData*)&d, g.scale.colormap));
-    glUniform1i(glGetUniformLocation(prog, "u_colormap"), 3);
-    // The depth of the marks on a unit of its own even when unused: two types of sampler on one unit fail the draw
-    glUniform1i(glGetUniformLocation(prog, "u_tex_depth"), 8);
-
-    const md_float4x4_t curr_view_to_prev_clip = view.matrix.prev.proj * view.matrix.prev.view * view.matrix.inv.view;
-    float jit[4];
-    jitter_uv(jit + 0, view.matrix.curr.proj);
-    jitter_uv(jit + 2, view.matrix.prev.proj);
-    const bool ortho = proj.elem[2][3] == 0.0f;
-    GLint vp[4];
-    glGetIntegerv(GL_VIEWPORT, vp);
-    const float p11 = proj.elem[1][1];
-    const bool sphere = g.shape == GlyphShape::Sphere || d.nrm.empty();
-
-    glUniformMatrix4fv(glGetUniformLocation(prog, "u_world_to_view"), 1, GL_FALSE, &view.matrix.curr.view.elem[0][0]);
-    glUniformMatrix4fv(glGetUniformLocation(prog, "u_view_to_clip"), 1, GL_FALSE, &proj.elem[0][0]);
-    glUniformMatrix4fv(glGetUniformLocation(prog, "u_curr_view_to_prev_clip"), 1, GL_FALSE, &curr_view_to_prev_clip.elem[0][0]);
-    glUniform4fv(glGetUniformLocation(prog, "u_jitter_uv"), 1, jit);
-    glUniform1i(glGetUniformLocation(prog, "u_ortho"), ortho ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog, "u_only"), -1);
-    glUniform1i(glGetUniformLocation(prog, "u_sphere"), sphere ? 1 : 0);
-    glUniform2f(glGetUniformLocation(prog, "u_range"), g.scale.range_beg, g.scale.range_end);
-    glUniform1f(glGetUniformLocation(prog, "u_min_px"), GLYPH_MIN_PX);
-    glUniform1f(glGetUniformLocation(prog, "u_pixel"), 2.0f / (p11 * (float)MD_MAX(vp[3], 1)));
-    glUniform1i(glGetUniformLocation(prog, "u_color_mode"), g.color == MD_ATTRIBUTE_INVALID ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog, "u_unlit"), g.unlit ? 1 : 0);
-    glUniform1i(glGetUniformLocation(prog, "u_marks"), marks ? 1 : 0);
-    glUniform1f(glGetUniformLocation(prog, "u_proj_11"), p11);
-}
-
-static void unbind_program() {
-    for (int i = 0; i < BUF_COUNT; ++i) {
-        glActiveTexture(GL_TEXTURE0 + i);
-        glBindTexture(GL_TEXTURE_BUFFER, 0);
-    }
-    glActiveTexture(GL_TEXTURE3);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glActiveTexture(GL_TEXTURE0);
-    glUseProgram(0);
-}
-
-void glyphs_draw(const GlyphRepresentation& g, const ViewParam& view, uint32_t base) {
-    const GlyphData* d = g.data;
-    if (!d || d->num == 0 || !d->tex[BUF_SIZE] || !d->tex[BUF_POINT] || !ensure_program()) return;
-    bind_program(g, *d, view, view.matrix.curr.proj, false);
-    glUniform1ui(glGetUniformLocation(gl_state.program, "u_pick_base"), base);
-    glEnable(GL_DEPTH_TEST);
-    glDepthMask(GL_TRUE);
-    glDisable(GL_CULL_FACE);
-    glBindVertexArray(gl_state.vao);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)d->num);
-    glBindVertexArray(0);
-    glEnable(GL_CULL_FACE);
-    unbind_program();
-}
-
-void glyphs_draw_marks(const GlyphRepresentation& g, uint32_t point, const GBuffer& gbuf, const ViewParam& view) {
-    const GlyphData* d = g.data;
-    if (!d || point >= d->num || !d->tex[BUF_SIZE] || !d->tex[BUF_POINT] || !ensure_program()) return;
-    // The marks are of the image shown: unjittered, at its size (gbuffer_marks_begin bound the target and blending)
-    glViewport(0, 0, gbuf.out_width, gbuf.out_height);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    bind_program(g, *d, view, view.matrix.curr.proj_no_jitter, true);
-    const GLuint prog = gl_state.program;
-    glUniform1i(glGetUniformLocation(prog, "u_only"), (int)point);
-    glActiveTexture(GL_TEXTURE8);
-    glBindTexture(GL_TEXTURE_2D, gbuf.tex.depth);
-    const md_float4x4_t clip_to_view = md_float4x4_inverse(view.matrix.curr.proj);
-    glUniformMatrix4fv(glGetUniformLocation(prog, "u_clip_to_view"), 1, GL_FALSE, &clip_to_view.elem[0][0]);
-    glUniform2f(glGetUniformLocation(prog, "u_inv_size"), 1.0f / gbuf.out_width, 1.0f / gbuf.out_height);
-    glBindVertexArray(gl_state.vao);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 1);
-    glBindVertexArray(0);
-    glActiveTexture(GL_TEXTURE8);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    unbind_program();
-    glEnable(GL_CULL_FACE);
+void glyphs_set_highlight(GlyphRepresentation* g, uint32_t point) {
+    GlyphData* d = g->data;
+    if (!d || d->gl.count == 0 || point == d->highlight) return;
+    d->highlight = point;
+    const uint32_t ends = d->cylinders ? 2 : 1;
+    std::vector<uint8_t> flags(d->gl.count, 0);
+    for (uint32_t e = 0; e < ends && point < d->num; ++e) flags[ends * point + e] = MD_GL_FLAG_HIGHLIGHTED;
+    md_gl_points_set_flags(&d->gl, flags.data(), flags.size(), md_get_heap_allocator());
 }
