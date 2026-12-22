@@ -687,9 +687,9 @@ static void tooltip_ring(TooltipLines* req, const ApplicationState& state, uint3
     if (!frame_ring && md_pucker_ring(&pr, &sys, &sys_state, ring_idx)) {
         // Indexed by md_pucker_kind_t, as ring(pucker=) spells them
         static const char* kinds[] = { "", "planar", "chair", "boat", "skew", "half_chair", "envelope", "twist" };
-        const md_pucker_kind_t kind = md_pucker_conformer(&pr.cp).kind;
+        const md_pucker_kind_t conf = md_pucker_conformer(&pr.cp).kind;
         md_str_writer_t pucker = md_str_writer_create(req->alloc);
-        if ((size_t)kind < MD_COUNTOF(kinds) && kinds[kind][0]) md_str_writer_fmt(&pucker, "%s, ", kinds[kind]);
+        if ((size_t)conf < MD_COUNTOF(kinds) && kinds[conf][0]) md_str_writer_fmt(&pucker, "%s, ", kinds[conf]);
         md_str_writer_fmt(&pucker, "Q %.2f " TOOLTIP_ANGSTROM, pr.cp.amplitude);
         if (pr.anchored && pr.size == 6) md_str_writer_fmt(&pucker, ", \xCE\xB8 %.1f\xC2\xB0", pr.cp.theta);
         if (pr.anchored) md_str_writer_fmt(&pucker, ", \xCF\x86 %.1f\xC2\xB0", pr.cp.phi2);
@@ -1553,26 +1553,7 @@ void init_system_data(ApplicationState* data) {
     init_all_representations(data);
     data->script.compile_ir = true;
 
-    // The first excited state's natural transition orbitals, read on a worker thread while the geometry is
-    // shown: the state a representation of them starts at
-    es_nto_ready(data, 0);
-
-    // The tiles of the SCF density the CPU paths read (the ESP, the critical points: the total density, the alpha one
-    // without it), built from its orbitals into the density cache on the task pool while the geometry is shown: the
-    // first of them finds them there. Only for a system with a basis to make a field of it with, at its atoms' places now.
-    {
-        const md_system_t& sys = data->mold.sys;
-        const md_str_t path = md_qm_density_factors_available(&sys, es_path::total_density) ? es_path::total_density : es_path::alpha_density;
-        const bool basis = md_attributes_find(&sys.attributes, MD_STR_LIT("basis/shell/atom_index")) != nullptr &&
-                           md_attributes_find(&sys.attributes, MD_STR_LIT("basis/primitive/exponent")) != nullptr;
-        if (basis) {
-            md_temp_scope_t temp = md_temp_begin();
-            size_t num_atoms = 0;
-            const md_float3_t* xyz = basis_atom_positions_extract(&num_atoms, temp, sys, data->mold.state);
-            density_cache_preload(density_cache_of(data), sys, path, xyz, num_atoms);
-            md_temp_end(temp);
-        }
-    }
+    data->mold.preload_pending = true;
 }
 
 static void system_inference_free(ApplicationState* app);
@@ -1584,6 +1565,7 @@ void free_system_data(ApplicationState* data) {
     system_inference_free(data);
     es_nto_warm_free(data);     // its tasks were waited for above
     density_cache_clear(data->mold.density_cache);   // the densities of the system: nothing reads them any more
+    data->mold.preload_pending = false;
 
     // The arena OUTLIVES the system it backs, and the zeroing below is why there used to be a
     // second handle to it: md_memset over md_system_t clears sys.alloc along with everything else, so
@@ -1844,6 +1826,31 @@ void system_inference_update(ApplicationState* app) {
     SystemInference& inf = app->mold.inference;
     if (inf.pending && inf.restart && !inf.job.running()) {
         system_inference_start(app, nullptr);
+    }
+}
+
+// Not begun by the load itself: the run it opens next, a file queued after it and the inference it starts all cancel or
+// wait for what is on the pool
+void system_preload_update(ApplicationState* app) {
+    if (!app->mold.preload_pending || app->mold.inference.pending || !file_queue_empty(&app->file_queue)) return;
+    app->mold.preload_pending = false;
+
+    // The first excited state's natural transition orbitals, read on a worker thread while the geometry is
+    // shown: the state a representation of them starts at
+    es_nto_ready(app, 0);
+
+    // The tiles of the SCF density the CPU paths read (the ESP, the critical points: the total density, the alpha one
+    // without it), built from its orbitals into the density cache on the task pool while the geometry is shown: the
+    // first of them finds them there. Only for a system with a basis to make a field of it with, at its atoms' places now.
+    const md_system_t& sys = app->mold.sys;
+    if (md_attributes_find(&sys.attributes, MD_STR_LIT("basis/shell/atom_index")) &&
+        md_attributes_find(&sys.attributes, MD_STR_LIT("basis/primitive/exponent"))) {
+        const md_str_t path = md_qm_density_factors_available(&sys, es_path::total_density) ? es_path::total_density : es_path::alpha_density;
+        md_temp_scope_t temp = md_temp_begin();
+        size_t num_atoms = 0;
+        const md_float3_t* xyz = basis_atom_positions_extract(&num_atoms, temp, sys, app->mold.state);
+        density_cache_preload(density_cache_of(app), sys, path, xyz, num_atoms);
+        md_temp_end(temp);
     }
 }
 
@@ -7720,8 +7727,8 @@ void script_vis_update(ApplicationState* state) {
             // atoms are: playing, the atoms' flags are not made again every frame for them
             const size_t num_groups = md_array_size(sc.vis_shown->groups);
             if (num_groups > 1) {
-                const uint64_t key = md_hash64(&num_groups, sizeof(num_groups), sc.vis_result->key);
-                state->selection.highlight_groups = {sc.vis_shown->groups, num_groups, key ? key : 1};
+                const uint64_t groups_key = md_hash64(&num_groups, sizeof(num_groups), sc.vis_result->key);
+                state->selection.highlight_groups = {sc.vis_shown->groups, num_groups, groups_key ? groups_key : 1};
             }
         }
     }

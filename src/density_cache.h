@@ -8,8 +8,8 @@
 // distribution, surface_field.cpp; the critical point search, quantum_chemistry.cpp), the GPU their copy
 // (DensityGpuTiles, below): no density is built on the device.
 //
-// Built when a system is loaded (density_cache_preload, from init_system_data), on the task pool while the geometry
-// is shown, so that the first of them finds them there.
+// Built once the load of a system has settled (density_cache_preload, from system_preload_update), on the task pool
+// while the geometry is shown, so that the first of them finds them there.
 //
 // Of a system: cleared with it (free_system_data, once its tasks have ended). The cache itself lives as long as the
 // application, so that a task holding a pointer to it is never left with a freed one across a load.
@@ -84,9 +84,9 @@ uint64_t density_tiles_key(const md_system_t& sys, md_str_t path, const md_attri
 
 // Builds the tiles of the density at path into the cache on the task pool, now (a pool job of the cache's, listed
 // while it runs), at the basis atoms' positions given (bohr, copied): a consumer asking for them meanwhile waits for
-// this build rather than making its own. A load cancels it before it has begun (task_system::cancel_all); one under
-// way is waited for. sys must stay until it has ended: the application's, which a load frees only after waiting for
-// the pool.
+// this build rather than making its own. A load cancels it (task_system::cancel_all), and waits for it to stop at its
+// next loop: nothing is kept then, and who asks first builds them. sys must stay until it has ended: the application's,
+// which a load frees only after waiting for the pool.
 void density_cache_preload(DensityCache* cache, const md_system_t& sys, md_str_t path, const md_float3_t* atom_xyz, size_t num_atoms);
 
 // The bytes kept, for a display or a log

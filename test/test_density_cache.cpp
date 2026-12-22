@@ -133,6 +133,20 @@ UTEST(density_cache, preload_builds_the_tiles_on_the_pool) {
     task_system::wait_all();
     EXPECT_EQ(0u, density_cache_bytes(cache));
 
+    // cancelled (a load), before it began or part of the way: all of the tiles kept or none, and who asks next gets them
+    for (int i = 0; i < 50; ++i) {
+        density_cache_clear(cache);
+        density_cache_preload(cache, sys, path, xyz, na);
+        task_system::cancel_all();
+        task_system::wait_all();
+        const size_t kept = density_cache_bytes(cache);
+        EXPECT_TRUE(kept == 0u || kept == bytes);
+        std::shared_ptr<const DensityTiles> t = density_cache_tiles(cache, sys, path, nullptr, &basis, xyz[0].elem, sizeof(md_float3_t));
+        ASSERT_TRUE(t != nullptr);
+        ASSERT_EQ(a->dm.num_tiles, t->dm.num_tiles);
+        EXPECT_EQ(0, memcmp(a->dm.tiles, t->dm.tiles, sizeof(double) * 256 * a->dm.num_tiles));
+    }
+
     density_cache_destroy(cache);
     md_free(heap, xyz, sizeof(md_float3_t) * na);
     md_free(heap, c, sizeof(double) * 3 * na);

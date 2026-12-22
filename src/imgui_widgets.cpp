@@ -515,7 +515,7 @@ bool CoordinateSystemWidget(md_quat_t* out_orientation, const md_quat_t& in_orie
         return false;
     }
 
-	const ImGuiButtonFlags flags = ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_AllowOverlap;
+	const ImGuiButtonFlags flags = (ImGuiButtonFlags)ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_AllowOverlap;
     ImGui::InvisibleButton("##coord_system_widget", size, flags);
     bool is_hovered = ImGui::IsItemHovered();
 

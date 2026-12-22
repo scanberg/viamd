@@ -16,7 +16,8 @@
 //
 //   parallel_for   Blocks the caller, which works on the range too. Fork-join, and the bulk of the uses.
 //                  From the main thread it only ever helps with work of its own priority, so a frame never
-//                  picks up a piece of a background job while it waits.
+//                  picks up a piece of a background job while it waits. Nor does a job which waits for its
+//                  own begin another job meanwhile: it may hold a lock across the loop.
 //
 //   Job            Background work which outlives the call that starts it. Owned by the caller, like any
 //                  member: no ids, no table, no cap. Its destructor cancels and waits, so a job never runs

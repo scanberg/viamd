@@ -248,6 +248,58 @@ UTEST(viamd_task_system, the_main_thread_never_runs_background_work_in_a_frame_w
     EXPECT_EQ(0, on_main_thread.load());
 }
 
+// A job may hold a lock across a loop it issues (density_cache_tiles does, so that a second asker waits for the build).
+// Its wait for the loop's last pieces takes on pieces only: another job begun inside it, on the same thread, could want
+// the same lock and never get it.
+UTEST(viamd_task_system, a_job_waiting_for_its_loop_begins_no_other_job) {
+    ensure_task_system();
+    const uint32_t workers = task_system::num_threads() - 1;    // the main thread runs no job here
+    ASSERT_GE(workers, 2u);
+
+    // All but two workers are held: one runs the first job, the other a piece of its loop
+    std::atomic<bool> release(false);
+    std::atomic<uint32_t> blocking(0);
+    std::vector<std::unique_ptr<task_system::Job>> blockers;
+    for (uint32_t i = 0; i + 2 < workers; ++i) {
+        blockers.push_back(std::make_unique<task_system::Job>());
+        blockers.back()->start({}, [&]() {
+            blocking += 1;
+            while (!release) md_thread_sleep(1);
+        });
+    }
+    while (blocking.load() < blockers.size()) md_thread_sleep(1);
+
+    static thread_local bool in_first = false;
+    std::atomic<bool> held(false), second_began(false), nested(false);
+    task_system::Job first, second;
+    first.start({}, [&]() {
+        in_first = true;
+        const uint32_t issuer = task_system::thread_index();
+        task_system::parallel_for(2, 1, [&, issuer](uint32_t, uint32_t) {
+            if (task_system::thread_index() == issuer) {
+                while (!held) md_thread_sleep(1);
+            } else {
+                // the issuer waits for this piece, with nothing left to do but the second job
+                held = true;
+                for (int i = 0; i < 50 && !second_began; ++i) md_thread_sleep(1);
+            }
+        });
+        in_first = false;
+    });
+    while (!held) md_thread_sleep(1);
+    second.start({}, [&]() {
+        nested = in_first;
+        second_began = true;
+    });
+    poll_until_stopped(first);
+    release = true;
+    poll_until_stopped(second);
+    for (auto& b : blockers) poll_until_stopped(*b);
+
+    EXPECT_TRUE(second_began.load());
+    EXPECT_FALSE(nested.load());
+}
+
 UTEST(viamd_task_system, start_for_reports_progress) {
     ensure_task_system();
 

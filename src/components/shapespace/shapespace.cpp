@@ -1324,7 +1324,7 @@ struct Shapespace : viamd::EventHandler {
     }
 
     // What the frames of the layer are, as far as what is found over them goes
-    uint64_t layer_frames_hash(const Layer& l, md_bitset_t frames) const {
+    uint64_t layer_frames_hash(md_bitset_t frames) const {
         const uint32_t span[2] = { md_bitset_first(frames), md_bitset_last_end(frames) };
         return md_hash64(span, sizeof(span), 0);
     }
@@ -1366,7 +1366,7 @@ struct Shapespace : viamd::EventHandler {
             md_bitset_t frames = {};
             if (!layer_frames(l, &frames)) continue;
             const int window = eval_shapes(*l.eval) == l.eval->coords ? 1 : smoothing;
-            uint64_t h = md_hash64_combine(md_hash64_combine(l.eval->key, layer_frames_hash(l, frames)), (uint64_t)window);
+            uint64_t h = md_hash64_combine(md_hash64_combine(l.eval->key, layer_frames_hash(frames)), (uint64_t)window);
             // Found once for the samples, not at every frame
             if (h != l.auto_key) {
                 l.auto_key = h;
@@ -3738,10 +3738,10 @@ struct Shapespace : viamd::EventHandler {
             ImGui::TextDisabled("Empty: drag layers here, or add with +");
             const ImRect r(ImGui::GetItemRectMin(), ImVec2(ImGui::GetItemRectMin().x + ImGui::GetContentRegionAvail().x, ImGui::GetItemRectMax().y));
             ImGui::PushID((int)g.node.id);
-            LayerNodeRef src;
-            if (layer_tree_drop_target_end(r, r.Min.x, LIST_ID, g.node.id, nodes, num_nodes, &src)) {
+            LayerNodeRef end_src;
+            if (layer_tree_drop_target_end(r, r.Min.x, LIST_ID, g.node.id, nodes, num_nodes, &end_src)) {
                 act->move = true;
-                act->move_src = src;
+                act->move_src = end_src;
                 act->move_target = {LIST_ID, g.node.id, true};
                 act->move_drop = RepresentationDrop_IntoLast;
             }

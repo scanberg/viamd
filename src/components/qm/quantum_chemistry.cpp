@@ -1026,7 +1026,7 @@ struct CtGeometry {
     IsoFieldGeometry iso() const { return { sys, xyz, count }; }
 };
 
-// The hole and particle densities of one excited state for the charge transfer window's side views, from its NTO
+// The hole and particle densities of one excited state for the charge transfer window's 3D views, from its NTO
 // pairs: rho_hole = sum_k lambda_k h_k^2, rho_particle = sum_k lambda_k p_k^2. The same pairs the diagram partitions,
 // so the views show what its columns count (for TDA these are the detachment and attachment densities; for RPA they
 // differ slightly, which is why the views say "hole" and "particle"). As isosurface fields (md_gto_iso) of those
@@ -1091,7 +1091,7 @@ static CtFieldJob* ct_field_job_start(const ApplicationState& state, int32_t s) 
     return job;
 }
 
-// One ribbon's orbital pair for the side views: a block NTO (md_qm_ct_block_nto), which the main thread forms
+// One ribbon's orbital pair for the 3D views: a block NTO (md_qm_ct_block_nto), which the main thread forms
 // in the Lowdin basis from the state's charge transfer data (K x K work and a pass over K x A), and this takes
 // back to AO coefficients, C C~^T x (O(M A) per vector), and makes the isosurface fields of: a worker's.
 struct CtOrbitalJob {
@@ -1580,8 +1580,9 @@ struct QuantumChemistry : viamd::EventHandler {
         bool show_coordinate_system_widget = true;
     } nto;
 
-    // The charge transfer window's side views: the molecule with the hole density beside the diagram's hole column and
-    // the particle density beside its particle column, one camera for both. Optional (they take room).
+    // The charge transfer window's 3D views: the molecule with the hole density and with the particle density, next to
+    // each other in a row above (or below) the diagram, each on the side of its column, one camera for both. Optional
+    // (they take room).
     //
     // The surfaces are meshes (md_gto_iso, iso_meshes.h): extracted from the fields themselves, sharp however close
     // the camera comes, and drawn with the stochastic transparency of isomesh_utils.h.
@@ -1593,7 +1594,9 @@ struct QuantumChemistry : viamd::EventHandler {
     // not yet keeps the last picture until it is. An iso value changed re-extracts what is shown from the fields kept.
     struct CtViews {
         bool   show = false;
-        float  width_frac = 0.26f;      // of the window's canvas, each side
+        bool   below = false;           // the row under the diagram, not over it
+        float  height_frac = 0.5f;      // of the window's canvas, the row; half makes a square window four quarters
+        bool   laid_out = false;        // the row was there last frame: the diagram is refitted when it comes or goes
         double iso_val = 0.05;          // orbitals at +-iso_val, densities at iso_val^2, as the transition analysis
         int    cache_entries = 24;      // states and orbital pairs kept
         bool   initialized = false;
@@ -1675,12 +1678,16 @@ struct QuantumChemistry : viamd::EventHandler {
         view_panels_free(&ctv.panels);
         md_gl_buffer_free(&ctv.gl_color);
         const bool   show = ctv.show;           // preferences, not data
-        const float  width_frac = ctv.width_frac;
+        const bool   below = ctv.below;
+        const float  height_frac = ctv.height_frac;
+        const bool   laid_out = ctv.laid_out;
         const double iso_val = ctv.iso_val;
         const int    cache_entries = ctv.cache_entries;
         ctv = CtViews{};
         ctv.show          = show;
-        ctv.width_frac    = width_frac;
+        ctv.below         = below;
+        ctv.height_frac   = height_frac;
+        ctv.laid_out      = laid_out;
         ctv.iso_val       = iso_val;
         ctv.cache_entries = cache_entries;
     }
@@ -2802,20 +2809,20 @@ struct QuantumChemistry : viamd::EventHandler {
             nto.target = default_view;
             nto.camera = nto.target;
 
-            // The charge transfer window's side views: the same view to start from, the molecule in its element
+            // The charge transfer window's 3D views: the same view to start from, the molecule in its element
             // colours, a grid at half the density of the main one. What a previous system left goes first.
             ctv_free();
             picking_surface_init(&ctv.picking_surface, interaction_surface_flow);
             ctv.target = default_view;
             ctv.camera = ctv.target;
             {
-                QmAtoms qm = {};
-                if (es_qm_atoms(&qm, state.mold.sys) && qm.count > 0) {
+                QmAtoms ctv_atoms = {};
+                if (es_qm_atoms(&ctv_atoms, state.mold.sys) && ctv_atoms.count > 0) {
                     md_temp_scope_t temp = md_temp_begin();
                     MD_DEFER { md_temp_end(temp); };
-                    uint32_t* colors = md_temp_alloc_array(temp, uint32_t, qm.count);
-                    for (size_t i = 0; i < qm.count; ++i) colors[i] = qm.atomic_number ? md_atomic_number_cpk_color(qm.atomic_number[i]) : U32_MAGENTA;
-                    set_qm_atom_colors(&ctv.gl_color, state.mold.sys, qm, colors);
+                    uint32_t* ctv_colors = md_temp_alloc_array(temp, uint32_t, ctv_atoms.count);
+                    for (size_t i = 0; i < ctv_atoms.count; ++i) ctv_colors[i] = ctv_atoms.atomic_number ? md_atomic_number_cpk_color(ctv_atoms.atomic_number[i]) : U32_MAGENTA;
+                    set_qm_atom_colors(&ctv.gl_color, state.mold.sys, ctv_atoms, ctv_colors);
                 }
             }
             ctv.initialized = true;
@@ -6514,8 +6521,8 @@ struct QuantumChemistry : viamd::EventHandler {
                     for (size_t row_n = 0; row_n < num_atoms; row_n++) {
 
                         ImGuiSelectableFlags selectable_flags = ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap;
-                        bool is_sel = md_bitmask_test_bit(&state.selection.selection_mask, row_n); //If atom is selected, mark it as such
-                        bool is_hov = md_bitmask_test_bit(&state.selection.highlight_mask, row_n); //If atom is hovered,  mark it as such
+                        bool is_sel = md_bitmask_test_bit(&state.selection.selection_mask, (uint32_t)row_n); //If atom is selected, mark it as such
+                        bool is_hov = md_bitmask_test_bit(&state.selection.highlight_mask, (uint32_t)row_n); //If atom is hovered,  mark it as such
                         ImGui::TableNextRow(ImGuiTableRowFlags_None, 0);
                         ImGui::TableNextColumn();
 
@@ -6591,6 +6598,7 @@ struct QuantumChemistry : viamd::EventHandler {
     } vibration_mode;
 
     void draw_rsp_spectra_export_window(ApplicationState& state) {
+    (void)state;
 #if 0
         (void)state;
         MD_ASSERT(&state);
@@ -7779,11 +7787,11 @@ struct QuantumChemistry : viamd::EventHandler {
                             // set_atom_coordinates writes: QM atom i is system atom i only when the
                             // calculation covers the whole system.
                             for (size_t i = 0; i < num_atoms; i++) {
-                                const size_t idx = qm_to_system_atom(qm, i);
-                                if (idx >= state.mold.state.num_atoms) continue;
-                                state.mold.state.xyz[idx].x = (float)(atom_coord[i].x + norm_modes[i].x * scl);
-                                state.mold.state.xyz[idx].y = (float)(atom_coord[i].y + norm_modes[i].y * scl);
-                                state.mold.state.xyz[idx].z = (float)(atom_coord[i].z + norm_modes[i].z * scl);
+                                const size_t atom_idx = qm_to_system_atom(qm, i);
+                                if (atom_idx >= state.mold.state.num_atoms) continue;
+                                state.mold.state.xyz[atom_idx].x = (float)(atom_coord[i].x + norm_modes[i].x * scl);
+                                state.mold.state.xyz[atom_idx].y = (float)(atom_coord[i].y + norm_modes[i].y * scl);
+                                state.mold.state.xyz[atom_idx].z = (float)(atom_coord[i].z + norm_modes[i].z * scl);
                             }
                             if (vib.displace_aos) {
                             }
@@ -7807,11 +7815,11 @@ struct QuantumChemistry : viamd::EventHandler {
                         // coord_modified is only ever set with atom_coord present, but the column
                         // is re-read every frame and the guard costs nothing.
                         for (size_t i = 0; atom_coord && i < num_atoms; i++) {
-                            const size_t idx = qm_to_system_atom(qm, i);
-                            if (idx >= state.mold.state.num_atoms) continue;
-                            state.mold.state.xyz[idx].x = (float)atom_coord[i].x;
-                            state.mold.state.xyz[idx].y = (float)atom_coord[i].y;
-                            state.mold.state.xyz[idx].z = (float)atom_coord[i].z;
+                            const size_t atom_idx = qm_to_system_atom(qm, i);
+                            if (atom_idx >= state.mold.state.num_atoms) continue;
+                            state.mold.state.xyz[atom_idx].x = (float)atom_coord[i].x;
+                            state.mold.state.xyz[atom_idx].y = (float)atom_coord[i].y;
+                            state.mold.state.xyz[atom_idx].z = (float)atom_coord[i].z;
                         }
                         viamd::event_system_broadcast_event(viamd::EventType_ViamdSystemStateChanged, viamd::EventPayloadType_ApplicationState, &state);
                         state.mold.dirty_gpu_buffers |= MolBit_DirtyPosition | MolBit_ClearVelocity;
@@ -7882,10 +7890,10 @@ struct QuantumChemistry : viamd::EventHandler {
 
             const int num_tot_mos = (int)num_molecular_orbitals();
 
-            int num_mos = num_x * num_y;
+            int num_panels = num_x * num_y;
             // Number of distinct orbitals on screen: an unrestricted grid spends its two columns
             // on the alpha and the beta half of the same orbital, so a grid row is one orbital.
-            const int window_size = (unrestricted) ? num_y : num_mos;
+            const int window_size = (unrestricted) ? num_y : num_panels;
 
             // The table is sortable and the grid shows a span of it, so the span is taken in ROW
             // space, not in mo index space. Under a sort by energy or occupancy the orbitals on
@@ -8137,7 +8145,7 @@ struct QuantumChemistry : viamd::EventHandler {
             // These represent the new mo_idx we want to have in each slot
             int vol_mo_idx[16] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
             SpinChannel vol_mo_type[16] = {};
-            for (int i = 0; i < num_mos; ++i) {
+            for (int i = 0; i < num_panels; ++i) {
                 if (unrestricted) {
                     vol_mo_idx[i] = window_mo_idx(i / 2);
                     vol_mo_type[i] = (i & 1) ? SPIN_ALPHA : SPIN_BETA;
@@ -8152,13 +8160,13 @@ struct QuantumChemistry : viamd::EventHandler {
             int num_jobs = 0;
             // Find and reuse volume data from existing slots (if applicable)
             // If there is no existing volume, we queue up a new job
-            for (int i = 0; i < num_mos; ++i) {
+            for (int i = 0; i < num_panels; ++i) {
                 // Check if we already have that entry in the correct slot
                 if (orb.vol_mo_idx[i] == vol_mo_idx[i] && orb.vol_mo_type[i] == vol_mo_type[i]) continue;
 
                 // Try to find the entry in the existing list
                 bool found = false;
-                for (int j = 0; j < num_mos; ++j) {
+                for (int j = 0; j < num_panels; ++j) {
                     if (i == j) continue;
                     // The spin has to match as well, not just the index. In the unrestricted
                     // layout two slots share every mo index and differ only in spin, so an
@@ -8236,10 +8244,10 @@ struct QuantumChemistry : viamd::EventHandler {
             int width  = MD_MAX(1, (int)(orb_win_sz.x * io.DisplayFramebufferScale.x));
             int height = MD_MAX(1, (int)(orb_win_sz.y * io.DisplayFramebufferScale.y));
 
-            view_panels_resize(&orb.panels, width, height, num_mos);
+            view_panels_resize(&orb.panels, width, height, num_panels);
             const md_gl_gbuffer_t& gbuf = orb.panels.gbuffer;
 
-            for (int i = 0; i < num_mos; ++i) {
+            for (int i = 0; i < num_panels; ++i) {
                 ImGui::PushID(i);
                 MD_DEFER { ImGui::PopID(); };
 
@@ -8329,8 +8337,8 @@ struct QuantumChemistry : viamd::EventHandler {
                     }
                     if (ene) {
                         snprintf(buf, sizeof(buf), "%.4f", ene[mo_idx]);
-                        float width = ImGui::CalcTextSize(buf).x;
-                        draw_list->AddText(text_pos_br - ImVec2(width, 0), ImColor(0, 0, 0), buf);
+                        float text_width = ImGui::CalcTextSize(buf).x;
+                        draw_list->AddText(text_pos_br - ImVec2(text_width, 0), ImColor(0, 0, 0), buf);
                     }
                 }
             }
@@ -8376,7 +8384,7 @@ struct QuantumChemistry : viamd::EventHandler {
             if (mesh_mode) {
                 const uint64_t pos_hash = panel_positions_hash(state);
                 for (int i = 0; i < PanelMeshes::MAX; ++i) {
-                    const int mo_idx = (i < num_mos) ? orb.vol_mo_idx[i] : -1;
+                    const int mo_idx = (i < num_panels) ? orb.vol_mo_idx[i] : -1;
                     const SpinChannel mo_type = orb.vol_mo_type[i];
                     uint64_t key = 0;
                     if (-1 < mo_idx && mo_idx < num_tot_mos) {
@@ -8390,7 +8398,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         return iso_field_create_orbital(&state, path, &slice);
                     });
                 }
-                panel_meshes_update(&orb.mesh, &state, num_mos, fabs((double)orb.iso.values[0]), MD_GTO_ISO_SHEET_BOTH);
+                panel_meshes_update(&orb.mesh, &state, num_panels, fabs((double)orb.iso.values[0]), MD_GTO_ISO_SHEET_BOTH);
             } else if (orb.mesh.meshes.key) {
                 panel_meshes_free(&orb.mesh, &state);
             }
@@ -8403,9 +8411,9 @@ struct QuantumChemistry : viamd::EventHandler {
                 if (mesh_mode) {
                     render_hash = md_hash64(&orb.mesh.meshes.mesh.version, sizeof(orb.mesh.meshes.mesh.version), render_hash);
                 }
-                const int layout[3] = { width, height, num_mos };
+                const int layout[3] = { width, height, num_panels };
                 render_hash = md_hash64(layout, sizeof(layout), render_hash);
-                for (int i = 0; i < num_mos; ++i) {
+                for (int i = 0; i < num_panels; ++i) {
                     const uint64_t vol_version = volume::data_version(orb.vol[i].tex_id);
                     render_hash = md_hash64(&orb.vol[i].tex_id, sizeof(orb.vol[i].tex_id), render_hash);
                     render_hash = md_hash64(&vol_version, sizeof(vol_version), render_hash);
@@ -8429,7 +8437,7 @@ struct QuantumChemistry : viamd::EventHandler {
                 // through post-processing on its own: the surfaces are composited in HDR, before tone mapping
                 PUSH_GPU_SECTION("ORB GRID PANELS")
                 bool converged = true;
-                for (int i = 0; i < num_mos; ++i) {
+                for (int i = 0; i < num_panels; ++i) {
                     bool iso_written = false;
                     if (mesh_mode) {
                         // The sheet of each sign in the colour of the isovalue of that sign
@@ -9789,7 +9797,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         if (ImGui::MenuItem(nto.group.label[i])) {
                             for (size_t j = 0; j < md_array_size(nto.atom_group_idx); j++) {
                                 //Is the atom selected?
-                                if (md_bitmask_test_bit(&state.selection.selection_mask, j)) {
+                                if (md_bitmask_test_bit(&state.selection.selection_mask, (uint32_t)j)) {
                                     //If so, set its group to the selected group index
                                     nto.atom_group_idx[j] = (uint32_t)i;
                                 }
@@ -9803,7 +9811,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         //Create a new group and add an item to it
                         uint32_t group_idx = (uint32_t)(nto.group.count++);
                         for (size_t i = 0; i < md_array_size(nto.atom_group_idx); i++) {
-                            if (md_bitmask_test_bit(&state.selection.selection_mask, i)) {
+                            if (md_bitmask_test_bit(&state.selection.selection_mask, (uint32_t)i)) {
                                 //If so, set its group to the selected group index
                                 nto.atom_group_idx[i] = group_idx;
                             }
@@ -9848,7 +9856,7 @@ struct QuantumChemistry : viamd::EventHandler {
         viamd::write_enum(s, f("Route"), (int)flow.mode, viamd::enum_names(flow_route_names));
         viamd::write_int(s, f("Rows"), flow.max_rows);
         viamd::write_flt(s, f("Threshold"), flow.cut.threshold);
-        viamd::write_int(s, f("OthersCap"), flow.cut.other_max);
+        viamd::write_flt(s, f("OthersCap"), flow.cut.other_max);
         viamd::write_bool(s, f("SizeNormalize"), flow.size_normalize);
         viamd::write_int(s, f("OthersExpanded"), (int)flow.cut.other_expanded);
         viamd::write_flt(s, f("BarWidth"), flow.params.node_thickness);
@@ -10044,7 +10052,7 @@ struct QuantumChemistry : viamd::EventHandler {
             nto.group.color[g] = pending_groups.color[g];
 
             for (size_t i = 0; i < num_atoms; ++i) {
-                if (md_bitset_test(pending_groups.atoms[g], i)) {
+                if (md_bitset_test(pending_groups.atoms[g], (uint32_t)i)) {
                     nto.atom_group_idx[i] = (uint32_t)g;
                 }
             }
@@ -10431,13 +10439,13 @@ struct QuantumChemistry : viamd::EventHandler {
 
     // "HOMO-2", "LUMO+3" - how a chemist names an orbital, which is the entire point of showing
     // this column. Falls back to a bare index when the HOMO is unknown.
-    void flow_mo_label(char* buf, size_t cap, size_t mo_idx, size_t homo_idx) {
-        if (mo_idx <= homo_idx) {
-            const size_t below = homo_idx - mo_idx;
+    void flow_mo_label(char* buf, size_t cap, size_t mo_idx, size_t homo) {
+        if (mo_idx <= homo) {
+            const size_t below = homo - mo_idx;
             if (below == 0) snprintf(buf, cap, "HOMO");
             else            snprintf(buf, cap, "HOMO-%zu", below);
         } else {
-            const size_t above = mo_idx - homo_idx - 1;
+            const size_t above = mo_idx - homo - 1;
             if (above == 0) snprintf(buf, cap, "LUMO");
             else            snprintf(buf, cap, "LUMO+%zu", above);
         }
@@ -11190,7 +11198,7 @@ struct QuantumChemistry : viamd::EventHandler {
     }
 
     // ---------------------------------------------------------------------------
-    // The side views of the charge transfer window (CtViews)
+    // The 3D views of the charge transfer window (CtViews)
     // ---------------------------------------------------------------------------
 
     static uint64_t ctv_density_key(int32_t s) { return (uint64_t)(uint32_t)s + 1; }    // never 0, top bit clear
@@ -11205,7 +11213,7 @@ struct QuantumChemistry : viamd::EventHandler {
     }
     CtViews::Entry* ctv_find(int32_t s) { return ctv_find_key(ctv_density_key(s)); }
 
-    // The lattice the side views' meshes are extracted on: the main views' middle resolution
+    // The lattice the 3D views' meshes are extracted on: the main views' middle resolution
     static double ctv_cell_size() { return iso_meshes_cell_size(VolumeResolution::Mid); }
 
     // An entry's two surfaces at the current iso value: a density's positive sheet, an orbital's both
@@ -11839,7 +11847,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
         bool export_requested = false;
 
-        ImGui::SetNextWindowSize(ImVec2(720, 420), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(760, 760), ImGuiCond_FirstUseEver);
         if (ImGui::Begin("Charge Transfer Analysis", &flow.show_window, ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoFocusOnAppearing)) {
             if (ImGui::BeginMenuBar()) {
                 if (ImGui::BeginMenu("File")) {
@@ -11895,8 +11903,10 @@ struct QuantumChemistry : viamd::EventHandler {
                     ImGui::Separator();
                     ImGui::Checkbox("3D views", &ctv.show);
                     ImGui::BeginDisabled(!ctv.show);
-                    ImGui::SliderFloat("View width", &ctv.width_frac, 0.1f, 0.4f, "%.2f");
-                    ImGui::SetItemTooltip("Of the window's width, each side.");
+                    ImGui::Checkbox("Below the diagram", &ctv.below);
+                    ImGui::SetItemTooltip("The 3D views under the diagram instead of over it.");
+                    ImGui::SliderFloat("View height", &ctv.height_frac, 0.2f, 0.8f, "%.2f");
+                    ImGui::SetItemTooltip("Of the height the views and the diagram share.");
                     float iso = (float)ctv.iso_val;
                     if (ImGui::SliderFloat("Iso value", &iso, 0.005f, 0.2f, "%.3f", ImGuiSliderFlags_Logarithmic)) ctv.iso_val = iso;
                     ImGui::SetItemTooltip("Orbitals are drawn at plus and minus it, densities at its square, as the\n"
@@ -12006,9 +12016,10 @@ struct QuantumChemistry : viamd::EventHandler {
 
             ImGui::SameLine();
             ImGui::Checkbox("3D", &ctv.show);
-            ImGui::SetItemTooltip("The molecule on either side of the diagram: the hole density left, the particle\n"
+            ImGui::SetItemTooltip("The molecule in two views next to the diagram: the hole density left, the particle\n"
                                   "density right, from the state's NTO pairs. The states are prepared in the\n"
-                                  "background, so switching between them does not wait. Sizes under Settings.\n\n"
+                                  "background, so switching between them does not wait. Above or below the\n"
+                                  "diagram, and how high, under Settings.\n\n"
                                   "Rest the cursor on a ribbon for the orbital pair that carries it (the stripe\n"
                                   "under the cursor, where there are several); click it to keep it there, click\n"
                                   "it again, empty space or Esc to let go. In the orbital route, an NTO pair.");
@@ -12026,27 +12037,36 @@ struct QuantumChemistry : viamd::EventHandler {
                 draw_flow_strip(state);
             }
 
-            // The side views, when on, take a share of the width on either side: the hole density beside the hole
-            // column, the particle density beside the particle column. Too narrow to read, they are left out.
+            // The 3D views, when on, take a row of their own over (or under) the diagram, split down the middle: the
+            // hole density left, the particle density right, as the diagram's columns are. Too small to read, they
+            // are left out.
             const ImVec2 area_p0 = ImGui::GetCursorScreenPos();
             const ImVec2 area_sz = ImGui::GetContentRegionAvail();
-            const float side_gap = 4.0f;
-            float side_w = 0.0f;
+            const float view_gap = 4.0f;
+            ImVec2 view_sz = {};
+            bool show_views = false;
             if (ctv.show && ctv.initialized) {
-                side_w = floorf(area_sz.x * MD_CLAMP(ctv.width_frac, 0.1f, 0.4f));
-                if (side_w < 96.0f || area_sz.y < 64.0f) side_w = 0.0f;
+                view_sz.x = floorf((area_sz.x - view_gap) * 0.5f);
+                view_sz.y = floorf((area_sz.y - view_gap) * MD_CLAMP(ctv.height_frac, 0.2f, 0.8f));
+                show_views = view_sz.x >= 96.0f && view_sz.y >= 64.0f;
             }
-            const float side_take = side_w > 0.0f ? side_w + side_gap : 0.0f;
-            const ImVec2 canvas_p0 = area_p0 + ImVec2(side_take, 0.0f);
-            ImVec2 canvas_sz = area_sz - ImVec2(2.0f * side_take, 0.0f);
-            canvas_sz.x = MD_MAX(canvas_sz.x, 64.0f);
-            canvas_sz.y = MD_MAX(canvas_sz.y, 64.0f);
+            const float view_take = show_views ? view_sz.y + view_gap : 0.0f;
+            const ImVec2 canvas_p0 = area_p0 + ImVec2(0.0f, ctv.below ? 0.0f : view_take);
+            const ImVec2 canvas_sz = { MD_MAX(area_sz.x, 64.0f), MD_MAX(area_sz.y - view_take, 64.0f) };
             const ImVec2 canvas_p1 = canvas_p0 + canvas_sz;
 
-            if (side_w > 0.0f) {
-                const ImRect side_rect[2] = {
-                    { area_p0, area_p0 + ImVec2(side_w, canvas_sz.y) },
-                    { ImVec2(canvas_p1.x + side_gap, area_p0.y), ImVec2(canvas_p1.x + side_gap + side_w, area_p0.y + canvas_sz.y) },
+            // The canvas has another shape with the views than without: what fitted the one does not fit the other
+            if (show_views != ctv.laid_out) {
+                ctv.laid_out = show_views;
+                flow.fit_requested = true;
+            }
+
+            if (show_views) {
+                const float view_y = ctv.below ? canvas_p1.y + view_gap : area_p0.y;
+                const ImVec2 view_p0[2] = { { area_p0.x, view_y }, { canvas_p1.x - view_sz.x, view_y } };
+                const ImRect view_rect[2] = {
+                    { view_p0[0], view_p0[0] + view_sz },
+                    { view_p0[1], view_p0[1] + view_sz },
                 };
                 // The orbital asked for: the one under the cursor once it has rested there, else the pinned one.
                 // From the last frame's hit, the diagram being drawn after the views.
@@ -12064,7 +12084,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                 ctv_update(state);
                 ctv_orbital_update(state, req);
-                draw_ct_views(state, side_rect, req.key, cand.key != 0 || pinned.key != 0);
+                draw_ct_views(state, view_rect, req.key, cand.key != 0 || pinned.key != 0);
                 ImGui::SetCursorScreenPos(canvas_p0);
             }
 
@@ -12228,7 +12248,7 @@ struct QuantumChemistry : viamd::EventHandler {
             emphasis.any_selected = selection_touches_atoms || md_array_size(flow.selected_orbital_keys) > 0;
             emphasis.hover_node = flow.hover.node;
             emphasis.hover_link = flow.hover.link;
-            if (side_w > 0.0f && flow.hover.node < 0 && flow.hover.link < 0) {
+            if (show_views && flow.hover.node < 0 && flow.hover.link < 0) {
                 emphasis.hover_link = ctv_pin_link();     // the pinned ribbon stands out while nothing is hovered
             }
 
@@ -12249,9 +12269,9 @@ struct QuantumChemistry : viamd::EventHandler {
 
             flow.hover = canvas_hovered ? hit : FlowHit{};
 
-            // With the side views on: a click on a ribbon (or, in the orbital route, an NTO pair) pins its orbitals
+            // With the 3D views on: a click on a ribbon (or, in the orbital route, an NTO pair) pins its orbitals
             // in them, again unpins; a click on empty space or Esc lets go. A press and release in place.
-            if (side_w > 0.0f) {
+            if (show_views) {
                 if (canvas_hovered && hit.toggle < 0 && !io.KeyShift && !flow.region_active &&
                     ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 16.0f) {
                     const CtOrbReq r = ctv_request(hit.link, hit.stripe, hit.node);

@@ -914,8 +914,8 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
         }
         // An "Others" belongs to the family of its parent, so it sits in the parent's slot
         for (size_t k = 0; k < md_array_size(cut->other); ++k) {
-            const uint32_t p = cut->other[k].parent;
-            if (p != FLOW_INVALID_INDEX && p < num_graph_nodes) root_of[num_graph_nodes + k] = root_of[p];
+            const uint32_t parent = cut->other[k].parent;
+            if (parent != FLOW_INVALID_INDEX && parent < num_graph_nodes) root_of[num_graph_nodes + k] = root_of[parent];
         }
     }
 
@@ -1129,10 +1129,10 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
             const flow_node_t* vn = flow_cut_node(cut, graph, n);   // an "Others" has its parent's ancestry
             if (!vn) continue;
 
-            for (uint32_t p = vn->parent; p != FLOW_INVALID_INDEX; p = graph->nodes[p].parent) {
-                band_any[p] = true;
-                band_min[p] = MD_MIN(band_min[p], y_min[n]);
-                band_max[p] = MD_MAX(band_max[p], y_max[n]);
+            for (uint32_t a = vn->parent; a != FLOW_INVALID_INDEX; a = graph->nodes[a].parent) {
+                band_any[a] = true;
+                band_min[a] = MD_MIN(band_min[a], y_min[n]);
+                band_max[a] = MD_MAX(band_max[a], y_max[n]);
             }
         }
 
@@ -1143,7 +1143,7 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
             const float x0 = (num_columns > 1) ? (float)c * span : (1.0f - thickness) * 0.5f;
 
             uint32_t depth = 0;
-            for (uint32_t p = graph->nodes[i].parent; p != FLOW_INVALID_INDEX; p = graph->nodes[p].parent) {
+            for (uint32_t a = graph->nodes[i].parent; a != FLOW_INVALID_INDEX; a = graph->nodes[a].parent) {
                 depth++;
             }
 
@@ -1230,25 +1230,4 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
     }
 
     md_temp_end(temp);
-}
-
-static const flow_layout_node_t* flow_find_node(const flow_layout_t* layout, uint32_t cut_idx) {
-    const size_t count = md_array_size(layout->nodes);
-    for (size_t i = 0; i < count; ++i) {
-        if (layout->nodes[i].cut_idx == cut_idx) return layout->nodes + i;
-    }
-    return NULL;
-}
-
-static const flow_layout_ribbon_t* flow_find_ribbon(const flow_layout_t* layout, uint32_t link_idx) {
-    const size_t count = md_array_size(layout->ribbons);
-    for (size_t i = 0; i < count; ++i) {
-        if (layout->ribbons[i].link_idx == link_idx) return layout->ribbons + i;
-    }
-    return NULL;
-}
-
-static md_float2_t flow_lerp2(md_float2_t a, md_float2_t b, float t) {
-    md_float2_t r = { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t };
-    return r;
 }

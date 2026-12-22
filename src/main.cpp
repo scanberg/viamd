@@ -471,9 +471,6 @@ static void draw_notifications_window();
 static void update_md_buffers(ApplicationState* state);
 static md_str_t create_unique_identifier(const script::Program* ir, md_str_t base, md_allocator_i* alloc);
 
-static bool export_xvg(const float* column_data[], const char* column_labels[], size_t num_columns, size_t num_rows, md_str_t filename);
-static bool export_csv(const float* column_data[], const char* column_labels[], size_t num_columns, size_t num_rows, md_str_t filename);
-
 static void create_screenshot(md_str_t path);
 
 // The sizes offered in the Settings menu. The stored setting is the size itself, not an
@@ -884,6 +881,7 @@ int main(int argc, char** argv) {
 
         file_queue_process(&state);
         system_inference_update(&state);
+        system_preload_update(&state);
 
         script_vis_begin_frame(&state);
 
@@ -2245,11 +2243,11 @@ static void draw_main_menu(ApplicationState* data) {
             ImGui::SetItemTooltip("What a click or a dragged region in the viewport selects: single atoms,\nwhole fragments (a ring system, a functional group, a backbone, an alkyl chain), whole residues,\nwhole parts (a covalent piece of a molecule: a strand of a polymer with its caps, a glycan, a ligand),\nor whole molecules (atoms joined by bonds, with their residues and polymer chains)");
             size_t num_selected_atoms = md_bitmask_count(&data->selection.selection_mask);
             if (ImGui::MenuItem("Invert")) {
-                md_bitmask_invert_range(&data->selection.selection_mask, 0, data->mold.sys.atom.count);
+                md_bitmask_invert_range(&data->selection.selection_mask, 0, (uint32_t)data->mold.sys.atom.count);
             }
             if (ImGui::IsItemHovered()) {
                 md_bitmask_assign(&data->selection.highlight_mask, md_bitmask_view(&data->selection.selection_mask));
-                md_bitmask_invert_range(&data->selection.highlight_mask, 0, data->mold.sys.atom.count);
+                md_bitmask_invert_range(&data->selection.highlight_mask, 0, (uint32_t)data->mold.sys.atom.count);
             }
             if (ImGui::MenuItem("Query")) data->selection.query.show_window = true;
             if (num_selected_atoms == 0) ImGui::PushDisabled();
@@ -3344,12 +3342,12 @@ void draw_context_popup(ApplicationState* state, const PickingHit& hit) {
 
         if (ImGui::BeginMenu("Selection")) {
             if (ImGui::MenuItem("Invert")) {
-                md_bitmask_invert_range(&state->selection.selection_mask, 0, state->mold.sys.atom.count);
+                md_bitmask_invert_range(&state->selection.selection_mask, 0, (uint32_t)state->mold.sys.atom.count);
                 ImGui::CloseCurrentPopup();
             }
             if (ImGui::IsItemHovered()) {
                 md_bitmask_assign(&state->selection.highlight_mask, md_bitmask_view(&state->selection.selection_mask));
-                md_bitmask_invert_range(&state->selection.highlight_mask, 0, state->mold.sys.atom.count);
+                md_bitmask_invert_range(&state->selection.highlight_mask, 0, (uint32_t)state->mold.sys.atom.count);
             }
             if (ImGui::MenuItem("Query")) {
                 state->selection.query.show_window = true;
@@ -6209,80 +6207,6 @@ static void draw_script_editor_window(ApplicationState* state) {
         }
     }
     ImGui::End();
-}
-
-static bool export_xvg(const float* column_data[], const char* column_labels[], size_t num_columns, size_t num_rows, md_str_t filename) {
-    MD_ASSERT(column_data);
-    MD_ASSERT(column_labels);
-
-    md_file_t file = {0};
-    if (!md_file_open(&file, filename, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
-        VIAMD_LOG_ERROR("Failed to open file '" MD_STR_FMT "' to write data.", MD_STR_ARG(filename));
-        return false;
-    }    
-
-    time_t t;
-    struct tm* info;
-    time(&t);
-    info = localtime(&t);
-
-    // Print Header
-    md_file_printf(file, "# This file was created %s", asctime(info));
-    md_file_printf(file, "# Created by:\n");
-    md_file_printf(file, "# VIAMD \n");
-
-    // Print Legend Meta
-    md_file_printf(file, "@    title \"VIAMD Properties\"\n");
-    md_file_printf(file, "@    xaxis  label \"Time\"\n");
-    md_file_printf(file, "@ TYPE xy\n");
-    md_file_printf(file, "@ view 0.15, 0.15, 0.75, 0.85\n");
-    md_file_printf(file, "@ legend on\n");
-    md_file_printf(file, "@ legend box on\n");
-    md_file_printf(file, "@ legend loctype view\n");
-    md_file_printf(file, "@ legend 0.78, 0.8\n");
-    md_file_printf(file, "@ legend length %i\n", num_columns);
-
-    for (size_t j = 0; j < num_columns; ++j) {
-        md_file_printf(file, "@ s%zu legend \"%s\"\n", j, column_labels[j]);
-    }
-
-    for (size_t i = 0; i < num_rows; ++i) {
-        for (size_t j = 0; j < num_columns; ++j) {
-            md_file_printf(file, "%12.6f ", column_data[j][i]);
-        }
-        md_file_printf(file, "\n");
-    }
-
-    md_file_close(&file);
-    VIAMD_LOG_SUCCESS("Successfully exported XVG file to '%.*s'", (int)filename.len, filename.ptr);
-    return true;
-}
-
-static bool export_csv(const float* column_data[], const char* column_labels[], size_t num_columns, size_t num_rows, md_str_t filename) {
-    MD_ASSERT(column_data);
-    MD_ASSERT(column_labels);
-
-    md_file_t file = {0};
-    if (!md_file_open(&file, filename, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
-        VIAMD_LOG_ERROR("Failed to open file '%.*s' to write data.", (int)filename.len, filename.ptr);
-        return false;
-    }
-    
-    for (size_t i = 0; i < num_columns; ++i) {
-        md_file_printf(file, "%s,", column_labels[i]);
-    }
-    md_file_printf(file, "\n");
-
-    for (size_t i = 0; i < num_rows; ++i) {
-        for (size_t j = 0; j < num_columns; ++j) {
-            md_file_printf(file, "%.6g,", column_data[j][i]);
-        }
-        md_file_printf(file, "\n");
-    }
-
-    md_file_close(&file);
-    VIAMD_LOG_SUCCESS("Successfully exported CSV file to '%.*s'", (int)filename.len, filename.ptr);
-    return true;
 }
 
 static bool export_cube(const ApplicationState& data, const SeriesVolumeView& volume, md_str_t filename) {

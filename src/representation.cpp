@@ -2536,7 +2536,7 @@ static void write_representation(viamd::serialization_state_t& s, const Represen
         viamd::write_int(s, d("Index"), (int)rep.dipole.dipole_index);
         viamd::write_vec4(s, d("Color"), rep.dipole.color);
         viamd::write_vec3(s, d("Offset"), rep.dipole.offset);
-        viamd::write_flt(s, d("Scale"), rep.dipole.scale);
+        viamd::write_flt(s, d("Scale"), (float)rep.dipole.scale);
         viamd::write_flt(s, d("Radius"), rep.dipole.radius);
     }
 

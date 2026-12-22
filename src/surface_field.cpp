@@ -366,7 +366,7 @@ static bool build_esp_charges(md_gto_int_charges_t* out, const SurfaceFieldDesc&
     const std::shared_ptr<const DensityTiles> D = density_cache_tiles(desc.density_cache, sys, d_path, nullptr, &basis, desc.basis_atom_xyz[0].elem,
                                                                       sizeof(md_float3_t));
     if (!D) {
-        MD_LOG_ERROR("Electrostatic potential: no orbitals for '" MD_STR_FMT "' over the %zu atomic orbitals of the basis", MD_STR_ARG(d_path), num_ao);
+        if (!task_system::cancelled()) MD_LOG_ERROR("Electrostatic potential: no orbitals for '" MD_STR_FMT "' over the %zu atomic orbitals of the basis", MD_STR_ARG(d_path), num_ao);
         return false;
     }
 
@@ -579,7 +579,7 @@ static OrbitalRatio* build_ratio(const SurfaceFieldDesc& desc, std::shared_ptr<c
     size_t den_count = 0;
     a->rho = total_density_field(&den_count, &a->rho_host, a->basis, a->atom_xyz, sys, desc.density_cache, std::move(prefer));
     if (!a->rho) {
-        MD_LOG_ERROR("%s: no orbitals with occupations over the %zu atomic orbitals of the basis", what, num_ao);
+        if (!task_system::cancelled()) MD_LOG_ERROR("%s: no orbitals with occupations over the %zu atomic orbitals of the basis", what, num_ao);
         ratio_destroy(a);
         return nullptr;
     }
@@ -597,7 +597,7 @@ static OrbitalRatio* build_ratio(const SurfaceFieldDesc& desc, std::shared_ptr<c
             a->num = md_gto_iso_field_create_dmat(&a->basis, a->atom_xyz, 0, &t->dm, true, heap);
         }
         if (!a->num) {
-            MD_LOG_ERROR("%s: no canonical orbitals with energies over the %zu atomic orbitals of the basis", what, num_ao);
+            if (!task_system::cancelled()) MD_LOG_ERROR("%s: no canonical orbitals with energies over the %zu atomic orbitals of the basis", what, num_ao);
             ratio_destroy(a);
             return nullptr;
         }
@@ -1148,7 +1148,7 @@ static void build_run(FieldBuild* b) {
         if (b->kind == SurfaceFieldKind::GostshypEnergyDensity && b->data.wall) {
             b->data.rho_basis = new md_gto_basis_t{};
             b->data.rho = density_field_create(b->data.rho_basis, &b->data.rho_tiles, *b->sys, b->density_cache, b->basis_atom_xyz, b->num_basis_atoms);
-            if (!b->data.rho) MD_LOG_ERROR("GOSTSHYP energy density: no ground state density to make it of");
+            if (!b->data.rho && !task_system::cancelled()) MD_LOG_ERROR("GOSTSHYP energy density: no ground state density to make it of");
         }
         b->ok = b->data.wall != nullptr && (b->kind != SurfaceFieldKind::GostshypEnergyDensity || b->data.rho);
     } else if (b->kind == SurfaceFieldKind::ElectronDensity) {
@@ -1266,7 +1266,7 @@ static bool source_poll(FieldSource* fs, uint64_t wanted, md_gpu_stream_t stream
                 } else if (const OrbitalRatio* a = fs->data.ratio; a && ratio_is_scale_length(a)) {
                     MD_LOG_DEBUG("Surface field '%s': the density of %zu orbitals over %zu atomic orbitals, made in %.1f ms on a worker thread", what,
                                  a->num_orbitals, md_gto_basis_num_ao(&a->basis), b->seconds * 1.0e3);
-                } else if (const OrbitalRatio* a = fs->data.ratio) {
+                } else if (a) {
                     MD_LOG_DEBUG("Surface field '%s': %zu orbitals in the numerator over %zu atomic orbitals, %.4f Eh where there is no density, made in %.1f ms on a worker thread", what,
                                  a->num_orbitals, md_gto_basis_num_ao(&a->basis), a->floor_value, b->seconds * 1.0e3);
                 }

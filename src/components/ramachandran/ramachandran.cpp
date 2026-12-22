@@ -413,10 +413,10 @@ struct Ramachandran : viamd::EventHandler {
                 // What the densities were of is gone: nothing of it is shown again, even where the next system's
                 // attributes happen to have the same versions
                 cancel_all_jobs(true);
-                for (int i = 0; i < num_layers; ++i) {
-                    layers[i].has_result = false;
-                    layers[i].shown_hash = 0;
-                    layers[i].want_hash = 0;
+                for (int l = 0; l < num_layers; ++l) {
+                    layers[l].has_result = false;
+                    layers[l].shown_hash = 0;
+                    layers[l].want_hash = 0;
                 }
                 system_generation += 1;
                 panel_hash_reset();
@@ -900,7 +900,7 @@ struct Ramachandran : viamd::EventHandler {
                     for (size_t i = 0; i < num; ++i) {
                         const md_backbone_angles_t ang = a[segs[i]];
                         if (!has_angles(ang)) continue;
-                        bins.add(t, MD_RAD_TO_DEG(ang.phi), MD_RAD_TO_DEG(ang.psi));
+                        bins.add(t, (float)MD_RAD_TO_DEG(ang.phi), (float)MD_RAD_TO_DEG(ang.psi));
                         in->regions[chunk][t][ref_region(t, ang.phi, ang.psi)] += 1;
                     }
                 }
@@ -2471,10 +2471,10 @@ struct Ramachandran : viamd::EventHandler {
             ImGui::TextDisabled("Empty: drag layers here, or add with +");
             const ImRect r(ImGui::GetItemRectMin(), ImVec2(ImGui::GetItemRectMin().x + ImGui::GetContentRegionAvail().x, ImGui::GetItemRectMax().y));
             ImGui::PushID((int)g.node.id);
-            LayerNodeRef src;
-            if (layer_tree_drop_target_end(r, r.Min.x, LIST_ID, g.node.id, nodes, num_nodes, &src)) {
+            LayerNodeRef end_src;
+            if (layer_tree_drop_target_end(r, r.Min.x, LIST_ID, g.node.id, nodes, num_nodes, &end_src)) {
                 act->move = true;
-                act->move_src = src;
+                act->move_src = end_src;
                 act->move_target = {LIST_ID, g.node.id, true};
                 act->move_drop = RepresentationDrop_IntoLast;
             }

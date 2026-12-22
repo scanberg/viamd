@@ -16,10 +16,13 @@
 
 namespace task_system {
 
-// Work issued from the main thread (or from within such work) runs at the frame's priority, jobs below it. A wait
-// runs nothing of a lower priority than what it waits for, so a frame never picks up a piece of a background job.
-static constexpr enki::TaskPriority PRIORITY_FRAME      = enki::TASK_PRIORITY_HIGH;
-static constexpr enki::TaskPriority PRIORITY_BACKGROUND = enki::TASK_PRIORITY_LOW;
+// Work issued from the main thread (or from within such work) runs at the frame's priority, the pieces of the loops of
+// jobs below it, and jobs themselves last. A wait runs nothing of a lower priority than what it waits for, so a frame
+// never picks up a piece of a background job, and a job which waits for its pieces never begins another job inside it
+// (on the same thread: it would deadlock on a lock the first one holds).
+static constexpr enki::TaskPriority PRIORITY_FRAME     = enki::TASK_PRIORITY_HIGH;
+static constexpr enki::TaskPriority PRIORITY_JOB_PIECE = enki::TASK_PRIORITY_MED;
+static constexpr enki::TaskPriority PRIORITY_JOB       = enki::TASK_PRIORITY_LOW;
 
 static enki::TaskScheduler g_ts;
 static bool g_initialized = false;
@@ -171,7 +174,7 @@ void JobTask::ExecuteRange(enki::TaskSetPartition, uint32_t) {
     JobState* s = state;
     if (!job_cancelled(s)) {
         const Context saved = tl_ctx;
-        tl_ctx = {s, PRIORITY_BACKGROUND};
+        tl_ctx = {s, PRIORITY_JOB_PIECE};
         s->body();
         tl_ctx = saved;
     }
@@ -194,7 +197,7 @@ static JobState* job_create(md_str_t label, Job::Body body, Job::OnMain on_main,
     JobState* s = new JobState();
     s->task.state      = s;
     s->task.m_SetSize  = 1;
-    s->task.m_Priority = PRIORITY_BACKGROUND;
+    s->task.m_Priority = PRIORITY_JOB;
     s->body     = std::move(body);
     s->on_main  = std::move(on_main);
     s->labelled = label.len > 0;

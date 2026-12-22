@@ -575,8 +575,8 @@ struct Pucker : viamd::EventHandler {
             ImPlot::SetupAxesLimits(0, 360, -8, 188, ImPlotCond_Always);
             static const double xt[] = { 0, 60, 120, 180, 240, 300, 360 };
             static const double yt[] = { 0, 45, 90, 135, 180 };
-            ImPlot::SetupAxisTicks(ImAxis_X1, xt, MD_COUNTOF(xt));
-            ImPlot::SetupAxisTicks(ImAxis_Y1, yt, MD_COUNTOF(yt));
+            ImPlot::SetupAxisTicks(ImAxis_X1, xt, (int)MD_COUNTOF(xt));
+            ImPlot::SetupAxisTicks(ImAxis_Y1, yt, (int)MD_COUNTOF(yt));
             ImPlot::SetupFinish();
 
             ImDrawList* dl = ImPlot::GetPlotDrawList();

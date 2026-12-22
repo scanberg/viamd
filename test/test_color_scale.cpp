@@ -70,7 +70,8 @@ UTEST(color_scale, values_land_on_the_range) {
     scale.range_beg = 1.0f;
     scale.range_end = 0.0f;
     EXPECT_NEAR(0.25f, color_scale_param(scale, 0.75f), 1e-6f);
-    scale.range_end = 1.0f;
+    volatile float same = 1.0f;     // read at run time: as a constant, MSVC warns of the division which is not reached
+    scale.range_end = same;
     EXPECT_EQ(0.5f, color_scale_param(scale, 3.0f));
 }
 

@@ -1586,6 +1586,8 @@ struct ApplicationState {
         // double once built from its orbitals (density_cache.h; density_cache_of). Its entries are of the system and
         // go with it; the cache itself is the application's.
         struct DensityCache* density_cache = nullptr;
+        // What the first views of the system read is still to be begun (system_preload_update)
+        bool                preload_pending = false;
 
 #if MD_ENABLE_GPU
         // GPU side data derived from sys, sitting beside gl_mol and for the same reason: it is
@@ -2543,6 +2545,9 @@ bool recompute_bonds(ApplicationState* app, int64_t frame);
 void system_inference_start(ApplicationState* app, const md_system_state_t* state);
 // Once per frame: starts again what was cancelled, or was inferred from a topology which changed since
 void system_inference_update(ApplicationState* app);
+// Once per frame: begins reading what the first views of a system just loaded want of it, on worker threads, once its load
+// has settled
+void system_preload_update(ApplicationState* app);
 // Whether the system shows its core, what inference derives not there yet
 bool system_inference_pending(const ApplicationState& app);
 // Waits for it and puts it in place: before what changes the topology, or reads what is derived from it, at once

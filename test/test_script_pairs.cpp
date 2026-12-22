@@ -168,7 +168,7 @@ std::vector<double> values_of(const md_attributes_t* attrs, const md_attribute_t
 }
 
 // Every output of v1's, in VIAL's, alike. Says what differs.
-bool compare_outputs(const std::string& pair, const script::Program* p1, const script::Eval* e1, const script::Program* p2,
+bool compare_outputs(const std::string& pair, const script::Program* p1, const script::Eval* e1,
                      const script::Eval* e2, const Header& h) {
     const md_attributes_t* a1 = script::attributes(e1);
     const md_attributes_t* a2 = script::attributes(e2);
@@ -261,7 +261,7 @@ UTEST(script_pairs, outputs_agree) {
         script::Program* p2 = nullptr;
         script::Eval* e1 = run_script(script::Language::V1, v1, *d, &p1, alloc);
         script::Eval* e2 = run_script(script::Language::V2, vial, *d, &p2, alloc);
-        const bool ok = e1 && e2 && compare_outputs(name, p1, e1, p2, e2, h);
+        const bool ok = e1 && e2 && compare_outputs(name, p1, e1, e2, h);
         if (!ok) printf("  %s: FAILS\n", name.c_str());
         passed += ok;
         EXPECT_TRUE(ok);
