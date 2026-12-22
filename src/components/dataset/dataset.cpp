@@ -2510,7 +2510,7 @@ struct Dataset : viamd::EventHandler {
 
     static ColorOptimizeDesc color_optimize_desc(const ApplicationState& data) {
         ColorOptimizeDesc desc;
-        desc.linear_input = data.visuals.shading.colors == postprocess_pipeline::ColorSpace_Linear;
+        desc.linear_input = data.visuals.shading.colors == MD_GL_COLORS_LINEAR;
         return desc;
     }
 

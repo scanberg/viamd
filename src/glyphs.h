@@ -10,8 +10,7 @@
 
 struct md_system_t;
 struct md_system_state_t;
-struct GBuffer;
-struct ViewParam;
+struct md_gl_batch_t;
 struct GlyphData;
 
 // GLYPHS
@@ -38,8 +37,7 @@ struct GlyphData;
 //   anything else as its magnitude over the 99th percentile of the magnitudes, at the scale in Angstrom - a radius by
 //   its square root, so that the cross section goes with the value, a height linearly.
 // A height keeps its sign: a negative value stands inward. The colour through a colour scale over the quantity's
-// spread (the 1st to 99th percentile), symmetric about 0 for one of both signs. A glyph is never thinner than a pixel
-// or two, so the smallest can be seen and hovered.
+// spread (the 1st to 99th percentile), symmetric about 0 for one of both signs.
 //
 // UNITS: positions in Angstrom as the system's.
 
@@ -109,12 +107,13 @@ uint64_t glyphs_hash(const GlyphRepresentation& g);
 // The picking indices it needs: one per point
 uint32_t glyphs_count(const GlyphRepresentation& g);
 
-// The glyphs into the G-buffer bound for drawing (the opaque pass), picking as the points (base + the index of each)
-void glyphs_draw(const GlyphRepresentation& g, const ViewParam& view, uint32_t base);
+// The glyphs as they were last updated, to be drawn with the rest of the scene: spheres, or flat-ended sticks. They pick as the
+// points (pick + the index of each). False when there is nothing to draw.
+bool glyphs_batch(md_gl_batch_t* out, const GlyphRepresentation& g, uint32_t pick);
 
-// The glyph of a point into the marks of the highlight (the marks target bound, gbuffer_marks_begin): there where it
-// is, in view where nothing is in front of it
-void glyphs_draw_marks(const GlyphRepresentation& g, uint32_t point, const GBuffer& gbuf, const ViewParam& view);
+// The glyph of this point is the one highlighted, which is what of the batch is drawn into the marks (md_gl_draw_marks).
+// UINT32_MAX for none.
+void glyphs_set_highlight(GlyphRepresentation* g, uint32_t point);
 
 // The system's atom a point is on or of (G/system_index, or G/atom_index through qm/atom/system_index), or UINT32_MAX
 uint32_t glyphs_point_atom(const md_system_t& sys, md_attribute_id_t points, uint32_t point);

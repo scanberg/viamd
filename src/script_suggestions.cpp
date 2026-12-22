@@ -1084,13 +1084,13 @@ static md_array(Pred) predicates(const Breakdown& b, const Scopes& s, const Ctx&
 }
 
 // Each predicate within the widest scope where it is the selection
-static md_array(md_str_t) describe(const Breakdown& b, Ctx* c) {
-    md_allocator_i* temp = c->temp;
+static md_array(md_str_t) describe(const Breakdown& bdown, Ctx* ctx) {
+    md_allocator_i* temp = ctx->temp;
     md_array(md_str_t) out = 0;
 
     Scopes s = {};
-    scopes_init(&s, b, c);
-    md_array(Pred) preds = predicates(b, s, *c);
+    scopes_init(&s, bdown, ctx);
+    md_array(Pred) preds = predicates(bdown, s, *ctx);
 
     // One description in each scope, the shortest: the names of the atoms and their elements often both pick them
     md_str_t best[5] = {};
@@ -1098,12 +1098,12 @@ static md_array(md_str_t) describe(const Breakdown& b, Ctx* c) {
     md_str_writer_t sb = md_str_writer_create(temp);
     for (size_t i = 0; i < md_array_size(preds); ++i) {
         const Pred& p = preds[i];
-        const uint32_t violated = pred_violations(p, *c, s);
+        const uint32_t violated = pred_violations(p, *ctx, s);
         uint32_t avail = s.avail & ~violated;
         // Whole residues within the residues they are of, or within themselves, say nothing. Within the parts
         // which hold them they say something of several (the HIS of chain A), and of one only that it is the one of
         // its name there, which its residue number says better.
-        if (p.res_level) avail &= md_array_size(b.res) > 1 ? (Scope_System | Scope_Inst) : Scope_System;
+        if (p.res_level) avail &= md_array_size(bdown.res) > 1 ? (Scope_System | Scope_Inst) : Scope_System;
 
         for (uint32_t scope = Scope_System; scope <= Scope_Res; scope <<= 1) {
             if (!(avail & scope)) continue;
@@ -1113,7 +1113,7 @@ static md_array(md_str_t) describe(const Breakdown& b, Ctx* c) {
                 write_and_operand(&sb, s.text[scope_slot(scope)]);
             }
             md_str_t& b = best[scope_slot(scope)];
-            if (!too_long(&sb, c->limit) && (md_str_empty(b) || md_str_writer_len(&sb) < b.len)) b = take(&sb, temp);
+            if (!too_long(&sb, ctx->limit) && (md_str_empty(b) || md_str_writer_len(&sb) < b.len)) b = take(&sb, temp);
             md_str_writer_reset(&sb);
             break;
         }

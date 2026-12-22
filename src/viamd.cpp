@@ -529,7 +529,7 @@ static void tooltip_backbone_segment(TooltipLines* req, const ApplicationState& 
     context_residue_where(req, sys, res_idx, state.script.language);
 }
 
-// The gap of a chain over a break after the residue res_idx (md_gl_mol_set_chain_gaps): the residues on either side,
+// The gap of a chain over a break after the residue res_idx (md_gl_rep_t chain_gaps): the residues on either side,
 // how many residues are missing between them by their numbering, and how far apart the atoms a link would join are in
 // the current frame. The numbering is that of the residues of the sequence in an mmCIF file, which counts the missing
 // ones exactly, but the author's in a PDB file, which may skip where nothing is missing; a model built in pieces may
@@ -1009,7 +1009,7 @@ static void upload_secondary_structure_weights(ApplicationState* data) {
         weights[i] = md_gl_secondary_structure_convert(ss[i]);
     }
     secondary_structure_weights_fill_isolated_coils(weights, &sys.protein_backbone);
-    md_gl_mol_set_backbone_secondary_structure(data->mold.gl_mol, 0, (uint32_t)num_segments, weights, 0);
+    if (data->mold.gl_mol.backbone.count == num_segments) md_gl_spline_set_cartoon(&data->mold.gl_mol.backbone, weights);
 }
 
 static void secondary_structure_render_denoise(md_secondary_structure_t* dst, const md_secondary_structure_t* src, size_t num_frames, size_t stride) {
@@ -1427,27 +1427,24 @@ void assembly_transforms(md_array(md_float4x4_t)* transforms, md_array(uint32_t)
 void assembly_subsets_free(ApplicationState* app) {
     MD_ASSERT(app);
     for (size_t i = 0; i < md_array_size(app->view.assembly_subsets); ++i) {
-        if (app->view.assembly_subsets[i].id) md_gl_subset_destroy(app->view.assembly_subsets[i]);
+        md_gl_subset_free(&app->view.assembly_subsets[i]);
     }
     for (size_t i = 0; i < md_array_size(app->view.assembly_glyph_subsets); ++i) {
-        if (app->view.assembly_glyph_subsets[i].id) md_gl_subset_destroy(app->view.assembly_glyph_subsets[i]);
+        md_gl_subset_free(&app->view.assembly_glyph_subsets[i]);
     }
     md_array_shrink(app->view.assembly_subsets, 0);
     md_array_shrink(app->view.assembly_glyph_subsets, 0);
-    app->view.assembly_subsets_of  = -1;
-    app->view.assembly_subsets_mol = 0;
+    app->view.assembly_subsets_of = -1;
 }
 
 void assembly_subsets_update(ApplicationState* app) {
     MD_ASSERT(app);
     const int assembly = app->view.assembly;
-    const uint32_t mol_id = app->mold.gl_mol.id;
-    if (assembly == app->view.assembly_subsets_of && mol_id == app->view.assembly_subsets_mol) return;
+    if (assembly == app->view.assembly_subsets_of) return;
     assembly_subsets_free(app);
     const md_system_t& sys = app->mold.sys;
-    if (assembly < 0 || (size_t)assembly >= sys.assembly.count || !mol_id) return;
-    app->view.assembly_subsets_of  = assembly;
-    app->view.assembly_subsets_mol = mol_id;
+    if (assembly < 0 || (size_t)assembly >= sys.assembly.count) return;
+    app->view.assembly_subsets_of = assembly;
 
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
@@ -1469,11 +1466,12 @@ void assembly_subsets_update(ApplicationState* app) {
                 const uint32_t num = r.end > r.beg ? r.end - r.beg : 0;
                 for (uint32_t i = 0; i < num; ++i) atoms[count++] = r.beg + i;
             }
-            subset = md_gl_subset_create(app->mold.gl_mol);
-            md_gl_subset_set_atoms(subset, atoms, count);
+            md_gl_subset_set(&subset, atoms, count, sys.atom.count, alloc);
+            md_gl_subset_set_box(&subset, app->mold.state.xyz);
             if (has_glyphs) {
-                glyph_subset = md_gl_subset_create(glyphs.gl_mol);
-                md_gl_subset_set_derived(glyph_subset, subset);
+                // A point is where its reference is
+                static_assert(sizeof(glyphs.point_ref[0]) == sizeof(uint32_t), "The atoms are given as unsigned");
+                md_gl_subset_set_mapped(&glyph_subset, (const uint32_t*)glyphs.point_ref, &subset, glyphs.num_points, alloc);
             }
         }
         md_array_push(app->view.assembly_subsets, subset, alloc);
@@ -1505,13 +1503,14 @@ void init_system_data(ApplicationState* data) {
             bt.scope_dirty = true;
         }
 
-        data->mold.gl_mol = md_gl_mol_create(&data->mold.sys);
+        md_gl_mol_init(&data->mold.gl_mol, &data->mold.sys, data->allocator.persistent);
         // A new system is shown as it is: the subsets of the parts of an assembly are made when one is shown
         data->view.assembly = -1;
         md_array_shrink(data->view.assembly_transforms, 0);
         md_array_shrink(data->view.assembly_copy_offset, 0);
         // Before the representations, which each make a representation of the glyphs
-        cartoon_glyphs_init(&data->mold.cartoon_glyphs, data->mold.sys, data->mold.gl_mol, data->allocator.persistent);
+        cartoon_glyphs_init(&data->mold.cartoon_glyphs, data->mold.sys, data->allocator.persistent);
+        cartoon_glyphs_upload(&data->mold.cartoon_glyphs);
 
         // The backbone of the loaded coordinates, carried by the state, which stands until a run replaces it frame by
         // frame (interpolate_system_state)
@@ -1605,10 +1604,7 @@ void free_system_data(ApplicationState* data) {
 
     // The subsets of the parts of an assembly are of the molecule
     assembly_subsets_free(data);
-    md_gl_mol_destroy(data->mold.gl_mol);
-    // Not left naming the destroyed one: what runs before the next system is loaded (a workspace creating its
-    // representations, a frame after a load that failed) sees no molecule rather than a stale one
-    data->mold.gl_mol = {};
+    md_gl_mol_free(&data->mold.gl_mol);
     cartoon_glyphs_free(&data->mold.cartoon_glyphs);
 
     // The dataset's GPU data goes with the dataset, for the same reason gl_mol does.
@@ -1766,21 +1762,12 @@ bool system_inference_pending(const ApplicationState& app) {
 // chain gaps), the glyphs of the cartoon, the secondary structure of the coordinates shown, the representations of
 // them, and what the components derived from the system (ViamdSystemInit)
 static void system_inferred_refresh(ApplicationState* app) {
-    for (size_t i = 0; i < md_array_size(app->representation.reps); ++i) {
-        md_gl_rep_destroy(app->representation.reps[i].md_rep);
-        app->representation.reps[i].md_rep = {};
-    }
     assembly_subsets_free(app);
-    cartoon_glyphs_free(&app->mold.cartoon_glyphs);
-    // Made again in place: the handle stays, so what components made of the molecule when the system was loaded (the
-    // representations of the QM windows) stays valid without their knowing it was. Destroyed and created, it had a new
-    // id, and those were left drawing a molecule which no longer existed. The atoms are those it was made of; should
-    // they not be, it is a new molecule after all.
-    if (!md_gl_mol_rebuild(app->mold.gl_mol, &app->mold.sys)) {
-        md_gl_mol_destroy(app->mold.gl_mol);
-        app->mold.gl_mol = md_gl_mol_create(&app->mold.sys);
-    }
-    cartoon_glyphs_init(&app->mold.cartoon_glyphs, app->mold.sys, app->mold.gl_mol, app->allocator.persistent);
+    // The atoms are the same, so what components have of them (the colors of the QM windows) stays valid
+    md_gl_mol_free(&app->mold.gl_mol);
+    md_gl_mol_init(&app->mold.gl_mol, &app->mold.sys, app->allocator.persistent);
+    cartoon_glyphs_init(&app->mold.cartoon_glyphs, app->mold.sys, app->allocator.persistent);
+    cartoon_glyphs_upload(&app->mold.cartoon_glyphs);
     if (md_system_state_backbone_compute(&app->mold.state, &app->mold.sys)) {
         upload_secondary_structure_weights(app);
     }
@@ -2411,8 +2398,8 @@ void load_workspace(ApplicationState* data, md_str_t filename) {
                 if      (md_str_eq(ident, MD_STR_LIT("BackgroundColor")))      viamd::extract_vec3(v.background.color, arg);
                 // BackgroundIntensity scaled the background radiance up to the white point of the tone mappers.
                 // The background now shows as picked, so it is ignored.
-                else if (md_str_eq(ident, MD_STR_LIT("ShadingMode")))          viamd::extract_enum(v.shading.mode, arg, (int)postprocess_pipeline::ShadingMode_Count);
-                else if (md_str_eq(ident, MD_STR_LIT("ShadingColors")))        viamd::extract_enum(v.shading.colors, arg, (int)postprocess_pipeline::ColorSpace_Count);
+                else if (md_str_eq(ident, MD_STR_LIT("ShadingMode")))          viamd::extract_enum(v.shading.mode, arg, (int)MD_GL_SHADING_COUNT);
+                else if (md_str_eq(ident, MD_STR_LIT("ShadingColors")))        viamd::extract_enum(v.shading.colors, arg, (int)MD_GL_COLORS_COUNT);
                 else if (md_str_eq(ident, MD_STR_LIT("ShadingLight")))         viamd::extract_flt(v.shading.light, arg);
                 else if (md_str_eq(ident, MD_STR_LIT("ShadingEnvironment")))   viamd::extract_flt(v.shading.environment, arg);
                 else if (md_str_eq(ident, MD_STR_LIT("ShadingAmbient")))       viamd::extract_flt(v.shading.ambient, arg);
@@ -2422,7 +2409,7 @@ void load_workspace(ApplicationState* data, md_str_t filename) {
                 // a radius of the scene, nothing of the ambient occlusion is the figure's. DofFocusScale belonged to the
                 // previous scale-dependent DOF and is ignored too.
                 else if (md_str_eq(ident, MD_STR_LIT("TonemapEnabled")))       viamd::extract_bool(v.tonemapping.enabled, arg);
-                else if (md_str_eq(ident, MD_STR_LIT("Tonemapper")))           viamd::extract_enum(v.tonemapping.tonemapper, arg, (int)postprocess_pipeline::Tonemapper_Count);
+                else if (md_str_eq(ident, MD_STR_LIT("Tonemapper")))           viamd::extract_enum(v.tonemapping.tonemapper, arg, (int)MD_GL_CURVE_COUNT);
                 else if (md_str_eq(ident, MD_STR_LIT("TonemapExposure")))      viamd::extract_flt(v.tonemapping.exposure, arg);
                 else if (md_str_eq(ident, MD_STR_LIT("TonemapGamma")))         viamd::extract_flt(v.tonemapping.gamma, arg);
                 else if (md_str_eq(ident, MD_STR_LIT("DofEnabled")))           viamd::extract_bool(v.dof.enabled, arg);
@@ -5914,7 +5901,7 @@ void interpolate_system_state(ApplicationState* app) {
 
     // The weights are the renderer's input and nothing else's: straight to the GPU, from the temporary memory above
     if (payload.ss_weights) {
-        md_gl_mol_set_backbone_secondary_structure(app->mold.gl_mol, 0, (uint32_t)num_segments, payload.ss_weights, 0);
+        if (app->mold.gl_mol.backbone.count == num_segments) md_gl_spline_set_cartoon(&app->mold.gl_mol.backbone, payload.ss_weights);
     }
 
     // unitcell transform is essentially just a translation to place the center of the unitcell at the origin
@@ -6549,8 +6536,8 @@ void picking_surface_init(PickingSurface* surface, PickingSourceID source) {
 
     for (size_t i = 0; i < MD_COUNTOF(surface->slots); ++i) {
         auto& slot = surface->slots[i];
-        glGenBuffers(1, &slot.color_pbo);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.color_pbo);
+        glGenBuffers(1, &slot.pick_pbo);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pick_pbo);
         glBufferData(GL_PIXEL_PACK_BUFFER, 4, nullptr, GL_DYNAMIC_READ);
 
         glGenBuffers(1, &slot.depth_pbo);
@@ -6566,7 +6553,7 @@ void picking_surface_free(PickingSurface* surface) {
 
     for (size_t i = 0; i < MD_COUNTOF(surface->slots); ++i) {
         auto& slot = surface->slots[i];
-        if (slot.color_pbo) glDeleteBuffers(1, &slot.color_pbo);
+        if (slot.pick_pbo) glDeleteBuffers(1, &slot.pick_pbo);
         if (slot.depth_pbo) glDeleteBuffers(1, &slot.depth_pbo);
     }
 
@@ -6599,7 +6586,7 @@ bool picking_surface_submit_readback(
     surface->slot_cursor += 1;
 
     auto& slot = surface->slots[queue_idx];
-    if (slot.color_pbo == 0 || slot.depth_pbo == 0) {
+    if (slot.pick_pbo == 0 || slot.depth_pbo == 0) {
         MD_LOG_ERROR("Invalid PBOs in picking surface slot");
         return false;
     }
@@ -6614,10 +6601,10 @@ bool picking_surface_submit_readback(
 
     PUSH_GPU_SECTION("QUEUE PICKING READBACK")
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    glReadBuffer(GL_COLOR_ATTACHMENT_PICKING);
+    glReadBuffer(GL_COLOR_ATTACHMENT0 + MD_GL_GBUFFER_PICK);
 
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.color_pbo);
-    glReadPixels(x, y, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, 0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pick_pbo);
+    glReadPixels(x, y, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, 0);
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.depth_pbo);
     glReadPixels(x, y, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, 0);
@@ -6672,12 +6659,12 @@ bool picking_surface_poll_hit(
         return false;
     }
 
-    uint8_t color[4] = {};
+    uint32_t raw_idx = INVALID_PICKING_IDX;
     float depth = 1.0f;
 
     PUSH_GPU_SECTION("POLL PICKING READBACK")
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.color_pbo);
-    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof(color), color);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pick_pbo);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof(raw_idx), &raw_idx);
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.depth_pbo);
     glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof(depth), &depth);
@@ -6686,8 +6673,6 @@ bool picking_surface_poll_hit(
     POP_GPU_SECTION()
 
     slot.pending = false;
-
-    const uint32_t raw_idx = (color[0] << 16) | (color[1] << 8) | (color[2] << 0) | (color[3] << 24);
 
     const PickingSpace* space = picking_handler_find_space(handler, slot.submitted_frame_idx);
     if (!space) {

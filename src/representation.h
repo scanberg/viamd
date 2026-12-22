@@ -121,7 +121,7 @@ void update_all_representations(ApplicationState* app);
 
 void flag_representation_as_dirty(Representation* rep);
 
-// The weak bonds md_gl draws for a representation (md_gl_rep_set_weak_bonds), with their kinds, which give their
+// The weak bonds a representation is drawn with (gl_bonds), with their kinds, which give their
 // dashes: of a licorice or a ball and stick, the interactions of the system among its atoms; of a Bonds
 // representation, the bonds its filter picked.
 // Set again whenever the bonds of the system change.
@@ -145,27 +145,29 @@ void recompute_atom_visibility_mask(ApplicationState* app);
 
 // --- Representations of atoms, wherever they are drawn ---
 // What the Representations window and others (the reference structures of the Density Volume window) share of the
-// representations md_gl draws, SpaceFill to Cartoon: whether one can be drawn, its draw op, its colours, its
+// representations md_gl draws, SpaceFill to Cartoon: whether one can be drawn, what draws it, its colours, its
 // properties in the window and in a workspace.
 
 // Whether the system has what a type draws: atoms, bonds, a backbone
 bool representation_particle_type_valid(const ApplicationState& app, RepresentationType type);
 
-// The draw op of a representation of atoms: its type, arguments and colours (md_rep). The copies and the subset are
-// the caller's.
-md_gl_draw_op_t representation_draw_op(const Representation& rep);
-// The draw ops of the glyphs of a Cartoon, the lipids and nucleic acids (cartoon_glyphs.h), pushed to ops: their
-// spheres, tubes and slabs, thickened by the w of its scale, in its colours of the glyphs (glyph_rep). None while it
-// shows none or their positions are not derived (cartoon_glyphs_update_positions). The copies and the subset (of the
-// glyphs) are the caller's.
-void representation_glyph_draw_ops(md_array(md_gl_draw_op_t)* ops, const ApplicationState& app, const Representation& rep, md_allocator_i* alloc);
-// The weak bonds a representation draws (md_gl_rep_set_weak_bonds), pushed to ops: the bonds of a Bonds representation,
-// dashed as it says (BondDashes), and the interactions of the system, dashed by kind, over the sticks of a
-// licorice or a ball and stick. They pick as bonds of the representation, in the range reserved for it this frame
-// (PickingDomain_Bond, keyed by its id), as long as that holds them all; otherwise as their atoms.
-// Nothing for the others. The copies and the subset are the caller's.
-void representation_weak_bond_draw_ops(md_array(md_gl_draw_op_t)* ops, const ApplicationState& app, const Representation& rep, md_allocator_i* alloc);
-// How many weak bonds it draws (representation_weak_bond_draw_ops), 0 for none: what its picking range is reserved for
+// Where a representation is drawn: the copies, and which of the atoms (and of the points of the cartoon glyphs, for the
+// same atoms), NULL for all.
+struct RepresentationPlace {
+    md_gl_copies_t copies = {};
+    const md_gl_subset_t* subset = nullptr;
+    const md_gl_subset_t* glyph_subset = nullptr;
+    float max_bond_length = 0.0f;       // a longer one is across the periodic boundary (bond_length_limit). 0: any
+};
+
+// The batches of a representation of atoms or bonds (SpaceFill to Cartoon, Bonds), pushed to an array of alloc, for a draw in this
+// frame: with its colours, its weak bonds and, of a Cartoon, the glyphs of the lipids and nucleic acids (cartoon_glyphs.h).
+// They pick in the ranges reserved this frame: its weak bonds as bonds of the representation (PickingDomain_Bond, keyed by its
+// id), as long as that range holds them all, otherwise as their atoms.
+void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* app, const Representation& rep, const RepresentationPlace& place, md_allocator_i* alloc);
+// What the elements of the system pick as in this frame: its atoms, bonds, rings, backbone and gaps, but no bonds of the representation's own
+void representation_picking(md_gl_rep_t* rep, const ApplicationState& app);
+// How many weak bonds it draws, 0 for none: what its picking range is reserved for
 size_t representation_weak_bond_count(const ApplicationState& app, const Representation& rep);
 // The atoms of weak bond i of the representation of id rep_id, as it draws them; false when there is none such
 bool representation_weak_bond_pair(md_atom_pair_t* pair, const ApplicationState& app, uint32_t rep_id, size_t i);

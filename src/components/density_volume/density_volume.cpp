@@ -14,7 +14,8 @@
 
 #include <gfx/gl_utils.h>
 #include <gfx/volumerender_utils.h>
-#include <gfx/immediate_draw_utils.h>
+#include <view_panels.h>
+#include <md_gl_list.h>
 #include <color_utils.h>
 
 #include <imgui_internal.h>
@@ -45,13 +46,13 @@ constexpr size_t DENSITY_VOLUME_MAX_SHOWN_STRUCTURES = 256;
 // is in the group: 'all' is the structure, residue(1) its first residue, and 'out' reaches outside of it. What it picks
 // within each structure shown is a subset of the molecule, drawn under the transform of that structure. A Cartoon draws
 // the cartoon of the lipids and nucleic acids within it too: the glyphs whose molecule the subset holds the reference
-// atom of (md_gl_subset_set_derived).
+// atom of (md_gl_subset_set_mapped).
 struct DensityVolumeRep {
     Representation rep = {};
     md_array(md_gl_subset_t) subsets = nullptr;       // [structures shown] What the filter picks within each
     md_array(md_gl_subset_t) glyph_subsets = nullptr; // [structures shown] Of a Cartoon: the glyphs of what each subset holds
-    md_gl_rep_t members = {};                         // The colours of the structures after the first, faded (ensemble_fade)
-    md_gl_rep_t members_glyphs = {};                  // And of their glyphs
+    md_gl_buffer_t members = {};                      // The colours of the structures after the first, faded (ensemble_fade)
+    md_gl_buffer_t members_glyphs = {};               // And of their glyphs
     bool dirty = true;                            // What its filter picks within the structures to be found again, then its colours
     bool colors_dirty = true;                     // Its colours to be made again
 
@@ -191,7 +192,7 @@ struct DensityVolume : viamd::EventHandler {
     // Base model matrix to position the volume correctly in the world.
     md_float4x4_t model_mat = md_float4x4_ident();
 
-    GBuffer gbuf = {};
+    ViewPanels panels = {};     // One
     PickingSurface picking_surface = {};
     Camera camera = {};
 	ViewTransform target = {};
@@ -217,19 +218,15 @@ struct DensityVolume : viamd::EventHandler {
     // is made again from its settings when it is drawn next
     static void release_rep_resources(DensityVolumeRep& r) {
         for (size_t i = 0; i < md_array_size(r.subsets); ++i) {
-            md_gl_subset_destroy(r.subsets[i]);
+            md_gl_subset_free(&r.subsets[i]);
         }
         md_array_free(r.subsets, md_get_heap_allocator());
         r.subsets = nullptr;
         release_glyph_subsets(r);
-        md_gl_rep_destroy(r.rep.md_rep);
-        md_gl_rep_destroy(r.members);
-        md_gl_rep_destroy(r.rep.glyph_rep);
-        md_gl_rep_destroy(r.members_glyphs);
-        r.rep.md_rep = {};
-        r.members = {};
-        r.rep.glyph_rep = {};
-        r.members_glyphs = {};
+        md_gl_buffer_free(&r.rep.gl_color);
+        md_gl_buffer_free(&r.rep.glyph_color);
+        md_gl_buffer_free(&r.members);
+        md_gl_buffer_free(&r.members_glyphs);
         r.rep.glyphs_shown = false;
         md_bitset_free(&r.rep.atom_mask, md_get_heap_allocator());
         r.dirty = true;
@@ -238,7 +235,7 @@ struct DensityVolume : viamd::EventHandler {
 
     static void release_glyph_subsets(DensityVolumeRep& r) {
         for (size_t i = 0; i < md_array_size(r.glyph_subsets); ++i) {
-            md_gl_subset_destroy(r.glyph_subsets[i]);
+            md_gl_subset_free(&r.glyph_subsets[i]);
         }
         md_array_free(r.glyph_subsets, md_get_heap_allocator());
         r.glyph_subsets = nullptr;
@@ -258,8 +255,8 @@ struct DensityVolume : viamd::EventHandler {
         DensityVolumeRep copy = {};
         copy.rep = reps[idx].rep;
         // Its own GPU side and atoms, made when it is drawn
-        copy.rep.md_rep = {};
-        copy.rep.glyph_rep = {};
+        copy.rep.gl_color = {};
+        copy.rep.glyph_color = {};
         copy.rep.atom_mask = {};
         copy.rep.node.id = next_rep_id++;
         md_array_push(reps, copy, md_get_heap_allocator());
@@ -338,17 +335,15 @@ struct DensityVolume : viamd::EventHandler {
         Representation& rep = r.rep;
         rep.type_is_valid = representation_particle_type_valid(*state, rep.type);
 
-        // A subset per structure shown. Should md_gl run out of them, those that are left are not drawn: a subset of
-        // id 0 would draw all of the molecule.
+        // A subset per structure shown
         while (md_array_size(r.subsets) < shown) {
-            const md_gl_subset_t subset = md_gl_subset_create(state->mold.gl_mol);
-            if (!subset.id) break;
-            md_array_push(r.subsets, subset, heap);
+            md_array_push(r.subsets, md_gl_subset_t{}, heap);
         }
         while (md_array_size(r.subsets) > shown) {
-            md_gl_subset_destroy(*md_array_last(r.subsets));
+            md_gl_subset_free(md_array_last(r.subsets));
             md_array_pop(r.subsets);
         }
+        const size_t num_atoms = md_system_atom_count(&state->mold.sys);
 
         // Within each structure what the filter picks, the structure its context. The first that fails says why.
         const bool all = filter_is_all(rep.filter.text);
@@ -356,8 +351,7 @@ struct DensityVolume : viamd::EventHandler {
         bool failed = false;
         bool dynamic = false;
         md_bitset_t picked_all = md_bitset_empty_set();
-        const size_t made = MD_MIN(shown, md_array_size(r.subsets));
-        for (size_t i = 0; i < made; ++i) {
+        for (size_t i = 0; i < shown; ++i) {
             md_bitset_t picked = structures[i];
             if (!all) {
                 script::FilterCtx ctx = filter_context(state);
@@ -378,24 +372,22 @@ struct DensityVolume : viamd::EventHandler {
             const size_t count = (size_t)md_bitset_count(picked);
             uint32_t* indices = (uint32_t*)md_temp_alloc(temp, MD_MAX(count, (size_t)1) * sizeof(uint32_t));
             md_bitset_extract_indices(indices, count, picked);
-            md_gl_subset_set_atoms(r.subsets[i], indices, (uint32_t)count);
+            md_gl_subset_set(&r.subsets[i], indices, count, num_atoms, heap);
             picked_all = md_bitset_or(picked_all, picked, frame);
         }
 
         // Of a Cartoon, the glyphs of the lipids and nucleic acids of each subset
         const CartoonGlyphs& glyphs = state->mold.cartoon_glyphs;
         if (rep.type == RepresentationType::Cartoon && cartoon_glyphs_valid(glyphs)) {
-            while (md_array_size(r.glyph_subsets) < made) {
-                const md_gl_subset_t subset = md_gl_subset_create(glyphs.gl_mol);
-                if (!subset.id) break;
-                md_array_push(r.glyph_subsets, subset, heap);
+            while (md_array_size(r.glyph_subsets) < shown) {
+                md_array_push(r.glyph_subsets, md_gl_subset_t{}, heap);
             }
-            while (md_array_size(r.glyph_subsets) > made) {
-                md_gl_subset_destroy(*md_array_last(r.glyph_subsets));
+            while (md_array_size(r.glyph_subsets) > shown) {
+                md_gl_subset_free(md_array_last(r.glyph_subsets));
                 md_array_pop(r.glyph_subsets);
             }
-            for (size_t i = 0; i < md_array_size(r.glyph_subsets); ++i) {
-                md_gl_subset_set_derived(r.glyph_subsets[i], r.subsets[i]);
+            for (size_t i = 0; i < shown; ++i) {
+                md_gl_subset_set_mapped(&r.glyph_subsets[i], (const uint32_t*)glyphs.point_ref, &r.subsets[i], glyphs.num_points, heap);
             }
         } else {
             release_glyph_subsets(r);
@@ -403,7 +395,7 @@ struct DensityVolume : viamd::EventHandler {
         if (all) {
             rep.filter.result = {};
             rep.filter.result.success = true;
-        } else if (made == 0) {
+        } else if (shown == 0) {
             // No structure to evaluate it within: whether it is valid at all, within the whole system
             md_bitset_t out = md_bitset_empty_set();
             filter_evaluate(&rep.filter, &out, state->script.language, filter_context(state), frame);
@@ -431,7 +423,6 @@ struct DensityVolume : viamd::EventHandler {
 
         const size_t num_atoms = md_system_atom_count(&state->mold.sys);
         Representation& rep = r.rep;
-        if (!rep.md_rep.id) rep.md_rep = md_gl_rep_create(state->mold.gl_mol);
 
         // Opaque: what is drawn is what the subsets hold
         uint32_t* colors = (uint32_t*)md_temp_alloc(temp, MD_MAX(num_atoms, (size_t)1) * sizeof(uint32_t));
@@ -439,20 +430,18 @@ struct DensityVolume : viamd::EventHandler {
         for (size_t i = 0; i < num_atoms; ++i) {
             colors[i] |= 0xFF000000u;
         }
-        md_gl_rep_set_atom_colors(rep.md_rep, 0, (uint32_t)num_atoms, colors, 0);
+        md_gl_buffer_set(&rep.gl_color, MD_GL_RGBA8, num_atoms, colors);
 
         // Of a Cartoon, its glyphs in the colours of their atoms
         const CartoonGlyphs& glyphs = state->mold.cartoon_glyphs;
         const bool with_glyphs = md_array_size(r.glyph_subsets) > 0;
         rep.glyphs_shown = false;
         if (with_glyphs) {
-            if (!rep.glyph_rep.id) rep.glyph_rep = cartoon_glyphs_rep_create(glyphs);
-            rep.glyphs_shown = cartoon_glyphs_rep_set_colors(glyphs, rep.glyph_rep, colors, num_atoms, rep.two_head_spheres);
+            rep.glyphs_shown = cartoon_glyphs_colors(&rep.glyph_color, glyphs, colors, num_atoms, rep.two_head_spheres);
         }
 
         // The other structures of an ensemble, towards the background
         if (shown > 1 && fade > 0.0f) {
-            if (!r.members.id) r.members = md_gl_rep_create(state->mold.gl_mol);
             const md_float3_t bg = state->visuals.background.color;
             const float t = MD_CLAMP(fade, 0.0f, 1.0f);
             for (size_t i = 0; i < num_atoms; ++i) {
@@ -462,10 +451,9 @@ struct DensityVolume : viamd::EventHandler {
                 c.z = c.z + (bg.z - c.z) * t;
                 colors[i] = convert_color(c);
             }
-            md_gl_rep_set_atom_colors(r.members, 0, (uint32_t)num_atoms, colors, 0);
+            md_gl_buffer_set(&r.members, MD_GL_RGBA8, num_atoms, colors);
             if (rep.glyphs_shown) {
-                if (!r.members_glyphs.id) r.members_glyphs = cartoon_glyphs_rep_create(glyphs);
-                cartoon_glyphs_rep_set_colors(glyphs, r.members_glyphs, colors, num_atoms, rep.two_head_spheres);
+                cartoon_glyphs_colors(&r.members_glyphs, glyphs, colors, num_atoms, rep.two_head_spheres);
             }
         }
 
@@ -475,7 +463,7 @@ struct DensityVolume : viamd::EventHandler {
 
     // Those that need it, of those shown
     void update_reps(ApplicationState* state, bool frame_changed) {
-        if (!state->mold.gl_mol.id || !show_reference_structures) return;
+        if (!state->mold.gl_mol.atoms.count || !show_reference_structures) return;
         const size_t shown = shown_structures();
         const float fade = shown > 1 ? ensemble_fade : 0.0f;
         for (size_t i = 0; i < md_array_size(reps); ++i) {
@@ -1486,9 +1474,8 @@ struct DensityVolume : viamd::EventHandler {
 
             int width  = (int)(canvas_sz.x * ImGui::GetIO().DisplayFramebufferScale.x);
             int height = (int)(canvas_sz.y * ImGui::GetIO().DisplayFramebufferScale.y);
-            if ((int)gbuf.width != width || (int)gbuf.height != height) {
-                gbuffer_init(&gbuf, width, height);
-            }
+            view_panels_resize(&panels, width, height, 1);
+            const md_gl_gbuffer_t& gbuf = panels.gbuffer;
 
             const float aspect_ratio = canvas_sz.x / canvas_sz.y;
             const md_float4x4_t world_to_view = camera_world_to_view_matrix(camera);
@@ -1526,8 +1513,8 @@ struct DensityVolume : viamd::EventHandler {
                     .picking_surface = &picking_surface,
                     .picking_handler = state->picking_handler,
                     .fbo = gbuf.fbo,
-                    .width = gbuf.width,
-                    .height = gbuf.height,
+                    .width = (uint32_t)gbuf.width,
+                    .height = (uint32_t)gbuf.height,
                     .clip_to_world = clip_to_world,
                 };
 
@@ -1562,7 +1549,7 @@ struct DensityVolume : viamd::EventHandler {
 
             // Draw border and background color
             ImDrawList* draw_list = ImGui::GetWindowDrawList();
-            draw_list->AddImage((ImTextureID)(intptr_t)gbuf.tex.transparency, canvas_p0, canvas_p1, { 0,1 }, { 1,0 });
+            draw_list->AddImage((ImTextureID)(intptr_t)panels.image[0], canvas_p0, canvas_p1, { 0,1 }, { 1,0 });
             draw_list->AddRect(canvas_p0, canvas_p1, IM_COL32(50, 50, 50, 255));
 
             if (volume_key.path[0] == '\0') {
@@ -1654,101 +1641,54 @@ struct DensityVolume : viamd::EventHandler {
             }
 
             PUSH_GPU_SECTION("RENDER DENSITY VOLUME");
-            gbuffer_clear(&gbuf);
-
-            const GLenum draw_buffers[] = { GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
-                GL_COLOR_ATTACHMENT_PICKING, GL_COLOR_ATTACHMENT_TRANSPARENCY };
-
-            glEnable(GL_CULL_FACE);
-            glCullFace(GL_BACK);
-
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(GL_TRUE);
-            glDepthFunc(GL_LESS);
-
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-            glDrawBuffers((int)MD_COUNTOF(draw_buffers), draw_buffers);
-            glViewport(0, 0, gbuf.width, gbuf.height);
-            glScissor(0, 0,  gbuf.width, gbuf.height);
-
             const bool selected_property = volume_key.path[0] != '\0';
 
+            md_array(md_gl_batch_t) batches = nullptr;
             if (selected_property && show_reference_structures) {
                 // Each representation, once per structure shown: what its filter picks within that structure, where the
                 // structure aligns with the reference (a rigid transform)
-                const bool has_backbone = state->mold.sys.protein_backbone.range.count > 0;
-                md_array(md_gl_draw_op_t) draw_ops = nullptr;
-                md_array(md_gl_draw_op_t) glyph_ops = nullptr;
                 CartoonGlyphs& glyphs = state->mold.cartoon_glyphs;
                 for (size_t i = 0; i < md_array_size(reps); ++i) {
                     const DensityVolumeRep& r = reps[i];
-                    if (!r.rep.enabled || !r.rep.type_is_valid || r.dirty || !r.rep.md_rep.id) continue;
-                    if (r.rep.glyphs_shown && md_array_size(r.glyph_subsets) > 0) {
-                        // Derived from the positions of the atoms when a cartoon of the main view has not
-                        if (!glyphs.positions_valid) cartoon_glyphs_update_positions(&glyphs, state->mold.state);
-                        md_array(md_gl_draw_op_t) ops = nullptr;
-                        representation_glyph_draw_ops(&ops, *state, r.rep, temp_arena);
-                        const size_t n = MD_MIN(md_array_size(r.glyph_subsets), md_array_size(structure_mats));
-                        for (size_t k = 0; k < md_array_size(ops); ++k) {
-                            for (size_t j = 0; j < n; ++j) {
-                                if (!r.glyph_subsets[j].id) continue;
-                                md_gl_draw_op_t op = ops[k];
-                                op.rep = (j > 0 && r.members_glyphs.id) ? r.members_glyphs : r.rep.glyph_rep;
-                                op.subset = r.glyph_subsets[j];
-                                op.copies.transforms = &structure_mats[j].elem[0][0];
-                                op.copies.count = 1;
-                                md_array_push(glyph_ops, op, temp_arena);
-                            }
-                        }
-                    }
-                    if ((r.rep.type == RepresentationType::Ribbons || r.rep.type == RepresentationType::Cartoon) && !has_backbone) continue;
-                    const md_gl_draw_op_t base = representation_draw_op(r.rep);
+                    if (!r.rep.enabled || !r.rep.type_is_valid || r.dirty) continue;
+                    // Derived from the positions of the atoms when a cartoon of the main view has not
+                    if (r.rep.glyphs_shown && !glyphs.positions_valid) cartoon_glyphs_update_positions(&glyphs, state->mold.state, nullptr);
+
                     const size_t n = MD_MIN(md_array_size(r.subsets), md_array_size(structure_mats));
                     for (size_t j = 0; j < n; ++j) {
-                        if (!r.subsets[j].id) continue;
-                        md_gl_draw_op_t op = base;
-                        op.rep = (j > 0 && r.members.id) ? r.members : r.rep.md_rep;
-                        op.subset = r.subsets[j];
-                        op.copies.transforms = &structure_mats[j].elem[0][0];
-                        op.copies.count = 1;
-                        md_array_push(draw_ops, op, temp_arena);
+                        Representation rep = r.rep;
+                        if (j > 0 && r.built_fade > 0.0f && r.members.count) {
+                            rep.gl_color    = r.members;
+                            rep.glyph_color = r.members_glyphs;
+                        }
+                        const RepresentationPlace place = {
+                            .copies = { .transforms = &structure_mats[j].elem[0][0], .count = 1 },
+                            .subset = &r.subsets[j],
+                            .glyph_subset = j < md_array_size(r.glyph_subsets) ? &r.glyph_subsets[j] : nullptr,
+                        };
+                        representation_batches(&batches, state, rep, place, temp_arena);
                     }
                 }
-
-                md_gl_draw_args_t draw_args = {
-                    .shaders = state->gl.shaders,
-                    .draw_operations = {
-                        .count = md_array_size(draw_ops),
-                        .ops = draw_ops
-                    },
-                    .view_transform = {
-                        .view_matrix = &world_to_view.elem[0][0],
-                        .proj_matrix = &view_to_clip.elem[0][0],
-                    },
-                    .picking_offset = gl_picking_offset(*state),
-                };
-                if (md_array_size(draw_ops) > 0) {
-                    md_gl_draw(&draw_args);
-                }
-                // The glyphs, picked as those of the main view are
-                if (md_array_size(glyph_ops) > 0) {
-                    draw_args.draw_operations = { .count = md_array_size(glyph_ops), .ops = glyph_ops };
-                    draw_args.picking_offset = gl_picking_offset_glyphs(*state);
-                    md_gl_draw(&draw_args);
-                }
-
-                glDrawBuffer(GL_COLOR_ATTACHMENT_TRANSPARENCY);
             }
+
+            md_gl_gbuffer_begin(&gbuf);
+            const md_gl_frame_t frame = {
+                .camera      = { .view = &world_to_view.elem[0][0], .proj = &view_to_clip.elem[0][0] },
+                .saturation  = state->selection.color.saturation,
+                .batches     = batches,
+                .batch_count = md_array_size(batches),
+            };
+            md_gl_draw(&frame);
 
             bool iso_written = false;
             if (show_density_volume) {
                 if (dvr.enabled) {
                     volume::DvrRenderDesc vol_desc = {
                         .render_target = {
-                            .depth  = gbuf.tex.depth,
-                            .color  = gbuf.tex.transparency,
-                            .width  = gbuf.width,
-                            .height = gbuf.height,
+                            .depth  = gbuf.depth,
+                            .color  = gbuf.overlay,
+                            .width  = (uint32_t)gbuf.width,
+                            .height = (uint32_t)gbuf.height,
                         },
                         .texture = {
                             .density_volume = volume_texture.id,
@@ -1773,10 +1713,10 @@ struct DensityVolume : viamd::EventHandler {
                 } else if (iso.enabled) {
                     volume::IsoRenderDesc vol_desc = {
                         .render_target = {
-                            .depth  = gbuf.tex.depth,
-                            .color  = gbuf.tex.transparency_hdr,
-                            .width  = gbuf.width,
-                            .height = gbuf.height,
+                            .depth  = gbuf.depth,
+                            .color  = panels.surfaces[0],
+                            .width  = (uint32_t)gbuf.width,
+                            .height = (uint32_t)gbuf.height,
                             .clear_color = true,
                         },
                         .texture = {
@@ -1801,102 +1741,32 @@ struct DensityVolume : viamd::EventHandler {
                         .shading = {
                             .roughness = 0.3f,
                             .ior = 1.5f,
-                            .mode = state->visuals.shading.mode,
-                            .ambient = state->visuals.shading.ambient,
-                            .specular = state->visuals.shading.specular,
-                            .colors = state->visuals.shading.colors,
-                            .light = state->visuals.shading.light,
-                            .environment = state->visuals.shading.environment,
+                            .look = visuals_shading(*state),
                         },
                     };
                     iso_written = volume::render_isosurfaces(vol_desc);
                 }
             }
 
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gbuf.fbo);
-            glDrawBuffer(GL_COLOR_ATTACHMENT_TRANSPARENCY);
-            glViewport(0, 0, gbuf.width, gbuf.height);
-            glScissor(0, 0, gbuf.width, gbuf.height);
-
             if (show_bounding_box && selected_property) {
+                // Over the volume, behind the structures. The box of the volume last: it is the one seen where nothing is clipped
+                md_gl_list_t boxes = { .alloc = temp_arena };
+                md_gl_list_box(&boxes, clip_volume.min, clip_volume.max, &model_mat, convert_color(clip_volume_color));
+                md_gl_list_box(&boxes, {0,0,0}, {1,1,1}, &model_mat, convert_color(bounding_box_color));
+
+                md_array(md_gl_batch_t) box_batches = nullptr;
+                md_gl_list_batches(&box_batches, &boxes, temp_arena);
+                md_gl_frame_t box_frame = frame;
+                box_frame.batches     = box_batches;
+                box_frame.batch_count = md_array_size(box_batches);
+
+                md_gl_gbuffer_bind_overlay(&gbuf);
                 glEnable(GL_DEPTH_TEST);
-                glDepthMask(GL_TRUE);
-                glEnable(GL_BLEND);
-                // Into the transparency buffer, which holds premultiplied colour
-                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-				immediate::Queue* queue = immediate::queue_create("Density Volume Bounds");
-
-                immediate::set_model(queue, model_mat);
-
-                uint32_t box_color = convert_color(bounding_box_color);
-                uint32_t clip_color = convert_color(clip_volume_color);
-                immediate::box_wireframe(queue, {0,0,0}, {1,1,1}, box_color);
-                immediate::box_wireframe(queue, clip_volume.min, clip_volume.max, clip_color);
-
-                immediate::RenderParams params = {};
-                params.view = world_to_view;
-                params.proj = view_to_clip;
-                immediate::render(queue, params);
-
-				immediate::queue_destroy(queue);
-
-                glDisable(GL_BLEND);
+                md_gl_draw(&box_frame);
+                md_gl_list_free(&boxes);
             }
 
-            PUSH_GPU_SECTION("Postprocessing")
-            postprocess_pipeline::Settings postprocess_settings = {};
-            postprocess_pipeline::Inputs postprocess_inputs = {};
-
-            postprocess_settings.background_color = state->visuals.background.color;
-            postprocess_settings.shading.mode = state->visuals.shading.mode;
-            postprocess_settings.shading.ambient = state->visuals.shading.ambient;
-            postprocess_settings.shading.specular = state->visuals.shading.specular;
-            postprocess_settings.shading.colors = state->visuals.shading.colors;
-            postprocess_settings.shading.light = state->visuals.shading.light;
-            postprocess_settings.shading.environment = state->visuals.shading.environment;
-            postprocess_settings.tonemap.enabled = state->visuals.tonemapping.enabled;
-            postprocess_settings.tonemap.mode = state->visuals.tonemapping.tonemapper;
-            postprocess_settings.tonemap.exposure = state->visuals.tonemapping.exposure;
-            postprocess_settings.tonemap.gamma = state->visuals.tonemapping.gamma;
-            postprocess_settings.shadows.enabled = false;
-            postprocess_settings.ssao.enabled = false;
-            postprocess_settings.dof.enabled = false;
-            postprocess_settings.fxaa.enabled = true;
-            postprocess_settings.taa.enabled = false;
-            postprocess_settings.sharpen.enabled = false;
-
-            postprocess_inputs.depth = gbuf.tex.depth;
-            postprocess_inputs.color = gbuf.tex.color;
-            postprocess_inputs.normal = gbuf.tex.normal;
-            postprocess_inputs.velocity = gbuf.tex.velocity;
-            postprocess_inputs.transparency = gbuf.tex.transparency;
-            postprocess_inputs.transparency_hdr = iso_written ? gbuf.tex.transparency_hdr : 0;
-
-            ViewParam view_param = {
-                .matrix = {
-                    .curr = {
-                        .view = world_to_view,
-                        .proj = view_to_clip,
-                        .norm = world_to_view,
-                    },
-                    .inv = {
-                        .proj = clip_to_view,
-                    }
-                },
-                .clip_planes = {
-                    .near = camera.near_plane,
-                    .far = camera.far_plane,
-                },
-                .resolution = {canvas_sz.x, canvas_sz.y},
-                .fov_y = camera.fov_y,
-            };
-
-            postprocess_pipeline::execute(postprocess_inputs, postprocess_settings, view_param);
-            POP_GPU_SECTION()
-
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glDrawBuffer(GL_BACK);
+            view_panels_finish(&panels, *state, 0, iso_written, visuals_post_settings(*state), world_to_view, view_to_clip);
 
             POP_GPU_SECTION();
         }
@@ -1941,7 +1811,9 @@ struct DensityVolume : viamd::EventHandler {
                 deserialize_end();
                 break;
             case viamd::EventType_ViamdShutdown: {
-                // Cleanup component. The GPU side goes with md_gl.
+                // Cleanup component
+                release_all_rep_resources();
+                view_panels_free(&panels);
                 clear_structures();
                 compare_clear();
                 md_arena_allocator_destroy(arena);

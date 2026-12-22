@@ -47,19 +47,18 @@ struct md_allocator_i;
 //              A nucleotide without a residue (its backbone found from the bonds alone, as for an XYZ file) has its
 //              rings found from its C1': the sugar, and the base ring with the glycosidic N with those fused to it.
 //
-// The points (the centres of the spheres, the control points of the tubes, the ends of the capsules) are the particles
-// of a molecule of their own (md_gl_mol_create_particles). Each is a weighted sum of the atoms it stands for, most of
-// them the mean, derived on the GPU from the positions of the atoms of the system (md_gl_mol_set_derived,
-// md_gl_mol_compute_derived), each atom in its periodic image nearest to the first head atom of its lipid, so a lipid
-// stays whole across the periodic boundary. The spheres are drawn as such (MD_GL_REP_SPACE_FILL, a control point of a
-// tube or a corner of a slab has no sphere: a radius of 0), the tubes as the splines of md_gl through the control
-// points with a stadium profile, round or flat (md_gl_mol_set_tubes, MD_GL_REP_TUBES) and the slabs raycast through
-// their corners (md_gl_mol_set_slabs, MD_GL_REP_SLABS). A point stands for a residue (if it has one), which is what
+// The points (the centres of the spheres, the control points of the tubes, the corners of the slabs) are points of their
+// own to md_gl. Each is a weighted sum of the atoms it stands for, most of them the mean, placed from the positions of the
+// atoms of the system, each atom in its periodic image nearest to the first head atom of its lipid, so a lipid
+// stays whole across the periodic boundary. The spheres are drawn as such (MD_GL_SPHERES, a control point of a
+// tube or a corner of a slab has no sphere: a radius of 0), the tubes as splines through the control
+// points with a stadium profile, round or flat (MD_GL_SPLINES of MD_GL_PROFILE_TUBE) and the slabs raycast through
+// their corners (MD_GL_SLABS). A point stands for a residue (if it has one), which is what
 // picking it resolves to, takes its colour from one of its atoms, and is shown when any of its atoms is shown. A part of
 // a tube is that of its control point, a slab that of its first corner.
 
 // The radii of the cartoon of a nucleic acid, Å, by default (Representation): of the band of its backbone, which its
-// tubes are made with (a representation scales them to its own, md_gl_draw_op_t args.tubes.band_scale), and of the rims
+// tubes are made with (a representation scales them to its own, CartoonGlyphStyle), and of the rims
 // of its slabs and the stick from each sugar to its base
 static constexpr float CARTOON_NUCLEIC_BAND_RADIUS = 0.25f;
 static constexpr float CARTOON_NUCLEIC_RING_RADIUS = 0.2f;
@@ -83,7 +82,11 @@ enum CartoonGlyphVariant : uint8_t {
 };
 
 struct CartoonGlyphs {
-    md_gl_mol_t gl_mol = {};
+    // What is drawn (cartoon_glyphs_upload): the points where the atoms are now (positions_valid), and what goes through them
+    md_gl_points_t points = {};
+    md_gl_spline_t tubes = {};
+    md_gl_index_t  slabs = {};
+
     uint32_t num_points = 0;
     uint32_t num_spheres = 0;       // Points with a sphere (radius > 0): the heads of lipids. A nucleic acid has none
     uint32_t num_tubes = 0;
@@ -126,31 +129,42 @@ struct CartoonGlyphs {
 };
 
 // The glyphs of the lipids and nucleic acid backbones of the system, none when it has neither (cartoon_glyphs_valid).
-// Their points are derived from the atoms of gl_mol, the molecule of the system, which must outlive them.
-void cartoon_glyphs_init(CartoonGlyphs* glyphs, const md_system_t& sys, md_gl_mol_t gl_mol, md_allocator_i* alloc);
+void cartoon_glyphs_init(CartoonGlyphs* glyphs, const md_system_t& sys, md_allocator_i* alloc);
+// The buffers they are drawn from, once they are made and before anything below which sets what is in them
+void cartoon_glyphs_upload(CartoonGlyphs* glyphs);
 void cartoon_glyphs_free(CartoonGlyphs* glyphs);
 
 static inline bool cartoon_glyphs_valid(const CartoonGlyphs& glyphs) {
-    return glyphs.num_points > 0 && glyphs.gl_mol.id != 0;
+    return glyphs.num_points > 0;
 }
 
-// Places the points from the positions and velocities of the atoms on the GPU (those of the molecule of the system, set
-// from the state first), on the GPU. The positions of the state on the CPU only place the tubes for their culling.
-void cartoon_glyphs_update_positions(CartoonGlyphs* glyphs, const md_system_state_t& state);
+// Places the points where the atoms of the state are. They move from where they were (pbc_ext, as of md_gl_points_set_xyz), or are at
+// rest there (NULL).
+void cartoon_glyphs_update_positions(CartoonGlyphs* glyphs, const md_system_state_t& state, const float pbc_ext[3]);
 
-// The flags of the points (highlighted, selected, visible, see AtomBit_): those of any of their atoms
-void cartoon_glyphs_update_flags(const CartoonGlyphs& glyphs, const uint8_t* atom_flags, size_t num_atoms);
-
-// A representation of the glyphs for a representation of the system. Destroy with md_gl_rep_destroy.
-md_gl_rep_t cartoon_glyphs_rep_create(const CartoonGlyphs& glyphs);
+// The flags of the points (MD_GL_FLAG_*): those of any of their atoms
+void cartoon_glyphs_update_flags(CartoonGlyphs* glyphs, const uint8_t* atom_flags, size_t num_atoms);
 
 // The colours of the points from those of the atoms of a representation (an alpha of 0 hides an atom), and whether the
 // heads which split are two spheres or one. Whether any point is shown.
-bool cartoon_glyphs_rep_set_colors(const CartoonGlyphs& glyphs, md_gl_rep_t rep, const uint32_t* atom_colors, size_t num_atoms, bool two_head_spheres);
+bool cartoon_glyphs_colors(md_gl_buffer_t* point_colors, const CartoonGlyphs& glyphs, const uint32_t* atom_colors, size_t num_atoms, bool two_head_spheres);
+
+// How a representation shows them
+struct CartoonGlyphStyle {
+    md_gl_buffer_t color = {};      // cartoon_glyphs_colors
+    float scale = 1.0f;             // of the spheres and the tubes
+    float band_scale = 1.0f;        // of the bands of the nucleic acids on top, 1 for CARTOON_NUCLEIC_BAND_RADIUS
+    float slab_radius = CARTOON_NUCLEIC_RING_RADIUS;
+    float max_length = 0.0f;        // a slab with an edge as long as this is not drawn, 0: any
+};
+
+// Their batches, picking from pick on (cartoon_glyphs_picked_point). subset: only what is of these of their points, NULL for all. None
+// while the points are not where the atoms are.
+void cartoon_glyphs_batches(md_array(md_gl_batch_t)* batches, CartoonGlyphs* glyphs, const CartoonGlyphStyle& style, const md_gl_copies_t& copies,
+                            const md_gl_subset_t* subset, uint32_t pick, md_allocator_i* alloc);
 
 // Picking: the spheres write the index of a point, the tubes num_points + the index of their control
-// point, the slabs num_points + num_tube_points + their index (md_gl_picking_offset_t: atom_base at the beginning of the
-// range, backbone_base num_points after it, ring_base num_tube_points after that)
+// point, the slabs num_points + num_tube_points + their index
 static inline uint32_t cartoon_glyphs_picking_count(const CartoonGlyphs& glyphs) {
     return glyphs.num_points + glyphs.num_tube_points + glyphs.num_slabs;
 }

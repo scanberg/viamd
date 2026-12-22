@@ -43,8 +43,6 @@
 #include <gfx/gl_utils.h>
 #include <gfx/camera.h>
 #include <gfx/camera_utils.h>
-#include <gfx/immediate_draw_utils.h>
-#include <gfx/postprocessing_utils.h>
 #include <gfx/volumerender_utils.h>
 #include <gfx/isomesh_utils.h>
 #include <iso_meshes.h>
@@ -148,98 +146,38 @@ static md_allocator_i* persistent_alloc = 0;
 static isomesh::Target iso_mesh_target;
 static bool iso_mesh_converged = true;
 
-constexpr md_str_t shader_output_snippet = MD_STR_LIT(R"(
-layout(location = 0) out vec4 out_color;
-layout(location = 1) out vec4 out_normal;
-layout(location = 2) out vec4 out_velocity;
-layout(location = 3) out vec4 out_atom_index;
-
-vec2 encode_normal (vec3 n) {
-   float p = sqrt(n.z * 8 + 8);
-   return n.xy / p + 0.5;
+// Made, or made again
+static void init_shaders(ApplicationState* state) {
+    md_gl_post_destroy(state->gl.post);
+    state->gl.post = md_gl_post_create();
 }
 
-vec4 encode_index(uint index) {
-    return vec4(
-        (index & 0x000000FFU) >> 0U,
-        (index & 0x0000FF00U) >> 8U,
-        (index & 0x00FF0000U) >> 16U,
-        (index & 0xFF000000U) >> 24U) / 255.0;
+// The image the scene is made into and kept in, of the size of the view
+static void image_free(ApplicationState* state) {
+    if (state->image.fbo) glDeleteFramebuffers(1, &state->image.fbo);
+    if (state->image.tex) glDeleteTextures(1, &state->image.tex);
+    state->image = {};
+    state->render.image_valid = false;
 }
 
-vec2 compute_ss_vel(vec3 view_coord, vec3 view_vel) {
-    vec3 prev_view_coord = view_coord - view_vel;
-    vec4 prev_clip_coord = u_curr_view_to_prev_clip * vec4(prev_view_coord, 1);
-
-    vec4 clip_coord = u_view_to_clip * vec4(view_coord, 1);
-    vec2 curr_ndc = clip_coord.xy / clip_coord.w;
-    vec2 prev_ndc = prev_clip_coord.xy / prev_clip_coord.w;
-    vec2 ss_vel = (curr_ndc - prev_ndc) * 0.5 + (u_jitter_uv.xy - u_jitter_uv.zw);
-    return ss_vel;
+static void image_resize(ApplicationState* state, int width, int height) {
+    if (state->image.width == width && state->image.height == height) return;
+    image_free(state);
+    glGenTextures(1, &state->image.tex);
+    glBindTexture(GL_TEXTURE_2D, state->image.tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, width, height, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &state->image.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, state->image.tex, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    state->image.width  = width;
+    state->image.height = height;
 }
-
-void write_fragment(vec3 view_coord, vec3 view_vel, vec3 view_normal, vec4 color, uint atom_index, uint atom_flags) {
-   // Not selected while something is (AtomBit_Dimmed): less of its colour
-   if ((atom_flags & 16u) != 0u) {
-       color.rgb = mix(vec3(dot(color.rgb, vec3(0.2126, 0.7152, 0.0722))), color.rgb, DIMMED_SATURATION);
-   }
-   out_color  = color;
-   out_normal = vec4(encode_normal(view_normal), 0, 0);
-   out_velocity = vec4(compute_ss_vel(view_coord, view_vel), 0, 0);
-   out_atom_index = encode_index(atom_index);
-}
-)");
-
-// The G-buffer's snippet as the shaders are made of it: with the saturation of the dimmed atoms in it
-static_assert(AtomBit_Dimmed == 16u, "The G-buffer's snippet tests the flags by this bit");
-static md_str_t output_snippet(const ApplicationState& state) {
-    return md_alloc_printf(persistent_alloc, "#define DIMMED_SATURATION %.3f\n%.*s", MD_CLAMP(state.selection.color.saturation, 0.0f, 1.0f), MD_STR_ARG(shader_output_snippet));
-}
-
-// The marks of the selection and the highlight (the mark pass, draw_representations_marks): of the selected, 1 in r
-// where the fragment is in view and 1 in g where it is there at all, in view or behind the scene; of the highlighted
-// the same in b and a; and in the second target, of the highlighted, the group they are in (AtomBit_GroupMask) + 1,
-// 8 more where in view, so that the group in view wins. Blended by max. In view is within a tolerance of the depth of
-// the scene (the G-buffer's, md_user_texture_0): that is of the render scale and jittered, the marks are neither, so
-// the depth sampled is up to about a pixel of the scene off, which on a surface at an angle to the view is a step in
-// depth: about two pixels' worth of its slope.
-static_assert(AtomBit_Highlighted == 1u && AtomBit_Selected == 2u && AtomBit_GroupShift == 5 && HIGHLIGHT_GROUP_COLORS == 8,
-              "The marks snippet tests the flags by these bits");
-constexpr md_str_t shader_output_snippet_marks = MD_STR_LIT(R"(
-layout(location = 0) out vec4 out_marks;
-layout(location = 1) out vec4 out_group;
-uniform sampler2D md_user_texture_0;
-
-void write_fragment(vec3 view_coord, vec3 view_vel, vec3 view_normal, vec4 color, uint atom_index, uint atom_flags) {
-    vec4  clip  = u_view_to_clip * vec4(view_coord, 1.0);
-    vec2  uv    = clip.xy / clip.w * 0.5 + 0.5;
-    ivec2 size  = textureSize(md_user_texture_0, 0);
-    ivec2 texel = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
-    float depth = texelFetch(md_user_texture_0, texel, 0).r;
-    vec4  scene = u_clip_to_view * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
-    float scene_z = -scene.z / scene.w;
-    float z = -view_coord.z;
-
-    // The size of a pixel of the scene where the fragment is, and the slope of its surface to the view
-#if ORTHO
-    float pixel  = 2.0 / (u_view_to_clip[1][1] * float(size.y));
-    float facing = abs(view_normal.z);
-#else
-    float pixel  = 2.0 * z / (u_view_to_clip[1][1] * float(size.y));
-    float facing = abs(dot(view_normal, normalize(view_coord)));
-#endif
-    float slope = sqrt(max(1.0 - facing * facing, 0.0)) / max(facing, 0.125);
-    float tolerance = 2.0 * pixel * slope + 2e-3 * z;
-
-    bool in_view = z <= scene_z + tolerance;
-    vec2 mark = vec2(in_view ? 1.0 : 0.0, 1.0);
-    bool highlighted = (atom_flags & 1u) != 0u;
-    out_marks = vec4((atom_flags & 2u) != 0u ? mark : vec2(0.0), highlighted ? mark : vec2(0.0));
-    uint group = 1u + ((atom_flags >> 5u) & 7u) + (in_view ? 8u : 0u);
-    out_group = vec4(highlighted ? float(group) / 255.0 : 0.0, 0.0, 0.0, 0.0);
-}
-)");
-
 
 // What Evaluate would do with the script as it is in the editor (script::plan): how each of its properties
 // stands against what is evaluated, and so how what is shown stands against what the script now says
@@ -423,8 +361,8 @@ static int jitter_samples_index(int n) {
 // JITTER_SEQUENCE_MAX
 static uint32_t jitter_count(const ApplicationState* state) {
     const uint32_t base = (uint32_t)jitter_samples_options[jitter_samples_index(state->visuals.temporal_aa.jitter_samples)];
-    const float sx = (float)state->gbuffer.width  / (float)MD_MAX(state->gbuffer.out_width, 1U);
-    const float sy = (float)state->gbuffer.height / (float)MD_MAX(state->gbuffer.out_height, 1U);
+    const float sx = (float)state->gbuffer.width  / (float)MD_MAX(state->image.width, 1);
+    const float sy = (float)state->gbuffer.height / (float)MD_MAX(state->image.height, 1);
     const float n  = (float)base / MD_MAX(sx * sy, 1.0e-3f);
     uint32_t count = base;
     while ((float)count < n && count < JITTER_SEQUENCE_MAX) count *= 2;
@@ -443,7 +381,7 @@ static inline bool taa_active(const ApplicationState* state) {
 }
 
 // The frames the shadows and the ambient occlusion take to settle when they are filtered over time: their histories,
-// twice through their sample patterns (shaders/ssao/ssao_temporal.frag)
+// twice through their sample patterns (visibility_temporal.frag of mdlib)
 static constexpr uint32_t OCCLUSION_SETTLE_FRAMES = 32;
 
 static inline bool occlusion_temporal_active(const ApplicationState* state) {
@@ -494,72 +432,21 @@ static ViewPixels view_pixels(const ApplicationState* state) {
 
 static void render(ApplicationState* state);
 
-// The geometry pass by the kind of what it draws: a profiler section each (gfx/profiler.h), around one md_gl_draw of
-// all the ops of that kind. The cartoon, the ribbons and the tubes include the evaluation of their spline, which
-// md_gl_draw does for each call that draws one.
-enum GeometryStage {
-    GeometryStage_SpaceFill,
-    GeometryStage_Licorice,
-    GeometryStage_BallAndStick,
-    GeometryStage_Ribbons,
-    GeometryStage_Cartoon,
-    GeometryStage_GlyphSpheres,     // Of the cartoon of lipids and nucleic acids: heads
-    GeometryStage_GlyphTubes,       // Tails, sterol skeletons, nucleic backbones
-    GeometryStage_GlyphSlabs,       // Sugars, bases, the sticks between them
-    GeometryStage_Other,
-    GeometryStage_Count
-};
-
-static const char* geometry_stage_name[GeometryStage_Count] = {
-    "Space fill", "Licorice", "Ball and stick", "Ribbons", "Cartoon", "Heads", "Tubes", "Slabs", "Other",
-};
-
-static GeometryStage geometry_stage(md_gl_rep_type_t type, bool glyphs) {
-    if (glyphs) {
-        switch (type) {
-        case MD_GL_REP_SPACE_FILL: return GeometryStage_GlyphSpheres;
-        case MD_GL_REP_TUBES:      return GeometryStage_GlyphTubes;
-        case MD_GL_REP_SLABS:      return GeometryStage_GlyphSlabs;
-        default:                   return GeometryStage_Other;
-        }
-    }
-    switch (type) {
-    case MD_GL_REP_SPACE_FILL:     return GeometryStage_SpaceFill;
-    case MD_GL_REP_LICORICE:       return GeometryStage_Licorice;
-    case MD_GL_REP_BALL_AND_STICK: return GeometryStage_BallAndStick;
-    case MD_GL_REP_RIBBONS:        return GeometryStage_Ribbons;
-    case MD_GL_REP_CARTOON:        return GeometryStage_Cartoon;
-    default:                       return GeometryStage_Other;
-    }
-}
-
-// Draws ops a kind at a time, in the order the kinds first appear, each a profiler section
-static void draw_ops_timed(md_gl_draw_args_t args, const md_gl_draw_op_t* ops, size_t count, bool glyphs, md_allocator_i* alloc) {
-    bool done[16] = {};
-    md_array(md_gl_draw_op_t) group = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t type = (uint32_t)ops[i].type;
-        if (type < MD_COUNTOF(done) && done[type]) continue;
-        md_array_shrink(group, 0);
-        for (size_t k = i; k < count; ++k) {
-            if (ops[k].type == ops[i].type) md_array_push(group, ops[k], alloc);
-        }
-        if (type < MD_COUNTOF(done)) done[type] = true;
-        args.draw_operations = { .count = (uint32_t)md_array_size(group), .ops = group };
-        PUSH_GPU_SECTION(geometry_stage_name[geometry_stage(ops[i].type, glyphs)]);
-        md_gl_draw(&args);
-        POP_GPU_SECTION();
-    }
-}
-
 static void draw_representations_opaque(ApplicationState* state);
 static float isoline_px_per_point(const ApplicationState* state);
-// The marks of the selected and highlighted atoms into the marks target (gbuffer_marks_begin), unjittered
+// The marks of the selected and highlighted atoms into the marks target (md_gl_marks_begin), unjittered
 static void draw_representations_marks(ApplicationState* state);
-static void draw_glyph_marks(ApplicationState* state);
 static uint64_t opaque_scene_hash(const ApplicationState* state);
-// Returns true if anything was drawn into gbuffer.tex.transparency_hdr this frame
-static bool draw_representations_transparent(ApplicationState* state);
+// The isosurfaces drawn as meshes, of every representation that has it so (es_mesh_mode), for the frame
+struct IsoMeshSurfaces {
+    md_array(isomesh::Surface) opaque = 0;
+    md_array(isomesh::Surface) translucent = 0;
+    uint64_t colors_hash = 0;   // of what they are coloured by, which they do not show themselves
+};
+static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
+static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
+// Returns true if anything was drawn into the radiance of the G-buffer this frame
+static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
 
 static void draw_load_dataset_window(ApplicationState* state);
 static void draw_main_menu(ApplicationState* state);
@@ -664,14 +551,14 @@ static void apply_visual_settings(void* user_data) {
     const decltype(state->visuals) factory = {};
     auto& v    = state->visuals;
     auto& look = state->settings.look;
-    if (!(0 <= (int)v.ssao.mode && (int)v.ssao.mode < postprocess_pipeline::SsaoMode_Count)) v.ssao.mode = factory.ssao.mode;
+    if (!(0 <= (int)v.ssao.mode && (int)v.ssao.mode < MD_GL_AO_COUNT)) v.ssao.mode = factory.ssao.mode;
     if (!(0 <= (int)v.anti_aliasing.mode && (int)v.anti_aliasing.mode < (int)AntiAliasingMode::Count)) v.anti_aliasing.mode = factory.anti_aliasing.mode;
     v.temporal_aa.jitter_samples = jitter_samples_options[jitter_samples_index(v.temporal_aa.jitter_samples)];
     state->settings.render_scale = MD_CLAMP(state->settings.render_scale, RENDER_SCALE_MIN, 1.0f);
     v.shadows.softness = MD_CLAMP(v.shadows.softness, SHADOW_SOFTNESS_MIN, SHADOW_SOFTNESS_MAX);
-    if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < postprocess_pipeline::ShadingMode_Count)) look.shading.mode = factory.shading.mode;
-    if (!(0 <= (int)look.shading.colors && (int)look.shading.colors < postprocess_pipeline::ColorSpace_Count)) look.shading.colors = factory.shading.colors;
-    if (!(0 <= (int)look.tonemapping.tonemapper && (int)look.tonemapping.tonemapper < postprocess_pipeline::Tonemapper_Count)) look.tonemapping.tonemapper = factory.tonemapping.tonemapper;
+    if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < MD_GL_SHADING_COUNT)) look.shading.mode = factory.shading.mode;
+    if (!(0 <= (int)look.shading.colors && (int)look.shading.colors < MD_GL_COLORS_COUNT)) look.shading.colors = factory.shading.colors;
+    if (!(0 <= (int)look.tonemapping.tonemapper && (int)look.tonemapping.tonemapper < MD_GL_CURVE_COUNT)) look.tonemapping.tonemapper = factory.tonemapping.tonemapper;
     visual_look_restore(state);
 }
 
@@ -887,7 +774,9 @@ int main(int argc, char** argv) {
     };
 
     VIAMD_LOG_DEBUG("Initializing framebuffer...");
-    gbuffer_init(&state.gbuffer, state.app.framebuffer.width, state.app.framebuffer.height);
+    md_gl_gbuffer_resize(&state.gbuffer, MD_MAX(state.app.framebuffer.width, 1), MD_MAX(state.app.framebuffer.height, 1));
+    md_gl_marks_resize(&state.marks, state.gbuffer.width, state.gbuffer.height);
+    image_resize(&state, state.gbuffer.width, state.gbuffer.height);
     picking_surface_init(&state.picking_surface, interaction_surface_main);
 
     for (int i = 0; i < (int)MD_COUNTOF(state.view.jitter.sequence); ++i) {
@@ -898,14 +787,13 @@ int main(int argc, char** argv) {
 
 
     // Init subsystems
-    VIAMD_LOG_DEBUG("Initializing immediate draw...");
-    immediate::initialize();
-    state.gfx.world   = immediate::queue_create("world");
-	state.gfx.overlay = immediate::queue_create("overlay");
+    VIAMD_LOG_DEBUG("Initializing rendering...");
+    md_gl_initialize();
+    md_gl_set_profiler(profiler::push, profiler::pop);
+    init_shaders(&state);
+    state.gfx.world.alloc   = persistent_alloc;
+    state.gfx.overlay.alloc = persistent_alloc;
 
-    VIAMD_LOG_DEBUG("Initializing post processing...");
-
-    postprocess_pipeline::initialize(state.gbuffer.width, state.gbuffer.height, state.gbuffer.out_width, state.gbuffer.out_height);
     VIAMD_LOG_DEBUG("Initializing volume...");
     volume::initialize();
     isomesh::initialize();
@@ -916,10 +804,6 @@ int main(int argc, char** argv) {
     int num_threads = VIAMD_NUM_WORKER_THREADS == 0 ? sys_info.num_physical_cores : VIAMD_NUM_WORKER_THREADS;
 	num_threads = MD_CLAMP(num_threads, 2, sys_info.num_physical_cores);
     task_system::initialize((uint32_t)num_threads);
-
-    md_gl_initialize();
-    state.gl.shaders                = md_gl_shaders_create(output_snippet(state));
-    state.gl.shaders_marks          = md_gl_shaders_create(shader_output_snippet_marks);
 
     // Which of these are open is part of a workspace; the components register their own on initialize
     workspace_register_window("Timelines",       &state.timeline.show_window);
@@ -1074,8 +958,8 @@ int main(int argc, char** argv) {
                 .picking_surface = &state.picking_surface,
                 .picking_handler = state.picking_handler,
                 .fbo = state.gbuffer.fbo,
-                .width = state.gbuffer.width,
-                .height = state.gbuffer.height,
+                .width = (uint32_t)state.gbuffer.width,
+                .height = (uint32_t)state.gbuffer.height,
                 .clip_to_world = clip_to_world,
                 .pixel_scale = (float)state.gbuffer.width / (float)MD_MAX(view_pixels(&state).width, 1u),
             };
@@ -1196,13 +1080,9 @@ int main(int argc, char** argv) {
 
             if (ImGui::IsKeyPressed(KEY_RECOMPILE_SHADERS)) {
                 VIAMD_LOG_INFO("Recompiling shaders and re-initializing volume");
-                postprocess_pipeline::initialize(state.gbuffer.width, state.gbuffer.height, state.gbuffer.out_width, state.gbuffer.out_height);
+                init_shaders(&state);
                 volume::initialize();
                 isomesh::initialize();
-                md_gl_shaders_destroy(state.gl.shaders);
-                md_gl_shaders_destroy(state.gl.shaders_marks);
-                state.gl.shaders = md_gl_shaders_create(output_snippet(state));
-                state.gl.shaders_marks = md_gl_shaders_create(shader_output_snippet_marks);
                 render_invalidate(&state);
             }
 
@@ -1673,10 +1553,9 @@ int main(int argc, char** argv) {
         // The size of each bitfield to represent the mask would be 12.5 MB
         // Given a throughput of 10GB/s results in a time of 1.25 ms per bitfield.
 
-        uint64_t v_hash = state.representation.visibility_mask_hash;
         uint64_t h_hash = md_bitset_hash64(md_bitmask_view(&state.selection.highlight_mask), 0);
         uint64_t s_hash = md_bitset_hash64(md_bitmask_view(&state.selection.selection_mask), 0);
-        uint64_t f_hash = md_hash64_combine(v_hash, md_hash64_combine(h_hash, s_hash));
+        uint64_t f_hash = md_hash64_combine(h_hash, s_hash);
         f_hash = md_hash64_combine(f_hash, state.selection.highlight_groups.key);
         state.render.selection_hash = s_hash;
         state.render.highlight_hash = h_hash;
@@ -1766,18 +1645,16 @@ int main(int argc, char** argv) {
     viamd::event_system_broadcast_event(viamd::EventType_ViamdShutdown);
 
     // shutdown subsystems
-    VIAMD_LOG_DEBUG("Shutting down immediate draw...");
-    immediate::queue_destroy(state.gfx.world);
-    immediate::queue_destroy(state.gfx.overlay);
-    immediate::shutdown();
     es_planes_shutdown();
 
-    state.gfx.world = nullptr;
-    state.gfx.overlay = nullptr;
-
+    VIAMD_LOG_DEBUG("Shutting down rendering...");
+    md_gl_list_free(&state.gfx.world);
+    md_gl_list_free(&state.gfx.overlay);
+    md_gl_post_destroy(state.gl.post);
+    md_gl_shutdown();
+    state.gl = {};
+    md_gl_set_profiler(nullptr, nullptr);
     profiler::shutdown();
-    VIAMD_LOG_DEBUG("Shutting down post processing...");
-    postprocess_pipeline::shutdown();
     VIAMD_LOG_DEBUG("Shutting down volume...");
     volume::shutdown();
     isomesh::target_free(&iso_mesh_target);
@@ -1795,7 +1672,9 @@ int main(int argc, char** argv) {
     VIAMD_LOG_DEBUG("Shutting down task system...");
     task_system::shutdown();        // the step jobs left end first: their pieces in flight complete, their memory goes after
 
-    gbuffer_free(&state.gbuffer);
+    md_gl_gbuffer_free(&state.gbuffer);
+    md_gl_marks_free(&state.marks);
+    image_free(&state);
 #if MD_ENABLE_GPU
     if (state.gpu_device) {
         // A queued readback writes into a GL texture and frees its staging memory, so nothing
@@ -1955,7 +1834,7 @@ static void draw_main_menu(ApplicationState* data) {
         }
         */
         if (ImGui::BeginMenu("Visuals")) {
-            const bool basic_shading = data->visuals.shading.mode == postprocess_pipeline::ShadingMode_Basic;
+            const bool basic_shading = data->visuals.shading.mode == MD_GL_SHADING_BASIC;
             const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
 
             // A menu sizes itself to what is in it, and the rows fill what there is: the width is set here
@@ -2090,12 +1969,12 @@ static void draw_main_menu(ApplicationState* data) {
 
             // How the scene is lit, how its colors are read, and what it is shown over
             if (prop::section("Shading")) {
-                const char* modes[postprocess_pipeline::ShadingMode_Count] = {"Physically Based", "Basic"};
+                const char* modes[MD_GL_SHADING_COUNT] = {"Physically Based", "Basic"};
                 int mode = (int)data->visuals.shading.mode;
                 prop::row("mode", "Physically Based: lit as a plastic-like material by a light and its surroundings, then tone mapped.\n"
                                   "Basic: the colors as they are picked where a surface faces the light, darker away from it. No tone mapping.");
                 if (ImGui::Combo("##mode", &mode, modes, IM_ARRAYSIZE(modes))) {
-                    data->visuals.shading.mode = (postprocess_pipeline::ShadingMode)mode;
+                    data->visuals.shading.mode = (md_gl_shading_mode_t)mode;
                 }
                 prop::row("light", "Strength of the directional light, relative to the default (1).\n"
                                    "More makes the shapes stand out more, its shadows deeper, and the scene brighter. 0 leaves the surroundings only.");
@@ -2112,14 +1991,14 @@ static void draw_main_menu(ApplicationState* data) {
                     prop::row("specular", "Strength of the white highlight, 0 for none");
                     ImGui::SliderFloat("##specular", &data->visuals.shading.specular, 0.0f, 1.0f, "%.2f");
                 }
-                const char* color_spaces[postprocess_pipeline::ColorSpace_Count] = {"sRGB", "Linear"};
+                const char* color_spaces[MD_GL_COLORS_COUNT] = {"sRGB", "Linear"};
                 int colors = (int)data->visuals.shading.colors;
                 prop::row("colors", "How the colors of atoms, cartoons and surfaces are read.\n"
                                     "sRGB: as picked and seen; a color in full light shows as its swatch.\n"
                                     "Linear: as the fraction of the light reflected per channel; lighter and paler than the swatch.\n"
                                     "The background always shows as picked.");
                 if (ImGui::Combo("##colors", &colors, color_spaces, IM_ARRAYSIZE(color_spaces))) {
-                    data->visuals.shading.colors = (postprocess_pipeline::ColorSpace)colors;
+                    data->visuals.shading.colors = (md_gl_colors_t)colors;
                 }
                 prop::row("background", "Shown as picked, whatever the shading and tone mapping. It does not light the scene.");
                 prop::color("##background", data->visuals.background.color.elem);
@@ -2155,12 +2034,12 @@ static void draw_main_menu(ApplicationState* data) {
                                                "Quality: screen-space slices with a visibility bitmask, finds creases and cavities more reliably and avoids halos behind small atoms.");
                 machine_dirty |= ImGui::Checkbox("##ssao", &data->visuals.ssao.enabled);
                 if (ao_on) {
-                    const char* modes[postprocess_pipeline::SsaoMode_Count] = {"Performance", "Quality"};
+                    const char* modes[MD_GL_AO_COUNT] = {"Performance", "Quality"};
                     int mode = (int)data->visuals.ssao.mode;
                     ImGui::SameLine(0.0f, gap);
                     ImGui::SetNextItemWidth(-FLT_MIN);
                     if (ImGui::Combo("##ssao_mode", &mode, modes, IM_ARRAYSIZE(modes))) {
-                        data->visuals.ssao.mode = (postprocess_pipeline::SsaoMode)mode;
+                        data->visuals.ssao.mode = (md_gl_ao_mode_t)mode;
                         machine_dirty = true;
                     }
                     prop::row("occlusion strength", "How much the ambient occlusion darkens. The shadows have no such setting: they are as dark as the light is strong.");
@@ -2172,17 +2051,18 @@ static void draw_main_menu(ApplicationState* data) {
                                                  "Off gives a fixed sample pattern instead.");
                     machine_dirty |= ImGui::Checkbox("##occlusion_temporal", &data->visuals.occlusion_temporal);
 
-                    // Their GPU time in the main view (the component windows' have their own), with filtering
-                    const float shadow_ms = shadows_on ? profiler::gpu_ms("Shadows", "Render") : 0.0f;
-                    const float ao_ms = ao_on ? profiler::gpu_ms("SSAO", "Render") : 0.0f;
-                    if (shadow_ms + ao_ms > 0.0f) {
+                    // Their GPU time in the main view (the component windows' have their own). The filtering is of both at once
+                    const float total_ms = profiler::gpu_ms("Occlusion", "Render");
+                    if (total_ms > 0.0f) {
+                        const float shadow_ms = shadows_on ? profiler::gpu_ms("Shadow", "Occlusion") : 0.0f;
+                        const float ao_ms = ao_on ? profiler::gpu_ms("AO", "Occlusion") : 0.0f;
                         prop::row("GPU time");
-                        ImGui::TextDisabled("%.2f ms", shadow_ms + ao_ms);
-                        ImGui::SetItemTooltip("GPU time per frame, with filtering\n"
-                                              "Shadows: %.3f ms (rays %.3f ms)\n"
-                                              "Ambient occlusion: %.3f ms (estimator %.3f ms)",
-                                              shadow_ms, shadows_on ? profiler::gpu_ms("Shadow Rays", "Render") : 0.0f,
-                                              ao_ms, ao_on ? profiler::gpu_ms("AO", "Render") : 0.0f);
+                        ImGui::TextDisabled("%.2f ms", total_ms);
+                        ImGui::SetItemTooltip("GPU time per frame\n"
+                                              "Shadows: %.3f ms\n"
+                                              "Ambient occlusion: %.3f ms\n"
+                                              "Filtering, of both at once: %.3f ms",
+                                              shadow_ms, ao_ms, MD_MAX(total_ms - shadow_ms - ao_ms, 0.0f));
                     }
                 }
                 prop::section_end();
@@ -2205,11 +2085,11 @@ static void draw_main_menu(ApplicationState* data) {
                                                    : "Map the lighting into the colors a display can show.\nOff: no curve, what is brighter than white is clipped.")) {
                 // ACES first: it is the default, the look the shading had before. Exposure Gamma is the same as None
                 // (exposure and gamma apply to every curve), and shows as it.
-                static const postprocess_pipeline::Tonemapper tonemappers[] = {
-                    postprocess_pipeline::Tonemapper_ACES,
-                    postprocess_pipeline::Tonemapper_Neutral,
-                    postprocess_pipeline::Tonemapper_Filmic,
-                    postprocess_pipeline::Tonemapper_Passthrough,
+                static const md_gl_curve_t tonemappers[] = {
+                    MD_GL_CURVE_ACES,
+                    MD_GL_CURVE_NEUTRAL,
+                    MD_GL_CURVE_FILMIC,
+                    MD_GL_CURVE_NONE,
                 };
                 static const char* tonemapper_names[] = {"ACES", "Neutral", "Filmic", "None"};
                 int idx = (int)MD_COUNTOF(tonemappers) - 1;
@@ -5688,7 +5568,7 @@ static void draw_distribution_window(ApplicationState* data) {
 static void profiler_export_info(md_str_writer_t* sw, const ApplicationState* state) {
     md_str_writer_fmt(sw, "framebuffer: %u x %u\n", (unsigned)state->app.framebuffer.width, (unsigned)state->app.framebuffer.height);
     md_str_writer_fmt(sw, "viewport: %u x %u shown, render scale %.3f, %u x %u rendered\n",
-                      (unsigned)state->gbuffer.out_width, (unsigned)state->gbuffer.out_height, state->settings.render_scale,
+                      (unsigned)state->image.width, (unsigned)state->image.height, state->settings.render_scale,
                       (unsigned)state->gbuffer.width, (unsigned)state->gbuffer.height);
     if (iso_mesh_target.width) {
         md_str_writer_fmt(sw, "isosurface meshes: %u x %u, %llu triangles, ", iso_mesh_target.width,
@@ -7148,29 +7028,29 @@ static void update_md_buffers(ApplicationState* data) {
         data->mold.gpu_scene_version += 1;
     }
 
+    CartoonGlyphs& glyphs = data->mold.cartoon_glyphs;
+
+    // The atoms and the glyphs move from where they were in the last frame, or are at rest where they are
+    md_float3_t pbc_ext = {0};
+    md_unitcell_diag_extract_float(pbc_ext.elem, &state.unitcell);
+    const bool   moved = (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) && !(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity);
+    const float* atoms_from  = moved ? pbc_ext.elem : nullptr;
+    const float* glyphs_from = moved && glyphs.positions_valid ? pbc_ext.elem : nullptr;
+
     if (data->mold.dirty_gpu_buffers & (MolBit_DirtyPosition | MolBit_ClearVelocity)) {
-        // Derived from the positions and velocities of the atoms below, when a cartoon shows them
-        data->mold.cartoon_glyphs.positions_valid = false;
-    }
-
-    if (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) {
-        md_float3_t pbc_ext = { 0 };
-        md_unitcell_diag_extract_float(pbc_ext.elem, &state.unitcell);
-        md_gl_mol_set_atom_position(data->mold.gl_mol, 0, (uint32_t)state.num_atoms, state.xyz);
-        if (!(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity)) {
-            md_gl_mol_compute_velocity(data->mold.gl_mol, pbc_ext.elem);
+        // Placed from the atoms below, when a cartoon shows them
+        glyphs.positions_valid = false;
+        if (state.num_atoms >= sys.atom.count) {
+            md_gl_mol_set_xyz(&data->mold.gl_mol, state.xyz, atoms_from);
+            for (size_t i = 0; i < md_array_size(data->view.assembly_subsets); ++i) {
+                md_gl_subset_set_box(&data->view.assembly_subsets[i], state.xyz);
+            }
         }
-    }
-
-    if (data->mold.dirty_gpu_buffers & MolBit_ClearVelocity) {
-        md_gl_mol_zero_velocity(data->mold.gl_mol);
     }
 
     if (data->mold.dirty_gpu_buffers & MolBit_ResetBackboneHistory) {
-        md_gl_mol_reset_backbone_history(data->mold.gl_mol);
-        if (cartoon_glyphs_valid(data->mold.cartoon_glyphs)) {
-            md_gl_mol_reset_backbone_history(data->mold.cartoon_glyphs.gl_mol);
-        }
+        md_gl_spline_reset(&data->mold.gl_mol.backbone);
+        md_gl_spline_reset(&glyphs.tubes);
     }
 
     if (data->mold.dirty_gpu_buffers & MolBit_DirtyRadius) {
@@ -7180,7 +7060,7 @@ static void update_md_buffers(ApplicationState* data) {
         float* radii = (float*)md_vm_arena_push(frame_alloc, sys.atom.count * sizeof(float));
         md_atom_extract_radii(radii, 0, sys.atom.count, &sys.atom);
 
-        md_gl_mol_set_atom_radius(data->mold.gl_mol, 0, (uint32_t)sys.atom.count, radii, 0);
+        md_gl_points_set_radius(&data->mold.gl_mol.atoms, radii, sys.atom.count);
     }
 
     if (data->mold.dirty_gpu_buffers & MolBit_DirtyFlags) {
@@ -7194,17 +7074,17 @@ static void update_md_buffers(ApplicationState* data) {
             md_bitset_iter_t it = md_bitmask_iter(&data->selection.highlight_mask);
             while (md_bitset_iter_next(&it)) {
                 uint64_t idx = it.idx;
-                flags[idx] |= AtomBit_Highlighted | AtomBit_Marked;
+                flags[idx] |= MD_GL_FLAG_HIGHLIGHTED;
             }
         }
         {
             // The colour of the group of the highlight each atom is in: of the last group it is in
             const auto& groups = data->selection.highlight_groups;
             for (size_t g = 0; g < groups.count; ++g) {
-                const uint8_t color = (uint8_t)((g % HIGHLIGHT_GROUP_COLORS) << AtomBit_GroupShift);
+                const uint8_t color = (uint8_t)((g % HIGHLIGHT_GROUP_COLORS) << MD_GL_FLAG_GROUP_SHIFT);
                 md_bitset_iter_t it = md_bitset_iter(groups.sets[g]);
                 while (md_bitset_iter_next(&it)) {
-                    if (it.idx < sys.atom.count) flags[it.idx] = (uint8_t)((flags[it.idx] & ~AtomBit_GroupMask) | color);
+                    if (it.idx < sys.atom.count) flags[it.idx] = (uint8_t)((flags[it.idx] & ~MD_GL_FLAG_GROUP_MASK) | color);
                 }
             }
         }
@@ -7212,47 +7092,22 @@ static void update_md_buffers(ApplicationState* data) {
             md_bitset_iter_t it = md_bitmask_iter(&data->selection.selection_mask);
             while (md_bitset_iter_next(&it)) {
                 uint64_t idx = it.idx;
-                flags[idx] |= AtomBit_Selected | AtomBit_Marked;
+                flags[idx] |= MD_GL_FLAG_SELECTED;
             }
         }
         if (!md_bitmask_empty(&data->selection.selection_mask)) {
             for (size_t i = 0; i < sys.atom.count; ++i) {
-                if (!(flags[i] & AtomBit_Selected)) flags[i] |= AtomBit_Dimmed;
+                if (!(flags[i] & MD_GL_FLAG_SELECTED)) flags[i] |= MD_GL_FLAG_DIMMED;
             }
         }
-        {
-            md_bitset_iter_t it = md_bitmask_iter(&data->representation.visibility_mask);
-            while (md_bitset_iter_next(&it)) {
-                uint64_t idx = it.idx;
-                flags[idx] |= AtomBit_Visible;
-            }
-        }
-        md_gl_mol_set_atom_flags(data->mold.gl_mol, 0, (uint32_t)sys.atom.count, flags, 0);
-        cartoon_glyphs_update_flags(data->mold.cartoon_glyphs, flags, sys.atom.count);
+        md_gl_points_set_flags(&data->mold.gl_mol.atoms, flags, sys.atom.count, persistent_alloc);
+        cartoon_glyphs_update_flags(&glyphs, flags, sys.atom.count);
     }
 
     if (data->mold.dirty_gpu_buffers & MolBit_DirtyBonds) {
-        // The bonds of the graph, then those formed in the frame shown while tracking them. A broken one is set to one
-        // atom twice, which is not drawn, so that the bonds keep their indices: the orders and the picking go by them.
-        const md_bond_delta_t* delta = bond_tracking_delta(data);
-        if (delta && (delta->num_formed > 0 || !md_bitset_empty(delta->broken))) {
-            const size_t count = sys.bond.count + delta->num_formed;
-            md_atom_pair_t* pairs = (md_atom_pair_t*)md_vm_arena_push(data->allocator.frame, sizeof(md_atom_pair_t) * count);
-            md_bond_get(pairs, nullptr, &sys.bond, 0, sys.bond.count);
-            md_bitset_iter_t it = md_bitset_iter(delta->broken);
-            while (md_bitset_iter_next(&it)) {
-                if (it.idx < sys.bond.count) pairs[it.idx].idx[1] = pairs[it.idx].idx[0];
-            }
-            if (delta->num_formed) md_memcpy(pairs + sys.bond.count, delta->formed_pair, sizeof(md_atom_pair_t) * delta->num_formed);
-            md_gl_mol_set_bonds(data->mold.gl_mol, 0, (uint32_t)count, pairs, sizeof(md_atom_pair_t));
-        } else {
-            // Of either form (md_bond_data_t, COMPACT): as an array, for the upload
-            md_atom_pair_t* pairs = (md_atom_pair_t*)md_vm_arena_push(data->allocator.frame, sizeof(md_atom_pair_t) * MD_MAX(sys.bond.count, 1));
-            md_bond_get(pairs, nullptr, &sys.bond, 0, sys.bond.count);
-            md_gl_mol_set_bonds(data->mold.gl_mol, 0, (uint32_t)sys.bond.count, pairs, sizeof(md_atom_pair_t));
-        }
-        // The orders of the frame shown where the bonds tracked changed them (bond_tracking_chem)
-        md_gl_mol_set_bond_orders(data->mold.gl_mol, &sys, delta, bond_tracking_chem(data));
+        // The bonds of the graph, and of the frame shown while tracking them those broken and formed, with the orders they
+        // changed (bond_tracking_chem)
+        md_gl_mol_set_bonds(&data->mold.gl_mol, &sys, bond_tracking_delta(data), bond_tracking_chem(data));
 
         // The interactions of the system are drawn dashed by the licorice and ball and stick representations
         for (size_t i = 0; i < md_array_size(data->representation.reps); ++i) {
@@ -7260,17 +7115,15 @@ static void update_md_buffers(ApplicationState* data) {
         }
     }
 
-    // The glyphs of the cartoon of the lipids and nucleic acids are derived on the GPU from the positions and velocities
-    // of the atoms, set above: only while a cartoon shows them
-    CartoonGlyphs& glyphs = data->mold.cartoon_glyphs;
+    // The glyphs of the cartoon of the lipids and nucleic acids go where the atoms are: only while a cartoon shows them
     if (cartoon_glyphs_valid(glyphs) && !glyphs.positions_valid) {
         bool shown = false;
         for (size_t i = 0; i < md_array_size(data->representation.reps) && !shown; ++i) {
             const Representation& rep = data->representation.reps[i];
-            shown = representation_shown(*data, rep) && rep.type == RepresentationType::Cartoon && rep.glyph_rep.id && rep.glyphs_shown;
+            shown = representation_shown(*data, rep) && rep.type == RepresentationType::Cartoon && rep.glyphs_shown;
         }
         if (shown) {
-            cartoon_glyphs_update_positions(&glyphs, state);
+            cartoon_glyphs_update_positions(&glyphs, state, glyphs_from);
         }
     }
 
@@ -7433,8 +7286,7 @@ static uint32_t settle_frames(const ApplicationState* state) {
 // while it is the same and the image has settled, the image is shown again rather than made again
 static uint64_t scene_key(const ApplicationState* state) {
     uint64_t h = 0;
-    const GBuffer& gbuf = state->gbuffer;
-    const uint32_t size[4] = {gbuf.width, gbuf.height, gbuf.out_width, gbuf.out_height};
+    const int size[4] = {state->gbuffer.width, state->gbuffer.height, state->image.width, state->image.height};
     h = md_hash64(size, sizeof(size), h);
 
     // The view
@@ -7466,212 +7318,140 @@ static uint64_t scene_key(const ApplicationState* state) {
     return rk.key ? rk.key : 1;
 }
 
-// The image of the scene: the G-buffer, made into the image kept (gbuffer.tex.image) by post-processing, which
-// render() presents
-static void render_scene(ApplicationState* state, bool do_screenshot) {
-    update_view_param(state);
+// Batches as the main view shows them
+static md_gl_frame_t main_frame(const ApplicationState* state, const md_array(md_gl_batch_t) batches, bool jittered = true) {
+    return {
+        .camera      = gl_camera(state->view.param, jittered),
+        .saturation  = state->selection.color.saturation,
+        .batches     = batches,
+        .batch_count = md_array_size(batches),
+    };
+}
 
-    gbuffer_clear(&state->gbuffer);
+// Into the G-buffer bound
+static void draw_batches(const ApplicationState* state, const md_array(md_gl_batch_t) batches) {
+    const md_gl_frame_t frame = main_frame(state, batches);
+    md_gl_draw(&frame);
+}
 
-    const GLenum draw_buffers_opaque[] = {GL_COLOR_ATTACHMENT_COLOR, GL_COLOR_ATTACHMENT_NORMAL, GL_COLOR_ATTACHMENT_VELOCITY,
-        GL_COLOR_ATTACHMENT_PICKING, GL_COLOR_ATTACHMENT_TRANSPARENCY };
+// What was put into a list for this frame, which is then empty for the next
+static void draw_list(ApplicationState* state, md_gl_list_t* list) {
+    md_array(md_gl_batch_t) batches = 0;
+    md_gl_list_batches(&batches, list, frame_alloc);
+    draw_batches(state, batches);
+    md_gl_list_clear(list);
+}
 
-    glEnable(GL_CULL_FACE);
-    glCullFace(GL_BACK);
+// What the script shows (script::Drawing), over the image
+static void draw_script_visualization(ApplicationState* state, const script::Drawing& vis) {
+    md_gl_list_t* overlay = &state->gfx.overlay;
 
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
+    // The script's vertices are drawn as they are
+    static_assert(sizeof(script::Vertex) == sizeof(md_gl_vertex_t) && offsetof(script::Vertex, normal) == offsetof(md_gl_vertex_t, normal), "script::Vertex mirrors md_gl_vertex_t");
+    constexpr float POINT_RADIUS = 0.1f;    // Å
 
-    // Enable all draw buffers
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->gbuffer.fbo);
-    glDrawBuffers((int)MD_COUNTOF(draw_buffers_opaque), draw_buffers_opaque);
+    md_gl_list_points   (overlay, (const md_gl_vertex_t*)vis.points,    md_array_size(vis.points),    POINT_RADIUS, &state->script.point_color);
+    md_gl_list_triangles(overlay, (const md_gl_vertex_t*)vis.triangles, md_array_size(vis.triangles), &state->script.triangle_color);
+    md_gl_list_lines    (overlay, (const md_gl_vertex_t*)vis.lines,     md_array_size(vis.lines),     &state->script.line_color);
 
-    PUSH_GPU_SECTION("G-Buffer fill")
+    const size_t num_matrices = md_array_size(vis.sdf.matrices);
+    const size_t num_structures = md_array_size(vis.sdf.structures);
+    const size_t num_sdf_items = MD_MIN(MD_MIN(num_matrices, num_structures), 100);
 
-    {
-        immediate::Scope vis_scope(state->gfx.overlay, "visualization");
-        immediate::Scope vis_scope_depth(state->gfx.world, "visualization with depth");
+    if (num_matrices != num_structures) {
+        VIAMD_LOG_DEBUG("SDF visualization returned mismatched matrix and structure counts (%zu, %zu)", num_matrices, num_structures);
+    }
+    const uint32_t axis_color[3] = {
+        convert_color(md_float4_set(1, 0, 0, 0.7f)),
+        convert_color(md_float4_set(0, 1, 0, 0.7f)),
+        convert_color(md_float4_set(0, 0, 1, 0.7f)),
+    };
+    const md_float3_t box_ext = md_float3_set1(vis.sdf.extent);
+    for (size_t i = 0; i < num_sdf_items; ++i) {
+        const md_float4x4_t model_matrix = md_float4x4_inverse(vis.sdf.matrices[i]);
+        md_gl_list_axes(overlay, &model_matrix, vis.sdf.extent * 0.25f, axis_color);
+        md_gl_list_box(&state->gfx.world, -box_ext, box_ext, &model_matrix, 0xFFFFFFFF);
+    }
+}
 
-        static const script::Drawing nothing = {};
-        const script::Drawing& vis = state->script.vis_shown ? *state->script.vis_shown : nothing;
+// How the main view is made into an image
+static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
+    const auto& v = state->visuals;
+    md_gl_post_settings_t s = visuals_post_settings(*state);
 
-        // The script's vertices are drawn as they are
-        static_assert(sizeof(script::Vertex) == sizeof(immediate::Vertex), "script::Vertex mirrors immediate::Vertex");
+    s.occlusion.temporal        = v.occlusion_temporal;
+    s.occlusion.shadow.enabled  = v.shadows.enabled;
+    s.occlusion.shadow.softness = v.shadows.softness;
+    s.occlusion.ao.enabled      = v.ssao.enabled;
+    s.occlusion.ao.mode         = v.ssao.mode;
+    s.occlusion.ao.intensity    = v.ssao.intensity;
 
-        if (vis.points) {
-            immediate::points(vis_scope, (immediate::Vertex*)vis.points, md_array_size(vis.points), state->script.point_color);
+    s.dof.enabled     = v.dof.enabled;
+    s.dof.focus_depth = v.dof.focus_depth;
+    s.dof.aperture    = v.dof.aperture * 0.01f;
+
+    s.fxaa = fxaa_active(state);
+    if (taa_active(state)) {
+        s.taa.enabled      = true;
+        s.taa.feedback_min = v.temporal_aa.feedback_min;
+        s.taa.feedback_max = v.temporal_aa.feedback_max;
+        if (v.temporal_aa.motion_blur.enabled) {
+            // That of a frame of 1/60 s, whatever this one takes
+            constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
+            s.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
         }
-
-        if (vis.triangles) {
-            immediate::triangles(vis_scope, (immediate::Vertex*)vis.triangles, md_array_size(vis.triangles), state->script.triangle_color);
-        }
-
-        if (vis.lines) {
-            immediate::lines(vis_scope, (immediate::Vertex*)vis.lines, md_array_size(vis.lines), state->script.line_color);
-        }
-
-        const size_t num_matrices = md_array_size(vis.sdf.matrices);
-        const size_t num_structures = md_array_size(vis.sdf.structures);
-        const size_t num_sdf_items = MD_MIN(MD_MIN(num_matrices, num_structures), 100);
-
-        if (num_matrices != num_structures) {
-            VIAMD_LOG_DEBUG("SDF visualization returned mismatched matrix and structure counts (%zu, %zu)", num_matrices, num_structures);
-        }
-        if (num_sdf_items > 0) {
-            const md_float4_t col_x = { 1, 0, 0, 0.7f };
-            const md_float4_t col_y = { 0, 1, 0, 0.7f };
-            const md_float4_t col_z = { 0, 0, 1, 0.7f };
-            const float ext = vis.sdf.extent * 0.25f;
-            const md_float3_t box_ext = md_float3_set1(vis.sdf.extent);
-            for (size_t i = 0; i < num_sdf_items; ++i) {
-                const md_float4x4_t model_matrix = md_float4x4_inverse(vis.sdf.matrices[i]);
-                immediate::basis(vis_scope, model_matrix, ext, col_x, col_y, col_z);
-                immediate::box_wireframe(vis_scope_depth, -box_ext, box_ext, model_matrix);
-            }
-        }
+        s.sharpen = v.sharpen.enabled ? v.sharpen.weight : 0.0f;
     }
 
-    // DRAW VELOCITY OF STATIC OBJECTS
-    PUSH_GPU_SECTION("Blit Static Velocity")
-    glDrawBuffer(GL_COLOR_ATTACHMENT_VELOCITY);
-    glDepthMask(0);
-    postprocessing::blit_static_velocity(state->gbuffer.tex.depth, state->view.param);
-    glDepthMask(1);
-    POP_GPU_SECTION()
-    glDepthMask(1);
-    glColorMask(1, 1, 1, 1);
+    // Kept, and presented after (render())
+    s.keep = true;
+    return s;
+}
 
-    // DRAW REPRESENTATIONS
+// The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
+static void render_scene(ApplicationState* state) {
+    update_view_param(state);
+
+    PUSH_GPU_SECTION("G-Buffer fill")
+    md_gl_gbuffer_begin(&state->gbuffer);
+
+    if (state->script.vis_shown) {
+        draw_script_visualization(state, *state->script.vis_shown);
+    }
+
     PUSH_GPU_SECTION("Draw Opaque")
-    glDrawBuffers((int)MD_COUNTOF(draw_buffers_opaque), draw_buffers_opaque);
+    IsoMeshSurfaces iso_meshes;
+    iso_mesh_surfaces_update(&iso_meshes, state);
     draw_representations_opaque(state);
+    draw_isosurfaces_opaque(state, iso_meshes);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderOpaque, viamd::EventPayloadType_ApplicationState, state);
+    draw_list(state, &state->gfx.world);
     POP_GPU_SECTION()
 
-    immediate::RenderParams params = {};
-    params.view = state->view.param.matrix.curr.view;
-    params.proj = state->view.param.matrix.curr.proj;
-
-    // standard alpha blending
-    PUSH_GPU_SECTION("Immediate world")
-    //glEnable(GL_BLEND);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-    immediate::render(state->gfx.world, params);
-    //glDisable(GL_BLEND);
-    POP_GPU_SECTION()
-
-    // The transparent representations test the depth of the opaque ones, but do not write it
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-    glDepthMask(0);
-    glColorMask(1, 1, 1, 1);
-    glDrawBuffer(GL_COLOR_ATTACHMENT_TRANSPARENCY);
-
-    const bool transparency_hdr_written = draw_representations_transparent(state);
+    // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance
+    const bool radiance_written = draw_representations_transparent(state, iso_meshes);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderTransparent, viamd::EventPayloadType_ApplicationState, state);
 
-    const GLenum draw_buffers_transparent[] = { GL_COLOR_ATTACHMENT_TRANSPARENCY, 0, GL_COLOR_ATTACHMENT_VELOCITY, GL_COLOR_ATTACHMENT_PICKING };
-	glDrawBuffers(MD_COUNTOF(draw_buffers_transparent), draw_buffers_transparent);
-
-    glDisable(GL_CULL_FACE);
-
-    // Blend colour only. glEnable(GL_BLEND) applies to every attachment, and
-    // this pass also writes velocity and picking: alpha-blending those means a
-    // translucent overlay fragment scales the velocity underneath it by
-    // (1 - alpha) and mixes the picking index with whatever was already there,
-    // neither of which is a meaningful operation on that data.
-    glEnablei(GL_BLEND, 0);
-    // The transparency buffer holds premultiplied colour: straight alpha sources, accumulated premultiplied
-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glDisablei(GL_BLEND, 1);
-    glDisablei(GL_BLEND, 2);
-    glDisablei(GL_BLEND, 3);
-
-    PUSH_GPU_SECTION("Immediate overlay")
-    glDisable(GL_DEPTH_TEST);
-    immediate::render(state->gfx.overlay, params);
+    PUSH_GPU_SECTION("Overlay")
+    md_gl_gbuffer_bind_overlay(&state->gbuffer);
+    draw_list(state, &state->gfx.overlay);
     POP_GPU_SECTION()
-
-    glDisable(GL_BLEND);
-    glEnable(GL_CULL_FACE);
 
     POP_GPU_SECTION()  // G-buffer
 
     PUSH_GPU_SECTION("Postprocessing")
-    postprocess_pipeline::Settings settings = {};
-    postprocess_pipeline::Inputs inputs = {};
+    const md_gl_post_input_t input = {
+        .gbuffer  = &state->gbuffer,
+        .camera   = gl_camera(state->view.param),
+        .radiance = radiance_written ? state->gbuffer.radiance : 0,
+    };
+    const md_gl_post_settings_t settings = main_view_settings(state);
 
-    settings.background_color = state->visuals.background.color;
-
-    settings.shading.mode = state->visuals.shading.mode;
-    settings.shading.ambient = state->visuals.shading.ambient;
-    settings.shading.specular = state->visuals.shading.specular;
-    settings.shading.colors = state->visuals.shading.colors;
-    settings.shading.light = state->visuals.shading.light;
-    settings.shading.environment = state->visuals.shading.environment;
-
-    settings.shadows.enabled = state->visuals.shadows.enabled;
-    settings.shadows.softness = state->visuals.shadows.softness;
-    settings.shadows.temporal = state->visuals.occlusion_temporal;
-
-    settings.ssao.enabled = state->visuals.ssao.enabled;
-    settings.ssao.intensity = state->visuals.ssao.intensity;
-    settings.ssao.temporal = state->visuals.occlusion_temporal;
-    settings.ssao.mode = state->visuals.ssao.mode;
-
-    settings.tonemap.enabled = state->visuals.tonemapping.enabled;
-    settings.tonemap.mode = state->visuals.tonemapping.tonemapper;
-    settings.tonemap.exposure = state->visuals.tonemapping.exposure;
-    settings.tonemap.gamma = state->visuals.tonemapping.gamma;
-
-    settings.dof.enabled = state->visuals.dof.enabled;
-    settings.dof.focus_depth = state->visuals.dof.focus_depth;
-    settings.dof.aperture = state->visuals.dof.aperture * 0.01f;
-
-    settings.fxaa.enabled = fxaa_active(state);
-
-    constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
-    const float dt_compensation = MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
-    const float motion_scale = state->visuals.temporal_aa.motion_blur.motion_scale * dt_compensation;
-    settings.taa.enabled = taa_active(state);
-    settings.taa.feedback_min = state->visuals.temporal_aa.feedback_min;
-    settings.taa.feedback_max = state->visuals.temporal_aa.feedback_max;
-    settings.taa.motion_blur.enabled = state->visuals.temporal_aa.motion_blur.enabled;
-    settings.taa.motion_blur.motion_scale = motion_scale;
-
-    settings.sharpen.enabled = taa_active(state) && state->visuals.sharpen.enabled;
-    settings.sharpen.weight = state->visuals.sharpen.weight;
-
-    // Upscaled from the G-buffer's size to the viewport's (a screenshot is made at its size)
-    if (!do_screenshot) {
-        inputs.width  = (int)state->gbuffer.width;
-        inputs.height = (int)state->gbuffer.height;
-    }
-    inputs.depth = state->gbuffer.tex.depth;
-    inputs.color = state->gbuffer.tex.color;
-    inputs.normal = state->gbuffer.tex.normal;
-    inputs.velocity = state->gbuffer.tex.velocity;
-    inputs.transparency = state->gbuffer.tex.transparency;
-    inputs.transparency_hdr = transparency_hdr_written ? state->gbuffer.tex.transparency_hdr : 0;
-    inputs.history = settings.taa.enabled ? state->gbuffer.tex.history : 0;
-    inputs.history_prev = settings.taa.enabled ? state->gbuffer.tex.history_prev : 0;
-
-    // Kept, and presented after (render())
-    settings.present = false;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->gbuffer.fbo_image);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glViewport(0, 0, state->gbuffer.out_width, state->gbuffer.out_height);
-
-    postprocess_pipeline::execute(inputs, settings, state->view.param);
+    glViewport(0, 0, state->image.width, state->image.height);
+    md_gl_post_process(state->gl.post, &input, &settings);
     POP_GPU_SECTION()
-
-    if (settings.taa.enabled) {
-        // Ping-pong: what was written this frame is read as the previous history next frame (no copy needed)
-        uint32_t tmp = state->gbuffer.tex.history;
-        state->gbuffer.tex.history = state->gbuffer.tex.history_prev;
-        state->gbuffer.tex.history_prev = tmp;
-    }
 }
 
 // Saves the screenshot from the framebuffer bound (create_screenshot), and it is no longer pending
@@ -7700,13 +7480,13 @@ static void render(ApplicationState* state) {
         render_size(state, out_width, out_height, &gbuffer_target_width, &gbuffer_target_height);
     }
 
-    // Resize Framebuffer
-    if ((state->gbuffer.width != gbuffer_target_width || state->gbuffer.height != gbuffer_target_height ||
-         state->gbuffer.out_width != out_width || state->gbuffer.out_height != out_height) &&
-        (gbuffer_target_width != 0 && gbuffer_target_height != 0 && out_width != 0 && out_height != 0)) {
-        gbuffer_init(&state->gbuffer, gbuffer_target_width, gbuffer_target_height, out_width, out_height);
-        postprocess_pipeline::initialize(state->gbuffer.width, state->gbuffer.height, out_width, out_height);
-        state->render.image_valid = false;
+    if (gbuffer_target_width != 0 && gbuffer_target_height != 0 && out_width != 0 && out_height != 0) {
+        if (state->gbuffer.width != (int)gbuffer_target_width || state->gbuffer.height != (int)gbuffer_target_height) {
+            state->render.image_valid = false;
+        }
+        md_gl_gbuffer_resize(&state->gbuffer, (int)gbuffer_target_width, (int)gbuffer_target_height);
+        md_gl_marks_resize(&state->marks, (int)out_width, (int)out_height);
+        image_resize(state, (int)out_width, (int)out_height);
     }
 
     // The scene is made when something in it changed, until it settles (and the isosurface meshes' mean has converged);
@@ -7722,7 +7502,7 @@ static void render(ApplicationState* state) {
     lazy.history = (lazy.history << 1) | (scene ? 1 : 0);
     if (scene) {
         PUSH_GPU_SECTION("Scene")
-        render_scene(state, offscreen);
+        render_scene(state);
         POP_GPU_SECTION()
         lazy.image_valid = true;
         if (lazy.settle_frames > 0) lazy.settle_frames -= 1;
@@ -7748,10 +7528,9 @@ static void render(ApplicationState* state) {
         marks_key = marks_key ? marks_key : 1;
         if (scene || marks_key != lazy.marks_key) {
             PUSH_GPU_SECTION("Marks")
-            gbuffer_marks_begin(&state->gbuffer);
+            md_gl_marks_begin(&state->marks, &state->gbuffer);
             draw_representations_marks(state);
-            draw_glyph_marks(state);
-            gbuffer_marks_end(&state->gbuffer);
+            md_gl_marks_end();
             POP_GPU_SECTION()
             lazy.marks_key = marks_key;
         }
@@ -7759,18 +7538,18 @@ static void render(ApplicationState* state) {
         lazy.marks_key = 0;
     }
 
-    // The image kept, the marks over it, into the framebuffer bound, its viewport's corner at x, y
-    auto present_at = [&](int x, int y) {
+    // The image kept, the marks over it, into the framebuffer bound, over its viewport
+    auto present = [&]() {
         PUSH_GPU_SECTION("Present")
-        postprocess_pipeline::Settings settings = {};
+        md_gl_marks_style_t style = {};
         if (draw_marks) {
             // The highlight fades in, the outline is as wide on a display of more pixels per point
             constexpr double HIGHLIGHT_FADE_IN_S = 0.12;
             const float t = (float)MD_CLAMP((ImGui::GetTime() - state->selection.highlight_time) / HIGHLIGHT_FADE_IN_S, 0.0, 1.0);
             const int outline_step = MD_MAX(1, (int)roundf(ImGui::GetIO().DisplayFramebufferScale.x));
-            marks_settings(&settings, *state, t * t * (3.0f - 2.0f * t), outline_step);
+            style = marks_style(*state, t * t * (3.0f - 2.0f * t), outline_step);
         }
-        postprocess_pipeline::present(state->gbuffer.tex.image, draw_marks ? state->gbuffer.tex.marks : 0, draw_marks ? state->gbuffer.tex.marks_group : 0, settings, x, y);
+        md_gl_post_present(state->gl.post, state->image.tex, draw_marks ? &state->marks : nullptr, &style);
         POP_GPU_SECTION()
     };
 
@@ -7779,7 +7558,7 @@ static void render(ApplicationState* state) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->gbuffer.fbo);
         glViewport(0, 0, state->gbuffer.width, state->gbuffer.height);
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        present_at(0, 0);
+        present();
         screenshot_save(state);
     }
 
@@ -7797,9 +7576,9 @@ static void render(ApplicationState* state) {
     glClearColor(last_clear[0], last_clear[1], last_clear[2], last_clear[3]);
     if (!offscreen) {
         glViewport(vpx.x, vpx.y, vpx.width, vpx.height);
-        present_at(vpx.x, vpx.y);
+        present();
         // The planes' outlines over it, behind what of the scene is in front of them (es_planes.h)
-        es_planes_draw_outlines(state->gbuffer.tex.depth, state->gbuffer.width, state->gbuffer.height,
+        es_planes_draw_outlines(state->gbuffer.depth, state->gbuffer.width, state->gbuffer.height,
                                 vpx.x, vpx.y, (int)vpx.width, (int)vpx.height, ImGui::GetIO().DisplayFramebufferScale.x);
         glViewport(0, 0, state->app.framebuffer.width, state->app.framebuffer.height);
     } else {
@@ -7900,43 +7679,39 @@ static md_gl_copies_t rep_copies(const ApplicationState& state, const Representa
     return copies;
 }
 
-// The ops from beg on, of a representation, in the copies of the scene. With an assembly shown, each op once per part
-// of it: of the instances of the part (its subset, of the molecule or of the glyphs of the cartoon, assembly_subsets_update)
-// in the copies its operators make. Otherwise once, in the periodic images of the representation. Read from the system
-// and the view state, which outlive the draw.
-static void place_ops(md_array(md_gl_draw_op_t)* ops, size_t beg, const ApplicationState& state, const Representation& rep, bool glyphs, md_allocator_i* alloc) {
-    const size_t end = md_array_size(*ops);
-    const md_assembly_data_t& a = state.mold.sys.assembly;
-    const bool shown = state.view.assembly >= 0 && (size_t)state.view.assembly < a.count;
-    const size_t part_beg = shown ? a.group_offset[state.view.assembly] : 0;
-    const size_t part_end = shown ? a.group_offset[state.view.assembly + 1] : 0;
-    const size_t num_parts = md_array_size(state.view.assembly_copy_offset) > 0 ? md_array_size(state.view.assembly_copy_offset) - 1 : 0;
-    const md_gl_subset_t* subsets = glyphs ? state.view.assembly_glyph_subsets : state.view.assembly_subsets;
+// The batches of a representation of atoms or bonds, in the copies of the scene. With an assembly shown, once per part of it: of
+// the instances of the part (assembly_subsets_update) in the copies its operators make. Otherwise once, in the periodic images
+// of the representation. Read from the system and the view state, which outlive the draw.
+static void place_representation(md_array(md_gl_batch_t)* batches, ApplicationState* state, const Representation& rep, float max_bond_length) {
+    RepresentationPlace place = {};
+    place.max_bond_length = max_bond_length;
+
+    const auto& view = state->view;
+    const md_assembly_data_t& a = state->mold.sys.assembly;
+    const bool shown = view.assembly >= 0 && (size_t)view.assembly < a.count;
+    const size_t num_parts = shown ? a.group_offset[view.assembly + 1] - a.group_offset[view.assembly] : 0;
     // Without an assembly, or its copies or subsets not of it (yet)
-    if (num_parts == 0 || num_parts != part_end - part_beg || state.view.assembly_subsets_of != state.view.assembly || md_array_size(subsets) != num_parts) {
-        const md_gl_copies_t copies = rep_copies(state, rep);
-        for (size_t i = beg; i < end; ++i) (*ops)[i].copies = copies;
+    if (num_parts == 0 || md_array_size(view.assembly_copy_offset) != num_parts + 1 || view.assembly_subsets_of != view.assembly ||
+        md_array_size(view.assembly_subsets) != num_parts || md_array_size(view.assembly_glyph_subsets) != num_parts) {
+        place.copies = rep_copies(*state, rep);
+        representation_batches(batches, state, rep, place, frame_alloc);
         return;
     }
     for (size_t p = 0; p < num_parts; ++p) {
-        const uint32_t c0 = state.view.assembly_copy_offset[p];
-        const uint32_t c1 = state.view.assembly_copy_offset[p + 1];
-        for (size_t i = beg; i < end; ++i) {
-            md_gl_draw_op_t op = (*ops)[i];
-            op.copies = {&state.view.assembly_transforms[c0].elem[0][0], NULL, c1 - c0};
-            op.subset = subsets[p];
-            if (p == 0) {
-                (*ops)[i] = op;
-            } else {
-                md_array_push(*ops, op, alloc);
-            }
-        }
+        const uint32_t c0 = view.assembly_copy_offset[p];
+        const uint32_t c1 = view.assembly_copy_offset[p + 1];
+        if (c0 == c1) continue;
+        place.copies.transforms = &view.assembly_transforms[c0].elem[0][0];
+        place.copies.count      = c1 - c0;
+        place.subset       = view.assembly_subsets[p].count       ? &view.assembly_subsets[p]       : nullptr;
+        place.glyph_subset = view.assembly_glyph_subsets[p].count ? &view.assembly_glyph_subsets[p] : nullptr;
+        representation_batches(batches, state, rep, place, frame_alloc);
     }
 }
 
 // The edges of the unit cell of the frame shown (a SimulationBox representation), through the turn the coordinates
 // carry if the orientation is kept (the cell itself cannot hold one). Tubes of the thickness in points on the screen,
-// shaded as the rest of the scene (the world queue writes the G-buffer), never thinner than a pixel; or lines of a
+// shaded as the rest of the scene, never thinner than a pixel; or lines of a
 // pixel. With axes, the edges along a, b and c from the origin red, green and blue. The cells out of view are left out.
 static void draw_simulation_box(ApplicationState* state, const Representation& rep) {
     const md_unitcell_t& cell = state->mold.state.unitcell;
@@ -7948,7 +7723,7 @@ static void draw_simulation_box(ApplicationState* state, const Representation& r
     const uint32_t color = convert_color(md_float4_set(rep.box.color.x, rep.box.color.y, rep.box.color.z, 1.0f));
     const uint32_t axis_color[3] = { convert_color(md_float4_set(0.85f, 0.15f, 0.15f, 1.0f)), convert_color(md_float4_set(0.15f, 0.70f, 0.15f, 1.0f)), convert_color(md_float4_set(0.15f, 0.30f, 0.90f, 1.0f)) };
 
-    immediate::Scope scope(state->gfx.world, "simulation box");
+    md_gl_list_t* list = &state->gfx.world;
 
     // The corners: bit b of i is the coordinate along cell vector b
     md_float3_t corner[8];
@@ -7961,7 +7736,7 @@ static void draw_simulation_box(ApplicationState* state, const Representation& r
     // the same view, its points as much larger as the image is.
     const md_float4x4_t& V = state->view.param.matrix.curr.view;
     const md_float4x4_t& P = state->view.param.matrix.curr.proj;
-    const float   h_px = (float)MD_MAX(state->gbuffer.out_height, 1U);    // the pixels shown, whatever the render scale
+    const float   h_px = (float)MD_MAX(state->image.height, 1);    // the pixels shown, whatever the render scale
     const float   h_pt = state->view.screen_size.y > 0.0f ? state->view.screen_size.y : h_px;
     const bool    ortho = P.elem[3][3] == 1.0f;
 
@@ -7969,8 +7744,9 @@ static void draw_simulation_box(ApplicationState* state, const Representation& r
     // thickness in points, and at least about a pixel. As the radius is linear in the depth, an edge drawn as a
     // truncated cone from the radius at one end to that at the other is of the same width on screen all along it.
     const float k = MD_MAX(0.5f * rep.box.thickness * 2.0f / (P.elem[1][1] * h_pt), 0.6f * 2.0f / (P.elem[1][1] * h_px));
-    // Where the depth is less than this, the tube is clipped to it: in front of the camera, and its radius still k d
-    const float min_depth = 1.0e-3f;
+    // Where the depth is less than this, the tube is clipped to it: just past the near plane with its radius k d, so that
+    // md_gl draws it as a tube in front of the camera (a stick through the near plane is bounded by its box on the screen)
+    const float min_depth = ortho ? 0.0f : state->view.param.clip_planes.near / MD_MAX(1.0f - k, 0.5f) * 1.001f;
     auto depth_of = [&](md_float3_t p) {
         return ortho ? 1.0f : -md_float3_from_float4(md_float4x4_mul_float4(V, md_float4_from_float3(p, 1.0f))).z;
     };
@@ -8011,7 +7787,7 @@ static void draw_simulation_box(ApplicationState* state, const Representation& r
                 for (int b = 0; b < 3; ++b) {
                     if (i & (1 << b)) continue;
                     const uint32_t col = (rep.box.axes && c == 0 && i == 0) ? axis_color[b] : color;
-                    immediate::line(scope, corner[i] + t, corner[i | (1 << b)] + t, col);
+                    md_gl_list_line(list, corner[i] + t, corner[i | (1 << b)] + t, col);
                 }
             }
             continue;
@@ -8023,7 +7799,7 @@ static void draw_simulation_box(ApplicationState* state, const Representation& r
         for (int i = 0; i < 8; ++i) {
             depth[i] = depth_of(corner[i] + t);
             if (depth[i] >= min_depth) {
-                immediate::sphere(scope, corner[i] + t, k * depth[i], color, 0xFFFFFFFF, 16, 32);
+                md_gl_list_sphere(list, corner[i] + t, k * depth[i], color, INVALID_PICKING_IDX);
             }
         }
         for (int i = 0; i < 8; ++i) {
@@ -8037,7 +7813,7 @@ static void draw_simulation_box(ApplicationState* state, const Representation& r
                 // Clipped to min_depth where it passes behind the camera, so that the radius stays k times the depth
                 if (d0 < min_depth) { p0 = md_float3_lerp(p0, p1, (min_depth - d0) / (d1 - d0)); d0 = min_depth; }
                 if (d1 < min_depth) { p1 = md_float3_lerp(p1, p0, (min_depth - d1) / (d0 - d1)); d1 = min_depth; }
-                immediate::frustum(scope, p0, p1, k * d0, k * d1, col);
+                md_gl_list_cone(list, p0, p1, k * d0, k * d1, col, INVALID_PICKING_IDX);
             }
         }
     }
@@ -8053,53 +7829,28 @@ static void draw_representations_opaque(ApplicationState* state) {
     const size_t num_representations = md_array_size(state->representation.reps);
     if (num_representations == 0) return;
 
-	glEnable(GL_DEPTH_TEST);
+    const float max_bond_length = bond_length_limit(state);
 
-    md_array(md_gl_draw_op_t) draw_ops = 0;
-    // The glyphs of the cartoon of the lipids and nucleic acids, a molecule of their own with picking of their own
-    md_array(md_gl_draw_op_t) glyph_ops = 0;
+    md_array(md_gl_batch_t) batches = 0;
     for (size_t i = 0; i < num_representations; ++i) {
         const Representation& rep = state->representation.reps[i];
 
-        if (rep.type == RepresentationType::Cartoon && representation_shown(*state, rep) && rep.type_is_valid && !rep.sphere_fallback) {
-            const size_t beg = md_array_size(glyph_ops);
-            representation_glyph_draw_ops(&glyph_ops, *state, rep, frame_alloc);
-            place_ops(&glyph_ops, beg, *state, rep, true, frame_alloc);
-            // The cartoon of the proteins needs a protein backbone to draw
-            if (state->mold.sys.protein_backbone.range.count == 0) continue;
-        }
-
-        if (RepresentationType::SpaceFill <= rep.type && rep.type <= RepresentationType::Cartoon) {
+        if (rep.type <= RepresentationType::Cartoon || rep.type == RepresentationType::Bonds) {
             if (representation_shown(*state, rep) && rep.type_is_valid) {
-                const md_gl_draw_op_t op = representation_draw_op(rep);
-                const size_t beg = md_array_size(draw_ops);
-                md_array_push(draw_ops, op, frame_alloc);
-                // The weak bonds it draws over its sticks (the interactions of the system), in its copies
-                representation_weak_bond_draw_ops(&draw_ops, *state, rep, frame_alloc);
-                place_ops(&draw_ops, beg, *state, rep, false, frame_alloc);
-            }
-        } else if (rep.type == RepresentationType::Bonds) {
-            if (representation_shown(*state, rep) && rep.type_is_valid) {
-                const size_t beg = md_array_size(draw_ops);
-                representation_weak_bond_draw_ops(&draw_ops, *state, rep, frame_alloc);
-                place_ops(&draw_ops, beg, *state, rep, false, frame_alloc);
+                place_representation(&batches, state, rep, max_bond_length);
             }
         } else if (rep.type == RepresentationType::DipoleMoment) {
             if (representation_shown(*state, rep)) {
-                // immediate draw of dipole moment as arrow
+                // As an arrow
                 md_float3_t dipole_vec = { 0, 0, 0 };
                 md_float3_t dipole_org = { 0, 0, 0 };
                 if (dipole_moment_read(&dipole_vec, &dipole_org, state->mold.sys, rep.dipole.dipole_key, rep.dipole.dipole_index)) {
                     // The representation's own (key, index) IS the picking address: the group's
-                    // range was reserved under that key this frame, and the shader adds the base to
-                    // the per primitive index, so the element index is what goes on the primitive.
-                    // A group that did not fit in the picking space draws with INVALID_PICKING_IDX,
-                    // which the shader passes through untouched - visible, just not pickable.
+                    // range was reserved under that key this frame, and the element is the index in it.
+                    // A group that did not fit in the picking space draws with INVALID_PICKING_IDX:
+                    // visible, just not pickable.
                     const PickingSpace* space = picking_handler_current_space(&state->picking_handler);
                     const PickingRange* range = space ? picking_space_find_range(*space, PickingDomain_Dipole, rep.dipole.dipole_key) : nullptr;
-
-                    immediate::Scope scope(state->gfx.world, "debug_dipole_moment");
-                    immediate::set_picking_base_idx(scope, range ? range->beg : 0);
 
                     const md_float3_t beg = rep.dipole.offset + dipole_org;
                     const md_float3_t vec = dipole_vec * (float)rep.dipole.scale;
@@ -8123,55 +7874,27 @@ static void draw_representations_opaque(ApplicationState* state) {
                     }
 
                     const uint32_t color_u32   = convert_color(rep.dipole.color);
-                    const uint32_t picking_idx = range ? rep.dipole.dipole_index : INVALID_PICKING_IDX;
+                    const uint32_t picking_idx = range ? range->beg + (uint32_t)rep.dipole.dipole_index : INVALID_PICKING_IDX;
 
-                    immediate::arrow(scope, beg, beg + vec, shaft_radius, head_radius, head_length, color_u32, picking_idx);
+                    md_gl_list_arrow(&state->gfx.world, beg, beg + vec, shaft_radius, head_radius, head_length, color_u32, picking_idx);
                 }
             }
         } else if (rep.type == RepresentationType::SimulationBox) {
             if (representation_shown(*state, rep) && rep.type_is_valid) {
                 draw_simulation_box(state, rep);
             }
+        } else if (rep.type == RepresentationType::Glyphs) {
+            if (representation_shown(*state, rep) && rep.type_is_valid) {
+                // Picking as their points, for which the range was reserved as they were updated
+                const PickingSpace* space = picking_handler_current_space(&state->picking_handler);
+                const PickingRange* range = space ? picking_space_find_range(*space, PickingDomain_Glyph, rep.node.id) : nullptr;
+                md_gl_batch_t batch;
+                if (range && glyphs_batch(&batch, rep.glyphs, range->beg)) md_array_push(batches, batch, frame_alloc);
+            }
         }
     }
 
-    const float max_bond_length = bond_length_limit(state);
-
-    md_gl_draw_args_t args = {
-        .shaders = state->gl.shaders,
-        .draw_operations = {
-            .count = (uint32_t)md_array_size(draw_ops),
-            .ops = draw_ops,
-        },
-        .view_transform = {
-            .view_matrix = &state->view.param.matrix.curr.view.elem[0][0],
-            .proj_matrix = &state->view.param.matrix.curr.proj.elem[0][0],
-            // These two are for temporal anti-aliasing reprojection (optional)
-            .prev_view_matrix = &state->view.param.matrix.prev.view.elem[0][0],
-            .prev_proj_matrix = &state->view.param.matrix.prev.proj.elem[0][0],
-        },
-        .picking_offset = gl_picking_offset(*state),
-        .max_bond_length = max_bond_length,
-    };
-
-    draw_ops_timed(args, draw_ops, md_array_size(draw_ops), false, frame_alloc);
-
-    if (md_array_size(glyph_ops) > 0) {
-        args.picking_offset = gl_picking_offset_glyphs(*state);
-        draw_ops_timed(args, glyph_ops, md_array_size(glyph_ops), true, frame_alloc);
-    }
-
-    // The glyphs of the point sets, ray cast by a pass of their own, picking as their points
-    {
-        const PickingSpace* space = picking_handler_current_space(&state->picking_handler);
-        for (size_t i = 0; i < num_representations; ++i) {
-            const Representation& rep = state->representation.reps[i];
-            if (rep.type != RepresentationType::Glyphs || !representation_shown(*state, rep) || !rep.type_is_valid) continue;
-            const PickingRange* range = space ? picking_space_find_range(*space, PickingDomain_Glyph, rep.node.id) : nullptr;
-            if (!range) continue;
-            glyphs_draw(rep.glyphs, state->view.param, range->beg);
-        }
-    }
+    draw_batches(state, batches);
 
     // The VdW surfaces, ray cast sphere by sphere, picking as the atoms (updated where the picking is reserved)
     for (size_t i = 0; i < num_representations; ++i) {
@@ -8181,15 +7904,25 @@ static void draw_representations_opaque(ApplicationState* state) {
     }
 }
 
-// The glyph hovered, into the marks of the highlight
-static void draw_glyph_marks(ApplicationState* state) {
-    const bool ui = state->glyph_hover_ui.rep_id != 0;
-    const uint32_t rep_id = ui ? state->glyph_hover_ui.rep_id : state->glyph_hover.rep_id;
-    const uint32_t point  = ui ? state->glyph_hover_ui.point : state->glyph_hover.point;
-    if (!rep_id) return;
-    const Representation* rep = find_representation(state, rep_id);
-    if (!rep || rep->type != RepresentationType::Glyphs || !representation_shown(*state, *rep) || !rep->type_is_valid) return;
-    glyphs_draw_marks(rep->glyphs, point, state->gbuffer, state->view.param);
+// A surface which hides all that is behind it is drawn with the opaque geometry, into the G-buffer: lit, shadowed and
+// occluded as that is, rather than over it
+static bool surface_is_opaque(const md_float4_t& color) {
+    return color.w >= 0.999f;
+}
+
+// The isosurfaces of a representation, the opaque ones or the others
+static IsoDesc isosurfaces_of(const ElectronicStructureRepresentation& es, bool opaque) {
+    IsoDesc all;
+    electronic_structure_iso_desc_init(&all, es);
+    IsoDesc iso = {};
+    for (size_t i = 0; i < all.count; ++i) {
+        if (surface_is_opaque(all.colors[i]) != opaque) continue;
+        iso.values[iso.count] = all.values[i];
+        iso.colors[iso.count] = all.colors[i];
+        iso.optical_densities[iso.count] = all.optical_densities[i];
+        iso.count += 1;
+    }
+    return iso;
 }
 
 // What the opaque image under the isosurfaces depends on, as far as the mesh mode's accumulation is concerned:
@@ -8207,7 +7940,7 @@ static uint64_t opaque_scene_hash(const ApplicationState* state) {
         if (!shown) continue;
         h = md_hash64(&rep.type, sizeof(rep.type), h);
         h = md_hash64(&rep.sphere_fallback, sizeof(rep.sphere_fallback), h);
-        h = md_hash64(&rep.md_rep, sizeof(rep.md_rep), h);
+        h = md_hash64(&rep.node.id, sizeof(rep.node.id), h);
         h = md_hash64(&rep.scale, sizeof(rep.scale), h);
         h = md_hash64(&rep.bond_orders, sizeof(rep.bond_orders), h);
         h = md_hash64(&rep.chain_gaps, sizeof(rep.chain_gaps), h);
@@ -8231,6 +7964,16 @@ static uint64_t opaque_scene_hash(const ApplicationState* state) {
             // how it is drawn as a volume or on a plane (its isosurfaces are in what draws them)
             const ElectronicStructureRepresentation& es = rep.electronic_structure;
             h = md_hash64(&es.display, sizeof(es.display), h);
+            if (es.display == ElectronicStructureDisplay::Isosurface) {
+                // its opaque surfaces, which are part of that depth (those of its meshes are in their key below)
+                const IsoDesc iso = isosurfaces_of(es, true);
+                const uint64_t version = es.density_vol.tex_id ? volume::data_version(es.density_vol.tex_id) : 0;
+                h = md_hash64(iso.values, sizeof(float) * iso.count, h ^ iso.count);
+                h = md_hash64(&version, sizeof(version), h);
+                h = md_hash64(&es.rendering, sizeof(es.rendering), h);
+                h = md_hash64(&es.coloring, sizeof(es.coloring), h);
+                h = md_hash64(&es.col_hash, sizeof(es.col_hash), h);
+            }
             h = md_hash64(&es.cuts, sizeof(es.cuts), h);
             h = md_hash64(&es.slices, sizeof(es.slices), h);
             // the slices' edges: which is picked (its edge is drawn over the view instead), and whether they are drawn
@@ -8280,24 +8023,20 @@ static float isoline_px_per_point(const ApplicationState* state) {
     return h > 0.0f ? (float)state->gbuffer.height / h : 1.0f;
 }
 
-// The isosurfaces of every electronic structure representation as meshes, in one composite
-static bool draw_representations_transparent_mesh(ApplicationState* state) {
-    static constexpr size_t MAX_SURFACES = 256;
+// Once a frame: it is also what has the meshes made that are not there yet (electronic_structure_mesh_surfaces)
+static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state) {
+    static constexpr size_t MAX_SURFACES = 256;     // of a representation
     isomesh::Surface surfaces[MAX_SURFACES];
-    size_t num_surfaces = 0;
-    uint64_t scene_hash = opaque_scene_hash(state);
 
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
         if (rep.type != RepresentationType::ElectronicStructure || !representation_shown(*state, rep) || !rep.type_is_valid) continue;
         ElectronicStructureRepresentation& es = rep.electronic_structure;
-        if (es.display != ElectronicStructureDisplay::Isosurface) continue;
-        // the fields meshes are not made of: raycast (draw_representations_transparent)
-        if (!es_mesh_mode(state, es)) continue;
+        if (es.display != ElectronicStructureDisplay::Isosurface || !es_mesh_mode(state, es)) continue;
 
         IsoDesc iso;
         electronic_structure_iso_desc_init(&iso, es);
-        const size_t n = electronic_structure_mesh_surfaces(surfaces + num_surfaces, MAX_SURFACES - num_surfaces, state, &rep, iso);
+        const size_t n = electronic_structure_mesh_surfaces(surfaces, MAX_SURFACES, state, &rep, iso);
 
         // A field is evaluated at the vertices (Coloring_VertexField, set by electronic_structure_mesh_surfaces);
         // the colour volume spans the box of the density volume
@@ -8306,7 +8045,7 @@ static bool draw_representations_transparent_mesh(ApplicationState* state) {
         const bool use_colors = es.coloring == SurfaceColoring::AtomColors && es.color_vol.tex_id;
         const uint32_t colormap = use_field ? surface_field_colormap_texture(&es.field_vol, es.field_map.colormap) : 0;
         const IsolineDesc isolines = color_scale_isoline_desc(es.field_isolines, isoline_px_per_point(state));
-        for (size_t j = num_surfaces; j < num_surfaces + n; ++j) {
+        for (size_t j = 0; j < n; ++j) {
             isomesh::Surface& s = surfaces[j];
             s.world_to_volume = world_to_volume;
             if (s.coloring == isomesh::Coloring_VertexField) {
@@ -8318,20 +8057,30 @@ static bool draw_representations_transparent_mesh(ApplicationState* state) {
                 s.coloring = isomesh::Coloring_ColorVolume;
                 s.color_volume = es.color_vol.tex_id;
             }
+            if (surface_is_opaque(s.color)) {
+                md_array_push(out->opaque, s, frame_alloc);
+            } else {
+                md_array_push(out->translucent, s, frame_alloc);
+            }
         }
         // The contents of the colour volume (the vertex values are in the mesh's version)
-        if (use_colors) scene_hash = md_hash64(&es.col_hash, sizeof(es.col_hash), scene_hash);
-        if (use_field) scene_hash = md_hash64(&es.field_map.colormap, sizeof(es.field_map.colormap), scene_hash);
-        
-        num_surfaces += n;
+        if (use_colors) out->colors_hash = md_hash64(&es.col_hash, sizeof(es.col_hash), out->colors_hash);
+        if (use_field)  out->colors_hash = md_hash64(&es.field_map.colormap, sizeof(es.field_map.colormap), out->colors_hash);
     }
+}
 
+// The translucent ones, in one composite
+static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    if (md_array_size(meshes.translucent) == 0) {
+        isomesh::target_free(&iso_mesh_target);
+        return false;
+    }
     const isomesh::RenderDesc desc = {
         .render_target = {
-            .depth = state->gbuffer.tex.depth,
-            .color = state->gbuffer.tex.transparency_hdr,
-            .width = state->gbuffer.width,
-            .height = state->gbuffer.height,
+            .depth = state->gbuffer.depth,
+            .color = md_gl_gbuffer_radiance(&state->gbuffer),
+            .width = (uint32_t)state->gbuffer.width,
+            .height = (uint32_t)state->gbuffer.height,
             .clear_color = true,
         },
         .matrix = {
@@ -8339,26 +8088,83 @@ static bool draw_representations_transparent_mesh(ApplicationState* state) {
             .proj = state->view.param.matrix.curr.proj,
             .proj_no_jitter = state->view.param.matrix.curr.proj_no_jitter,
         },
-        .surfaces = surfaces,
-        .num_surfaces = num_surfaces,
+        .surfaces = meshes.translucent,
+        .num_surfaces = md_array_size(meshes.translucent),
         .shading = {
             .roughness = 0.3f,
             .ior = 1.5f,
-            .mode = state->visuals.shading.mode,
-            .ambient = state->visuals.shading.ambient,
-            .specular = state->visuals.shading.specular,
-            .colors = state->visuals.shading.colors,
-            .light = state->visuals.shading.light,
-            .environment = state->visuals.shading.environment,
+            .look = visuals_shading(*state),
         },
-        .scene_hash = scene_hash,
+        .scene_hash = md_hash64_combine(opaque_scene_hash(state), meshes.colors_hash),
         .keep_drawing = state->profiler_keep_isomeshes,
     };
-    if (num_surfaces == 0) {
-        isomesh::target_free(&iso_mesh_target);
-        return false;
-    }
     return isomesh::render(&iso_mesh_target, desc, &iso_mesh_converged);
+}
+
+// Whether the isosurfaces of a representation are raycast through its volume: those not drawn as meshes
+static bool isosurfaces_are_raycast(const ApplicationState* state, const Representation& rep) {
+    return rep.type == RepresentationType::ElectronicStructure && representation_shown(*state, rep) &&
+           rep.electronic_structure.display == ElectronicStructureDisplay::Isosurface && !es_mesh_mode(state, rep.electronic_structure);
+}
+
+// They, or some of them (iso, which has to outlive the desc), without a target
+static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, ElectronicStructureRepresentation* es, const IsoDesc& iso) {
+    const bool use_field = es->coloring == SurfaceColoring::Field && es->field_vol.tex_id;
+    return {
+        .render_target = {
+            .depth = state->gbuffer.depth,
+            .width = (uint32_t)state->gbuffer.width,
+            .height = (uint32_t)state->gbuffer.height,
+        },
+        .texture = {
+            .density_volume = es->density_vol.tex_id,
+            .color_volume = es->color_vol.tex_id,
+            .field_volume = use_field ? es->field_vol.tex_id : 0,
+            .field_colormap = use_field ? surface_field_colormap_texture(&es->field_vol, es->field_map.colormap) : 0,
+            .normal_volume = es_normals_of(es->density_vol.tex_id),
+        },
+        .matrix = {
+            .model = es->density_vol.texture_to_world,
+            .view = state->view.param.matrix.curr.view,
+            .proj = state->view.param.matrix.curr.proj,
+            .inv_proj = state->view.param.matrix.inv.proj,
+        },
+        .clip_volume = {
+            .min = {0,0,0},
+            .max = {1,1,1},
+        },
+        .iso = {
+            .count = iso.count,
+            .values = iso.values,
+            .colors = iso.colors,
+            .optical_densities = iso.optical_densities,
+            .use_color_volume = es->coloring == SurfaceColoring::AtomColors,
+            .use_field = use_field,
+            .exact = state->settings.exact_isosurfaces,
+        },
+        .field = {
+            .range_beg = es->field_map.range_beg,
+            .range_end = es->field_map.range_end,
+        },
+        .isolines = use_field ? color_scale_isoline_desc(es->field_isolines, isoline_px_per_point(state)) : IsolineDesc{},
+        .shading = {
+            .roughness = 0.3f,
+            .ior = 1.5f,
+            .look = visuals_shading(*state),
+        },
+    };
+}
+
+// The opaque isosurfaces, into the G-buffer with the other opaque geometry
+static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    isomesh::draw_opaque(meshes.opaque, md_array_size(meshes.opaque), state->view.param, state->gbuffer);
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        Representation& rep = state->representation.reps[i];
+        if (!isosurfaces_are_raycast(state, rep)) continue;
+        const IsoDesc iso = isosurfaces_of(rep.electronic_structure, true);
+        if (iso.count == 0) continue;
+        volume::draw_isosurfaces_opaque(isosurface_desc(state, &rep.electronic_structure, iso), state->view.param, state->gbuffer);
+    }
 }
 
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same
@@ -8403,8 +8209,8 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
             num_planes = es_volume_clip_planes(planes, es);
         }
         volume::DvrRenderDesc desc = {};
-        desc.render_target.depth = state->gbuffer.tex.depth;
-        desc.render_target.color = state->gbuffer.tex.transparency_hdr;
+        desc.render_target.depth = state->gbuffer.depth;
+        desc.render_target.color = md_gl_gbuffer_radiance(&state->gbuffer);
         desc.render_target.width = state->gbuffer.width;
         desc.render_target.height = state->gbuffer.height;
         desc.render_target.clear_color = !(target_written || written);
@@ -8432,159 +8238,57 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
     return written;
 }
 
-static bool draw_representations_transparent(ApplicationState* state) {
+static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     MD_ASSERT(state);
-    if (state->mold.sys.atom.count == 0) return false;
-
-    const size_t num_representations = md_array_size(state->representation.reps);
-    if (num_representations == 0) return false;
-
+    // The isosurfaces drawn as meshes first, then those raycast through their volume over them
     iso_mesh_converged = true;
-    bool written = false;
-    // The isosurfaces drawn as meshes first, then those raycast through their volume over them: as each
-    // representation has it, and whatever meshes are not made of (es_mesh_mode)
-    bool any_mesh = false;
-    for (size_t i = 0; i < num_representations; ++i) {
-        const Representation& rep = state->representation.reps[i];
-        any_mesh |= representation_shown(*state, rep) && rep.type == RepresentationType::ElectronicStructure &&
-                    rep.electronic_structure.display == ElectronicStructureDisplay::Isosurface && es_mesh_mode(state, rep.electronic_structure);
-    }
-    if (any_mesh) {
-        written = draw_representations_transparent_mesh(state);
-    } else {
-        isomesh::target_free(&iso_mesh_target);
-    }
+    bool written = draw_iso_meshes_transparent(state, meshes);
 
-    for (size_t i = 0; i < num_representations; ++i) {
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
-        if (!representation_shown(*state, rep)) continue;
-        if (rep.type == RepresentationType::ElectronicStructure && rep.electronic_structure.display == ElectronicStructureDisplay::Isosurface &&
-            !es_mesh_mode(state, rep.electronic_structure)) {
-            const bool use_field = rep.electronic_structure.coloring == SurfaceColoring::Field && rep.electronic_structure.field_vol.tex_id;
-            IsoDesc iso;
-            electronic_structure_iso_desc_init(&iso, rep.electronic_structure);
+        if (!isosurfaces_are_raycast(state, rep)) continue;
+        ElectronicStructureRepresentation& es = rep.electronic_structure;
 
 #if VIAMD_RECOMPUTE_ORBITAL_PER_FRAME
-            flag_representation_as_dirty(&state->representation.reps[i]);
+        flag_representation_as_dirty(&rep);
 #endif
-
-            volume::IsoRenderDesc desc = {
-                .render_target = {
-                    .depth = state->gbuffer.tex.depth,
-                    .color = state->gbuffer.tex.transparency_hdr,
-                    .width = state->gbuffer.width,
-                    .height = state->gbuffer.height,
-                    .clear_color = !written,
-                },
-                .texture = {
-                    .density_volume = rep.electronic_structure.density_vol.tex_id,
-                    .color_volume = rep.electronic_structure.color_vol.tex_id,
-                    .field_volume = use_field ? rep.electronic_structure.field_vol.tex_id : 0,
-                    .field_colormap = use_field ? surface_field_colormap_texture(&rep.electronic_structure.field_vol, rep.electronic_structure.field_map.colormap) : 0,
-                    .normal_volume = es_normals_of(rep.electronic_structure.density_vol.tex_id),
-                },
-                .matrix = {
-                    .model = rep.electronic_structure.density_vol.texture_to_world,
-                    .view = state->view.param.matrix.curr.view,
-                    .proj = state->view.param.matrix.curr.proj,
-                    .inv_proj = state->view.param.matrix.inv.proj,
-                },
-                .clip_volume = {
-                    .min = {0,0,0},
-                    .max = {1,1,1},
-                },
-                .iso = {
-                    .count = iso.count,
-                    .values = iso.values,
-                    .colors = iso.colors,
-                    .optical_densities = iso.optical_densities,
-                    .use_color_volume = rep.electronic_structure.coloring == SurfaceColoring::AtomColors,
-                    .use_field = use_field,
-                    .exact = state->settings.exact_isosurfaces,
-                },
-                .field = {
-                    .range_beg = rep.electronic_structure.field_map.range_beg,
-                    .range_end = rep.electronic_structure.field_map.range_end,
-                },
-                .isolines = use_field ? color_scale_isoline_desc(rep.electronic_structure.field_isolines, isoline_px_per_point(state)) : IsolineDesc{},
-                .shading = {
-                    .roughness = 0.3f,
-                    .ior = 1.5f,
-                    .mode = state->visuals.shading.mode,
-                    .ambient = state->visuals.shading.ambient,
-                    .specular = state->visuals.shading.specular,
-                    .colors = state->visuals.shading.colors,
-                    .light = state->visuals.shading.light,
-                    .environment = state->visuals.shading.environment,
-                },
-            };
-
-            if (volume::render_isosurfaces(desc)) {
-                written = true;
-            }
-
 #if MD_DEBUG
-            {
-				immediate::Scope scope(state->gfx.world, "debug_electronic_structure");
-                immediate::box_wireframe(scope, { 0,0,0 }, { 1,1,1 }, rep.electronic_structure.density_vol.texture_to_world, immediate::COLOR_BLACK);
-            }
+        // Drawn with the next frame's
+        md_gl_list_box(&state->gfx.world, { 0,0,0 }, { 1,1,1 }, &es.density_vol.texture_to_world, 0xFF000000);
 #endif
-        }
+
+        const IsoDesc iso = isosurfaces_of(es, false);
+        if (iso.count == 0) continue;
+        volume::IsoRenderDesc desc = isosurface_desc(state, &es, iso);
+        desc.render_target.color = md_gl_gbuffer_radiance(&state->gbuffer);
+        desc.render_target.clear_color = !written;
+        written |= volume::render_isosurfaces(desc);
     }
     return draw_representations_volumes(state, written) || written;
 }
 
-static void draw_representations_marks(ApplicationState* data) {
-    md_gl_draw_op_t* draw_ops = 0;
-    md_gl_draw_op_t* glyph_ops = 0;
+static void draw_representations_marks(ApplicationState* state) {
+    const float max_bond_length = bond_length_limit(state);
+
     // In the copies as the opaque pass draws them (the periodic images, an assembly), so the selected and highlighted
-    // atoms show in them too
-    for (size_t i = 0; i < md_array_size(data->representation.reps); ++i) {
-        const Representation& rep = data->representation.reps[i];
-
-        if (rep.type > RepresentationType::Cartoon && rep.type != RepresentationType::Bonds) continue;
-        if (rep.type == RepresentationType::Cartoon && representation_shown(*data, rep) && rep.type_is_valid && !rep.sphere_fallback) {
-            const size_t beg = md_array_size(glyph_ops);
-            representation_glyph_draw_ops(&glyph_ops, *data, rep, frame_alloc);
-            place_ops(&glyph_ops, beg, *data, rep, true, frame_alloc);
-            if (data->mold.sys.protein_backbone.range.count == 0) continue;
-        }
-
-        if (representation_shown(*data, rep) && rep.type_is_valid) {
-            // The op of the opaque pass: its depth tells the marks in view from those behind it, so the geometry must
-            // be the same, the bond orders too
-            const size_t beg = md_array_size(draw_ops);
-            if (rep.type != RepresentationType::Bonds) {
-                md_array_push(draw_ops, representation_draw_op(rep), frame_alloc);
-            }
-            representation_weak_bond_draw_ops(&draw_ops, *data, rep, frame_alloc);
-            place_ops(&draw_ops, beg, *data, rep, false, frame_alloc);
+    // atoms show in them too. The same batches: their depth tells the marks in view from those behind it. And the glyph
+    // hovered, in a window or in the view.
+    const bool     glyph_ui    = state->glyph_hover_ui.rep_id != 0;
+    const uint32_t glyph_rep   = glyph_ui ? state->glyph_hover_ui.rep_id : state->glyph_hover.rep_id;
+    const uint32_t glyph_point = glyph_ui ? state->glyph_hover_ui.point  : state->glyph_hover.point;
+    md_array(md_gl_batch_t) batches = 0;
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        Representation& rep = state->representation.reps[i];
+        if (!representation_shown(*state, rep) || !rep.type_is_valid) continue;
+        if (rep.type <= RepresentationType::Cartoon || rep.type == RepresentationType::Bonds) {
+            place_representation(&batches, state, rep, max_bond_length);
+        } else if (rep.type == RepresentationType::Glyphs && rep.node.id == glyph_rep) {
+            glyphs_set_highlight(&rep.glyphs, glyph_point);
+            md_gl_batch_t batch;
+            if (glyphs_batch(&batch, rep.glyphs, 0)) md_array_push(batches, batch, frame_alloc);
         }
     }
 
-    const float max_bond_length = bond_length_limit(data);
-
-    // Unjittered: the marks are put over the image made from the jittered frames, which shows the scene still
-    md_gl_draw_args_t args = {
-        .shaders = data->gl.shaders_marks,
-        .draw_operations = {
-            .count = md_array_size(draw_ops),
-            .ops = draw_ops,
-        },
-        .view_transform = {
-            .view_matrix = &data->view.param.matrix.curr.view.elem[0][0],
-            .proj_matrix = &data->view.param.matrix.curr.proj_no_jitter.elem[0][0],
-        },
-        .picking_offset = gl_picking_offset(*data),
-        .atom_mask = AtomBit_Marked | AtomBit_Visible,
-		.max_bond_length = max_bond_length,
-    };
-
-    md_gl_draw(&args);
-
-    if (md_array_size(glyph_ops) > 0) {
-        args.draw_operations = { .count = md_array_size(glyph_ops), .ops = glyph_ops };
-        args.picking_offset = gl_picking_offset_glyphs(*data);
-        md_gl_draw(&args);
-    }
+    const md_gl_frame_t frame = main_frame(state, batches, false);
+    md_gl_draw_marks(&frame);
 }

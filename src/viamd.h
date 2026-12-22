@@ -30,10 +30,12 @@
 #include <app/application.h>
 #include <gfx/camera.h>
 #include <gfx/camera_utils.h>
-#include <gfx/gbuffer.h>
+#include <gfx/gl.h>
+#include <md_gl_gbuffer.h>
+#include <md_gl_list.h>
+#include <md_gl_mol.h>
+#include <md_gl_post.h>
 #include <gfx/view_param.h>
-#include <gfx/postprocessing_utils.h>
-#include <gfx/immediate_draw_utils.h>
 
 #include <task_system.h>
 #include <surface_field.h>
@@ -122,7 +124,7 @@ constexpr PickingDomainID PickingDomain_Ring = HASH_STR_LIT64("picking domain ri
 // the part of a tube around a control point. A hit names the point (cartoon_glyphs_picked_point) and resolves to the
 // residue it stands for.
 constexpr PickingDomainID PickingDomain_CartoonGlyph = HASH_STR_LIT64("picking domain cartoon glyph");
-// The gap of a chain over a break (md_gl_mol_set_chain_gaps): the dashed line where residues are missing. A hit names
+// The gap of a chain over a break (md_gl_rep_t chain_gaps): the dashed line where residues are missing. A hit names
 // the residue before the break (MD_RESIDUE_FLAG_BREAK_AFTER) and resolves to it and the one after it.
 constexpr PickingDomainID PickingDomain_ChainGap = HASH_STR_LIT64("picking domain chain gap");
 // A point of a point set drawn as glyphs (glyphs.h), keyed by the representation: what its glyph picks as. The index is
@@ -222,22 +224,10 @@ enum class ElectronicStructureSpin {
     Count
 };
 
-// These bits are a compressed form of flags which are passed onto rendering as the rendering only supports 8-bits
-enum AtomBit_ {
-    AtomBit_None        = 0,
-    AtomBit_Highlighted = 1u << 0,
-    AtomBit_Selected    = 1u << 1,
-    AtomBit_Visible     = 1u << 2,
-    AtomBit_Marked      = 1u << 3,  // Highlighted or selected: the atoms the mark pass draws (md_gl's atom mask takes all its bits)
-    AtomBit_Dimmed      = 1u << 4,  // Not selected while something is: drawn with less of its colour (selection.color.saturation)
-    // The group of the highlight an atom is in, of HIGHLIGHT_GROUP_COLORS (selection.highlight_groups): which colour it
-    // is marked in. 0 when the highlight has no groups.
-    AtomBit_GroupShift  = 5,
-    AtomBit_GroupMask   = 7u << AtomBit_GroupShift,
-};
-
-// The colours the groups of the highlight are marked in, in turn: two groups fewer than this apart differ in colour
+// The colours the groups of the highlight are marked in, in turn: two groups fewer than this apart differ in colour. As many as
+// the flags of an atom tell apart
 #define HIGHLIGHT_GROUP_COLORS 8
+static_assert(HIGHLIGHT_GROUP_COLORS == (MD_GL_FLAG_GROUP_MASK >> MD_GL_FLAG_GROUP_SHIFT) + 1);
 
 enum MolBit_ {
     MolBit_None                     = 0,
@@ -246,7 +236,7 @@ enum MolBit_ {
     MolBit_DirtyFlags               = 1u << 3,
     MolBit_DirtyBonds               = 1u << 4,
     MolBit_ClearVelocity            = 1u << 5,
-    MolBit_ResetBackboneHistory     = 1u << 6,  // The positions jumped: the backbone orientation starts over (md_gl_mol_reset_backbone_history)
+    MolBit_ResetBackboneHistory     = 1u << 6,  // The positions jumped: the backbone orientation starts over (md_gl_spline_reset)
 };
 
 enum class RepresentationType {
@@ -591,7 +581,7 @@ enum class BondColorMode {
     Count,
 };
 
-// Which bonds a Bonds representation draws dashed, each in the style of its kind (md_gl_dashes_t, BOND DASHES in md_gl.h)
+// Which bonds a Bonds representation draws dashed, each in the style of its kind (md_gl_dashes_t, BOND DASHES in md_gl_mol.h)
 enum class BondDashes {
     ByKind,     // Those which are not covalent: coordinate bonds, hydrogen bonds, interactions
     None,
@@ -1157,10 +1147,13 @@ struct Representation {
     // What it shows: what its filter picked when it was last valid, kept while the filter or its context is not
     // (representation_filter_invalid); empty when it has not been valid since the system was loaded
     md_bitset_t atom_mask = {};
-    md_gl_rep_t md_rep = {};
-    // The representation of the cartoon of the lipids and nucleic acids (CartoonGlyphs), drawn by a Cartoon, and whether
+    // What md_gl draws it with: the colors of the atoms, of alpha 0 for those it does not show, and its weak bonds
+    // (representation_set_weak_bonds)
+    md_gl_buffer_t gl_color = {};
+    md_gl_bonds_t  gl_bonds = {};
+    // The colors of the cartoon of the lipids and nucleic acids (CartoonGlyphs), drawn by a Cartoon, and whether
     // it shows any of them (a cartoon of proteins alone draws none)
-    md_gl_rep_t glyph_rep = {};
+    md_gl_buffer_t glyph_color = {};
     bool glyphs_shown = false;
 
     bool enabled = true;            // its own switch: it is shown when every group around it is too (representation_shown)
@@ -1194,8 +1187,8 @@ struct Representation {
 	BondColorMode bond_color = BondColorMode::NearestAtom;
     float  bond_sharpness = 0.5f; // 0 = sharper, 1 = smoother
 	md_float4_t bond_base_color = { 1.0f, 1.0f, 1.0f, 1.0f };
-    bool   bond_orders = true;    // Licorice, ball and stick: double and triple bonds, aromatic and delocalized bonds (md_gl_mol_set_bond_orders)
-    bool   chain_gaps = true;     // Cartoon, ribbons, licorice, ball and stick: a dashed line over each break of a chain (md_gl_mol_set_chain_gaps)
+    bool   bond_orders = true;    // Licorice, ball and stick: double and triple bonds, aromatic and delocalized bonds (md_gl_mol_set_bonds)
+    bool   chain_gaps = true;     // Cartoon, ribbons, licorice, ball and stick: a dashed line over each break of a chain
     bool   elastic_bonds = false; // Licorice, ball and stick: the elastic bonds (MD_BOND_KIND_ELASTIC), springs of the force field such as an elastic network, which are not bonds of the molecules
     bool   interaction_bonds = true; // Licorice, ball and stick: the interactions of the system among its atoms, dashed and thinner than its sticks. Off where a Bonds representation is to draw them instead
     bool   coordinate_bonds_dashed = true; // Licorice, ball and stick: the coordinate bonds (MD_BOND_KIND_COORDINATE) dashed, rather than sticks
@@ -1267,7 +1260,7 @@ struct PickingSpace {
 };
 
 struct PickingReadbackSlot {
-    uint32_t color_pbo = 0;
+    uint32_t pick_pbo = 0;
     uint32_t depth_pbo = 0;
     
     uint32_t submitted_frame_idx = 0;
@@ -1504,13 +1497,12 @@ struct ApplicationState {
         md_array(md_float4x4_t)   assembly_transforms  = 0;
         md_array(uint32_t) assembly_copy_offset = 0;
 
-        // Of the assembly shown, the instances of each group as a subset of the molecule (md_gl_subset_t), which its
-        // copies draw, and the subset of the cartoon glyphs which that makes. A group of all instances has none (0): the
-        // whole molecule. Made when another assembly is shown, or another system (assembly_subsets_update).
+        // Of the assembly shown, the instances of each group as a subset of the atoms (md_gl_subset_t), which its
+        // copies draw, and the subset of the points of the cartoon glyphs which that makes. A group of all instances has none
+        // ({}): the whole system. Made when another assembly is shown, or another system (assembly_subsets_update).
         md_array(md_gl_subset_t) assembly_subsets       = 0;
         md_array(md_gl_subset_t) assembly_glyph_subsets = 0;
-        int      assembly_subsets_of  = -1;     // The assembly they are of, of the molecule
-        uint32_t assembly_subsets_mol = 0;      // (md_gl_mol_t id)
+        int assembly_subsets_of = -1;           // The assembly they are of
     } view;
 
     struct {
@@ -1522,8 +1514,7 @@ struct ApplicationState {
     } screenshot;
 
     struct {
-        md_gl_shaders_t shaders = {};
-        md_gl_shaders_t shaders_marks = {};    // The marks of the selection and the highlight (the mark pass)
+        md_gl_post_t* post = nullptr;              // Of the main view, whose history it keeps, and of the components' (which have none)
     } gl;
 
     // --- MDLIB DATA ---
@@ -1536,7 +1527,7 @@ struct ApplicationState {
         // interpolate_system_state), never read back and kept nowhere else.
         md_gl_mol_t         gl_mol = {};
         // The spheres, tubes and capsules of the cartoon of the lipids and nucleic acids, built from sys beside gl_mol
-        // and derived from its atoms on the GPU (see cartoon_glyphs.h)
+        // and placed from its atoms (see cartoon_glyphs.h)
         CartoonGlyphs       cartoon_glyphs = {};
         md_system_t         sys = {};
         SystemInference     inference;
@@ -1655,7 +1646,7 @@ struct ApplicationState {
         // How the selected and the highlighted atoms are marked over the image, in display colours (see render()): a
         // tint where they are in view, a fainter fill where they are behind something else, and the outline of their
         // silhouette, in view or not. The alpha is how much of the colour. While something is selected, the atoms that
-        // are not keep 'saturation' of their colour (AtomBit_Dimmed): the scene, not what is drawn over it.
+        // are not keep 'saturation' of their colour (MD_GL_FLAG_DIMMED): the scene, not what is drawn over it.
         struct {
             struct {
                 md_float4_t visible = {0.15f, 0.40f, 1.00f, 0.35f};
@@ -1682,13 +1673,13 @@ struct ApplicationState {
                 {0.95f, 0.20f, 0.20f},  // red
             };
 
-            float saturation = 0.3f;        // Taken into the G-buffer's shaders as they are made (output_snippet)
+            float saturation = 0.3f;        // What the dimmed atoms keep of their colour (md_gl_frame_t)
         } color;
 
         double highlight_time = 0.0;        // when a highlight last appeared where there was none (ImGui::GetTime()): it fades in from there
 
         // The groups of the highlight, when what set it has them: the elements of the expression hovered, residue(:) a
-        // group per residue. Group i is marked in colour i % HIGHLIGHT_GROUP_COLORS (AtomBit_GroupMask): 0 is the
+        // group per residue. Group i is marked in colour i % HIGHLIGHT_GROUP_COLORS (MD_GL_FLAG_GROUP_MASK): 0 is the
         // highlight's own, k > 0 color.highlight_groups[k - 1]. Not owned: set with the highlight every frame
         // (script_vis_update), cleared at its start. key: what they are, 0 for none.
         struct {
@@ -1720,12 +1711,20 @@ struct ApplicationState {
     } selection;
 
     // --- GBUFFER ---
-    // Primary gbuffer
-    GBuffer gbuffer {};
+    // Primary gbuffer: of the size of the view, or smaller by the render scale
+    md_gl_gbuffer_t gbuffer {};
+    md_gl_marks_t   marks {};           // Of the selection and the highlight, of the size of the view
+
+    // The image of the view as it was made last, before the marks (md_gl_post_present)
+    struct {
+        int width = 0, height = 0;
+        uint32_t fbo = 0;
+        uint32_t tex = 0;
+    } image;
 
     struct {
-		immediate::Queue* world = nullptr;
-		immediate::Queue* overlay = nullptr;
+        md_gl_list_t world {};          // Shapes of the scene, into the G-buffer
+        md_gl_list_t overlay {};        // over the image
     } gfx;
 
     // --- PICKING ---
@@ -1739,7 +1738,7 @@ struct ApplicationState {
     PickingRange   picking_range_gap {};    // Reserved picking range for the gaps of the chains, one index per residue
 
     // The glyph under the cursor (PickingDomain_Glyph): its representation's id and its point. Marked in the marks of the
-    // highlight (glyphs_draw_marks). rep_id 0: none.
+    // highlight (glyphs_set_highlight). rep_id 0: none.
     struct {
         uint32_t rep_id = 0;
         uint32_t point  = 0;
@@ -1803,8 +1802,8 @@ struct ApplicationState {
         } background;
 
         struct {
-            postprocess_pipeline::ShadingMode mode = postprocess_pipeline::ShadingMode_PhysicallyBased;
-            postprocess_pipeline::ColorSpace colors = postprocess_pipeline::ColorSpace_Linear;   // the look the colours had before
+            md_gl_shading_mode_t mode = MD_GL_SHADING_PHYSICAL;
+            md_gl_colors_t colors = MD_GL_COLORS_LINEAR;   // the look the colours had before
             float light = 1.0f;         // strength of the directional light
             float environment = 1.0f;   // strength of the light from the surroundings (physically based)
             float ambient = 0.3f;       // basic
@@ -1821,7 +1820,7 @@ struct ApplicationState {
         struct { 
             bool enabled = true;
             float intensity = 5.0f;
-            postprocess_pipeline::SsaoMode mode = postprocess_pipeline::SsaoMode_Performance;
+            md_gl_ao_mode_t mode = MD_GL_AO_PERFORMANCE;
         } ssao;
 
         bool occlusion_temporal = true; // accumulate the shadows and the ambient occlusion over frames
@@ -1836,7 +1835,7 @@ struct ApplicationState {
 
         struct {
             bool enabled = true;
-            postprocess_pipeline::Tonemapper tonemapper = postprocess_pipeline::Tonemapper_ACES;   // the look the shading had before
+            md_gl_curve_t tonemapper = MD_GL_CURVE_ACES;   // the look the shading had before
             float exposure = 1.0f;
             float gamma = 2.2f;
         } tonemapping;
@@ -2115,13 +2114,13 @@ struct ApplicationState {
     // --- LAZY RENDERING ---
     // The main view's image is made again only when what it is made from changes (scene_key), and for as many frames
     // after as it takes to settle (the TAA's history, the temporal ambient occlusion, the meshed isosurfaces); else the
-    // image made last (gbuffer.tex.image) is shown again. Input (a click, a drag, a key, the wheel) counts as a change:
+    // image made last (image) is shown again. Input (a click, a drag, a key, the wheel) counts as a change:
     // what it edits need not be in the key. The marks are drawn again when they change, the scene or not.
     struct {
         uint64_t scene_key = 0;         // of the image kept
         uint64_t marks_key = 0;         // of the marks kept, 0 for none
         uint32_t settle_frames = 0;     // still to make after the last change
-        bool image_valid = false;       // gbuffer.tex.image holds the scene (not after the G-buffer is made anew)
+        bool image_valid = false;       // image holds the scene (not after it is made anew)
         uint64_t version = 0;           // render_invalidate()
 
         // Of the main loop's: for the keys
@@ -2495,8 +2494,6 @@ static inline uint64_t generate_fingerprint() {
 }
 
 void draw_picking_tooltip_window(const PickingHit& hit, const ApplicationState& state);
-
-//void extract_picking_data(PickingData& out_picking, GBuffer& gbuffer, const md_float2_t& coord, const md_float4x4_t& inv_MVP);
 
 void interrupt_async_tasks(ApplicationState* state);
 
@@ -3090,46 +3087,46 @@ bool picking_range_reserve(PickingRange* out_range, PickingSpace* space, Picking
 // The range a keyed object was given this frame, or NULL when it was not reserved one.
 const PickingRange* picking_space_find_range(const PickingSpace& space, PickingDomainID domain, uint64_t key);
 
-// The picking offsets for drawing the system with md_gl, one per reserved range. Every md_gl_draw of the system takes
-// them from here: a base left at 0 makes that kind write into the atom range and pick as the wrong atoms.
-static inline md_gl_picking_offset_t gl_picking_offset(const ApplicationState& state) {
+// How the views are lit: the visuals as md_gl_post.h has them, which the surfaces lit as they are drawn use too
+static inline md_gl_shading_t visuals_shading(const ApplicationState& state) {
+    const auto& s = state.visuals.shading;
     return {
-        .atom_base     = state.picking_range_atom.beg,
-        .bond_base     = state.picking_range_bond.beg,
-        .backbone_base = state.picking_range_backbone.beg,
-        .ring_base     = state.picking_range_ring.beg,
-        .gap_base      = state.picking_range_gap.beg,
+        .mode        = s.mode,
+        .colors      = s.colors,
+        .light       = s.light,
+        .environment = s.environment,
+        .ambient     = s.ambient,
+        .specular    = s.specular,
     };
 }
 
-// The picking offsets for drawing the glyphs of the cartoon of the lipids and nucleic acids (CartoonGlyphs), a molecule of
-// their own: their spheres and capsules write the index of a point, their tubes that of a control point after the points,
-// their slabs their index after those (cartoon_glyphs_picked_point)
-static inline md_gl_picking_offset_t gl_picking_offset_glyphs(const ApplicationState& state) {
-    return {
-        .atom_base     = state.picking_range_glyph.beg,
-        .bond_base     = state.picking_range_glyph.beg,
-        .backbone_base = state.picking_range_glyph.beg + state.mold.cartoon_glyphs.num_points,
-        .ring_base     = state.picking_range_glyph.beg + state.mold.cartoon_glyphs.num_points + state.mold.cartoon_glyphs.num_tube_points,
-    };
+// What the views of the components share with the main view: how they are lit and shown. The rest is off, but for FXAA.
+static inline md_gl_post_settings_t visuals_post_settings(const ApplicationState& state) {
+    const auto& v = state.visuals;
+    md_gl_post_settings_t s = {};
+    s.background = v.background.color;
+    s.shading    = visuals_shading(state);
+    s.tonemap    = { .enabled = v.tonemapping.enabled, .curve = v.tonemapping.tonemapper, .exposure = v.tonemapping.exposure, .gamma = v.tonemapping.gamma };
+    s.fxaa       = true;
+    return s;
 }
 
-// The marks of the selection and the highlight as post-processing puts them over the image (Settings::marks, from
-// selection.color). highlight: how much of the highlight shows; outline_step: the outline's width, about half of it
-static inline void marks_settings(postprocess_pipeline::Settings* settings, const ApplicationState& state, float highlight, int outline_step) {
+// The marks of the selection and the highlight as they are put over an image, from
+// selection.color. highlight: how much of the highlight shows; outline_step: the outline's width, about half of it
+static inline md_gl_marks_style_t marks_style(const ApplicationState& state, float highlight, int outline_step) {
     const auto& c = state.selection.color;
-    settings->marks.visible[0] = c.selection.visible;
-    settings->marks.hidden[0]  = c.selection.hidden;
-    settings->marks.outline[0] = c.selection.outline;
-    settings->marks.visible[1] = c.highlight.visible;
-    settings->marks.hidden[1]  = c.highlight.hidden;
-    settings->marks.outline[1] = c.highlight.outline;
-    static_assert(sizeof(settings->marks.groups) == sizeof(c.highlight_groups), "A colour for each group after the first");
+    md_gl_marks_style_t s = {
+        .visible = { c.selection.visible, c.highlight.visible },
+        .hidden  = { c.selection.hidden,  c.highlight.hidden },
+        .outline = { c.selection.outline, c.highlight.outline },
+    };
+    static_assert(sizeof(s.groups) == sizeof(c.highlight_groups), "A colour for each group after the first");
     for (int i = 0; i < HIGHLIGHT_GROUP_COLORS - 1; ++i) {
-        settings->marks.groups[i] = c.highlight_groups[i];
+        s.groups[i] = c.highlight_groups[i];
     }
-    settings->marks.highlight = highlight;
-    settings->marks.outline_step = outline_step;
+    s.highlight = highlight;
+    s.outline_step = outline_step;
+    return s;
 }
 
 void picking_surface_init(PickingSurface* surface, PickingSourceID source);

@@ -186,6 +186,12 @@ static void APIENTRY gl_callback(GLenum source, GLenum type, GLuint id, GLenum s
         return;
     }
 
+    // Nor what NVIDIA warns of in every frame that is as it should be, with the picking of the G-buffer an integer
+    // buffer: it cleared with no program in use, and blending on for the color buffer beside it alone (glEnablei)
+    if (source == GL_DEBUG_SOURCE_API && type == GL_DEBUG_TYPE_OTHER && (id == 131220 || id == 131140)) {
+        return;
+    }
+
     // A bad call inside the render loop repeats every frame. Report the 1st, 10th,
     // 100th ... occurrence of a given id and drop the rest, so a persistent error
     // stays visible without burying everything else.

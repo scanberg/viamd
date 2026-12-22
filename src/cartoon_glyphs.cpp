@@ -814,7 +814,7 @@ static void build_nucleic_acids(GlyphBuilder& b, const md_system_t& sys) {
     md_temp_end(temp);
 }
 
-void cartoon_glyphs_init(CartoonGlyphs* g, const md_system_t& sys, md_gl_mol_t gl_mol, md_allocator_i* alloc) {
+void cartoon_glyphs_init(CartoonGlyphs* g, const md_system_t& sys, md_allocator_i* alloc) {
     MD_ASSERT(g);
     MD_ASSERT(alloc);
     cartoon_glyphs_free(g);
@@ -834,36 +834,53 @@ void cartoon_glyphs_init(CartoonGlyphs* g, const md_system_t& sys, md_gl_mol_t g
     g->num_spheres     = 0;
     for (uint32_t i = 0; i < g->num_points; ++i) g->num_spheres += g->point_radius[i] > 0.0f ? 1 : 0;
     g->num_source_atoms = (uint32_t)sys.atom.count;
-    if (g->num_points == 0 || gl_mol.id == 0) return;
+}
 
-    g->gl_mol = md_gl_mol_create_particles(g->num_points);
-    md_gl_mol_set_atom_radius(g->gl_mol, 0, g->num_points, g->point_radius, 0);
+void cartoon_glyphs_upload(CartoonGlyphs* g) {
+    MD_ASSERT(g);
+    if (!cartoon_glyphs_valid(*g)) return;
+    md_gl_points_set_radius(&g->points, g->point_radius, g->num_points);
 
-    static_assert(sizeof(int32_t) == sizeof(uint32_t), "The atom indices are passed as unsigned");
-    md_gl_mol_set_derived(g->gl_mol, gl_mol, g->point_offset, (const uint32_t*)g->point_atom, g->point_weight, (const uint32_t*)g->point_ref);
+    md_temp_scope_t temp = md_temp_begin();
+    MD_DEFER { md_temp_end(temp); };
 
     if (g->num_tubes > 0) {
-        const md_gl_tubes_t tubes = {
-            .count    = g->num_tubes,
-            .offset   = g->tube_offset,
-            .particle = g->tube_point,
-            .radius   = g->tube_radius,
-            .flat     = g->tube_flat,
-            .face     = g->tube_face,
-            .side     = g->tube_side,
-            .through  = g->tube_through,
-        };
-        md_gl_mol_set_tubes(g->gl_mol, &tubes);
+        md_gl_spline_point_t* points = md_temp_alloc_array(temp, md_gl_spline_point_t, g->num_tube_points);
+        for (uint32_t t = 0; t < g->num_tubes; ++t) {
+            const uint32_t through = g->tube_through[t] ? MD_GL_SPLINE_THROUGH : 0;
+            for (uint32_t i = g->tube_offset[t]; i < g->tube_offset[t + 1]; ++i) {
+                const uint32_t p = g->tube_point[i], face = g->tube_face[i], side = g->tube_side[i];
+                points[i] = { .point = p, .from = p, .to = p, .flags = through };
+                if (face != UINT32_MAX) {
+                    points[i].to = face;
+                    points[i].flags |= MD_GL_SPLINE_FACE;
+                } else if (side != UINT32_MAX) {
+                    points[i].to = side;
+                    points[i].flags |= MD_GL_SPLINE_SIDE;
+                }
+            }
+        }
+        md_gl_spline_init(&g->tubes, g->num_tubes, g->tube_offset, points, g->alloc);
+        md_gl_spline_set_tube(&g->tubes, g->tube_radius, g->tube_flat);
     }
     if (g->num_slabs > 0) {
-        md_gl_mol_set_slabs(g->gl_mol, g->num_slabs, g->slab_offset, g->slab_point);
+        md_gl_polygon_t* slabs = md_temp_alloc_array(temp, md_gl_polygon_t, g->num_slabs);
+        for (uint32_t s = 0; s < g->num_slabs; ++s) {
+            const uint32_t n = MD_MIN(g->slab_offset[s + 1] - g->slab_offset[s], (uint32_t)MD_COUNTOF(slabs[s].point));
+            slabs[s] = { .id = s, .count = n };
+            for (uint32_t k = 0; k < n; ++k) {
+                slabs[s].point[k] = g->slab_point[g->slab_offset[s] + k];
+            }
+        }
+        md_gl_index_set_polygons(&g->slabs, slabs, g->num_slabs, g->alloc);
     }
-    g->positions_valid = false;
 }
 
 void cartoon_glyphs_free(CartoonGlyphs* g) {
     MD_ASSERT(g);
-    if (g->gl_mol.id) md_gl_mol_destroy(g->gl_mol);
+    md_gl_points_free(&g->points);
+    md_gl_spline_free(&g->tubes);
+    md_gl_index_free(&g->slabs);
     if (g->alloc) {
         md_array_free(g->point_offset, g->alloc);
         md_array_free(g->point_atom, g->alloc);
@@ -887,39 +904,66 @@ void cartoon_glyphs_free(CartoonGlyphs* g) {
     *g = CartoonGlyphs{};
 }
 
-void cartoon_glyphs_update_positions(CartoonGlyphs* g, const md_system_state_t& state) {
+void cartoon_glyphs_update_positions(CartoonGlyphs* g, const md_system_state_t& state, const float pbc_ext[3]) {
     MD_ASSERT(g);
-    if (!cartoon_glyphs_valid(*g)) return;
-    const md_unitcell_t* cell = md_unitcell_flags(&state.unitcell) ? &state.unitcell : nullptr;
-    // The positions on the CPU only place the tubes for their culling, and must be those of every atom
-    const md_float3_t* xyz = (state.xyz && state.num_atoms >= g->num_source_atoms) ? state.xyz : nullptr;
-    md_gl_mol_compute_derived(g->gl_mol, cell, xyz);
+    if (!cartoon_glyphs_valid(*g) || !state.xyz || state.num_atoms < g->num_source_atoms) return;
+    md_temp_scope_t temp = md_temp_begin();
+    MD_DEFER { md_temp_end(temp); };
+
+    const uint32_t cell_flags = md_unitcell_flags(&state.unitcell);
+    md_float3x3_t A = {}, I = {};
+    md_unitcell_A_extract_float(A.elem, &state.unitcell);
+    const bool wrap = (cell_flags & MD_UNITCELL_PBC_ALL) && fabsf(md_float3x3_determinant(A)) > 1.0e-6f;
+    if (wrap) md_unitcell_I_extract_float(I.elem, &state.unitcell);
+    const float periodic[3] = {
+        cell_flags & MD_UNITCELL_PBC_X ? 1.0f : 0.0f,
+        cell_flags & MD_UNITCELL_PBC_Y ? 1.0f : 0.0f,
+        cell_flags & MD_UNITCELL_PBC_Z ? 1.0f : 0.0f,
+    };
+
+    md_float3_t* xyz = md_temp_alloc_array(temp, md_float3_t, g->num_points);
+    for (uint32_t i = 0; i < g->num_points; ++i) {
+        // Relative to the reference, each atom in its image nearest to it
+        const md_float3_t ref = state.xyz[g->point_ref[i]];
+        md_float3_t sum = {0, 0, 0};
+        float weight = 0.0f;
+        for (uint32_t j = g->point_offset[i]; j < g->point_offset[i + 1]; ++j) {
+            md_float3_t d = state.xyz[g->point_atom[j]] - ref;
+            if (wrap) {
+                md_float3_t n = I * d;
+                for (int k = 0; k < 3; ++k) n.elem[k] = floorf(n.elem[k] + 0.5f) * periodic[k];
+                d = d - A * n;
+            }
+            sum = sum + d * g->point_weight[j];
+            weight += g->point_weight[j];
+        }
+        xyz[i] = ref * weight + sum;
+    }
+    md_gl_points_set_xyz(&g->points, xyz, g->num_points, pbc_ext);
+    if (g->num_tubes > 0) md_gl_spline_touch(&g->tubes, xyz);
     g->positions_valid = true;
 }
 
-void cartoon_glyphs_update_flags(const CartoonGlyphs& g, const uint8_t* atom_flags, size_t num_atoms) {
-    if (!cartoon_glyphs_valid(g) || !atom_flags) return;
+void cartoon_glyphs_update_flags(CartoonGlyphs* g, const uint8_t* atom_flags, size_t num_atoms) {
+    MD_ASSERT(g);
+    if (!cartoon_glyphs_valid(*g) || !atom_flags) return;
     md_temp_scope_t temp = md_temp_begin();
-    uint8_t* flags = (uint8_t*)md_temp_alloc(temp, g.num_points);
-    for (uint32_t i = 0; i < g.num_points; ++i) {
+    uint8_t* flags = (uint8_t*)md_temp_alloc(temp, g->num_points);
+    for (uint32_t i = 0; i < g->num_points; ++i) {
         uint8_t f = 0;
-        for (uint32_t j = g.point_offset[i]; j < g.point_offset[i + 1]; ++j) {
-            const int32_t a = g.point_atom[j];
+        for (uint32_t j = g->point_offset[i]; j < g->point_offset[i + 1]; ++j) {
+            const int32_t a = g->point_atom[j];
             if ((size_t)a < num_atoms) f |= atom_flags[a];
         }
         flags[i] = f;
     }
-    md_gl_mol_set_atom_flags(g.gl_mol, 0, g.num_points, flags, 0);
+    md_gl_points_set_flags(&g->points, flags, g->num_points, g->alloc);
     md_temp_end(temp);
 }
 
-md_gl_rep_t cartoon_glyphs_rep_create(const CartoonGlyphs& g) {
-    if (!cartoon_glyphs_valid(g)) return {};
-    return md_gl_rep_create(g.gl_mol);
-}
-
-bool cartoon_glyphs_rep_set_colors(const CartoonGlyphs& g, md_gl_rep_t rep, const uint32_t* atom_colors, size_t num_atoms, bool two_head_spheres) {
-    if (!cartoon_glyphs_valid(g) || !rep.id || !atom_colors) return false;
+bool cartoon_glyphs_colors(md_gl_buffer_t* point_colors, const CartoonGlyphs& g, const uint32_t* atom_colors, size_t num_atoms, bool two_head_spheres) {
+    MD_ASSERT(point_colors);
+    if (!cartoon_glyphs_valid(g) || !atom_colors) return false;
     md_temp_scope_t temp = md_temp_begin();
     uint32_t* colors = (uint32_t*)md_temp_alloc(temp, g.num_points * sizeof(uint32_t));
     const uint8_t hidden_variant = two_head_spheres ? CartoonGlyphVariant_OneHeadSphere : CartoonGlyphVariant_TwoHeadSpheres;
@@ -939,7 +983,51 @@ bool cartoon_glyphs_rep_set_colors(const CartoonGlyphs& g, md_gl_rep_t rep, cons
         colors[i] = rgb | (shown ? 0xFF000000U : 0U);
         any |= shown;
     }
-    md_gl_rep_set_atom_colors(rep, 0, g.num_points, colors, 0);
+    md_gl_buffer_set(point_colors, MD_GL_RGBA8, g.num_points, colors);
     md_temp_end(temp);
     return any;
+}
+
+void cartoon_glyphs_batches(md_array(md_gl_batch_t)* batches, CartoonGlyphs* g, const CartoonGlyphStyle& style, const md_gl_copies_t& copies,
+                            const md_gl_subset_t* subset, uint32_t pick, md_allocator_i* alloc) {
+    MD_ASSERT(batches && g);
+    if (!cartoon_glyphs_valid(*g) || !g->positions_valid || style.color.count != g->num_points) return;
+
+    md_gl_batch_t base = {};
+    base.points       = g->points;
+    base.points.color = style.color;
+    base.copies       = copies;
+    base.subset       = subset;
+    base.pick_points  = pick;
+
+    // The heads; the other points (control points, corners of slabs) have no sphere, and nucleic acids none at all
+    if (g->num_spheres > 0) {
+        md_gl_batch_t b = base;
+        b.kind  = MD_GL_SPHERES;
+        b.count = g->num_points;
+        b.spheres.scale = style.scale;
+        md_array_push(*batches, b, alloc);
+    }
+    if (g->num_tubes > 0) {
+        md_gl_batch_t b = base;
+        b.kind = MD_GL_SPLINES;
+        b.pick_prims = pick + g->num_points;
+        b.splines.spline  = &g->tubes;
+        b.splines.profile = MD_GL_PROFILE_TUBE;
+        b.splines.scale[0] = style.scale;
+        b.splines.scale[1] = style.band_scale;
+        md_array_push(*batches, b, alloc);
+    }
+    if (g->num_slabs > 0) {
+        md_gl_batch_t b = base;
+        b.kind  = MD_GL_SLABS;
+        b.count = g->num_slabs;
+        b.pick_prims = pick + g->num_points + g->num_tube_points;
+        b.max_length = style.max_length;
+        b.slabs.index = g->slabs;
+        // The plate within a rim recessed to 60% of its thickness. The sticks, slabs of two corners, are of its radius too
+        b.slabs.radius = style.slab_radius;
+        b.slabs.plate  = 0.6f;
+        md_array_push(*batches, b, alloc);
+    }
 }
