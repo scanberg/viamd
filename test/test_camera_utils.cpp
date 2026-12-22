@@ -350,3 +350,27 @@ UTEST(viamd_camera, animation_is_independent_of_the_frame_rate) {
     EXPECT_GT(fabs(a.distance - target.distance), 1e-6);
     EXPECT_LT(fabs(a.distance - target.distance), fabs(start.distance - target.distance));
 }
+
+// q and -q are one orientation, and which of the two a target comes as says nothing: turned more than half way round by
+// the mouse a view has w < 0, what is made from a matrix (a reset, an axis picked) never has. It turns the short way there
+// for either, closer with every step
+UTEST(viamd_camera, animation_turns_the_short_way_whatever_the_signs) {
+    const md_float3_t axis = md_float3_normalize(md_float3_set(0.3f, 1.0f, 0.2f));
+    for (int sign = -1; sign <= 1; sign += 2) {
+        ViewTransform view = {};
+        view.orientation = md_quat_axis_angle(axis, 1.0f);
+        view.distance = 50.0f;
+        view.position = view.orientation * md_float3_set(0.0f, 0.0f, view.distance);
+        ViewTransform target = view;
+        target.orientation = md_quat_mul1(md_quat_axis_angle(axis, 1.7f), (float)sign);
+        target.position = target.orientation * md_float3_set(0.0f, 0.0f, target.distance);
+        double left = 0.7;
+        for (int i = 1; i <= 6; ++i) {
+            camera_animate(&view, target, 1.0 / 60.0);
+            const double angle = 2.0 * acos(MD_MIN(fabs((double)md_quat_dot(view.orientation, target.orientation)), 1.0));
+            EXPECT_LT(angle, left);
+            EXPECT_NEAR(0.7 * exp(-CAMERA_ANIMATE_RATE * i / 60.0), angle, 2e-3);
+            left = angle;
+        }
+    }
+}

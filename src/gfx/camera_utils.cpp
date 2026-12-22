@@ -175,7 +175,7 @@ void camera_interpolate_look_at(md_float3_t* out_pos, md_quat_t* out_ori, float*
         ori = in_ori[1];
     } else {
         // Due to the inherent rotational duality of quaternions we want to make sure we rotate along the shortest 'path'
-        md_quat_t qa = qd < 0.0f ? md_quat_conj(in_ori[0]) : in_ori[0];
+        md_quat_t qa = qd < 0.0f ? md_quat_mul1(in_ori[0], -1.0f) : in_ori[0];
         md_quat_t qb = in_ori[1];
         ori = md_quat_normalize(md_quat_slerp(qa, qb, (float)t));
     }
