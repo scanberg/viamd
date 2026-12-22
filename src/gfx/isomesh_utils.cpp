@@ -64,6 +64,7 @@ struct MeshProgram {
 struct MeanProgram {
     GLuint program = 0;
     GLint tex_color, tex_t, tex_history_color, tex_history_t, weight;
+    GLint tex_depth, use_depth, proj_zw, pixel_size;
 };
 
 static struct {
@@ -219,6 +220,8 @@ static void mean_locations(MeanProgram* ap) {
     const GLuint p = a.program;
     a.tex_color = LOC(p, "u_tex_color"); a.tex_t = LOC(p, "u_tex_t");
     a.tex_history_color = LOC(p, "u_tex_history_color"); a.tex_history_t = LOC(p, "u_tex_history_t"); a.weight = LOC(p, "u_weight");
+    a.tex_depth = LOC(p, "u_tex_depth"); a.use_depth = LOC(p, "u_use_depth");
+    a.proj_zw = LOC(p, "u_proj_zw"); a.pixel_size = LOC(p, "u_pixel_size");
 }
 #undef LOC
 
@@ -513,7 +516,7 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
 
     for (int i = 0; i < 2; ++i) {
         gl::init_texture_2D(&t->tex_history_color[i], (int)width, (int)height, GL_RGBA16F);
-        gl::init_texture_2D(&t->tex_history_t[i],     (int)width, (int)height, GL_R16F);
+        gl::init_texture_2D(&t->tex_history_t[i],     (int)width, (int)height, GL_RG16F);
     }
     glGenFramebuffers(1, &t->fbo);
 
@@ -704,6 +707,21 @@ static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t 
         glBindVertexArray(s.mesh->vao);
         glDrawElements(GL_TRIANGLES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
     }
+}
+
+// The mean, and the depth of the scene it goes over, for the program in use: textures at units 0 to 2
+static void bind_mean(const MeanProgram& a, const Target& t, const RenderDesc& desc) {
+    bind_texture(0, GL_TEXTURE_2D, t.tex_history_color[t.cur]);
+    bind_texture(1, GL_TEXTURE_2D, t.tex_history_t[t.cur]);
+    bind_texture(2, GL_TEXTURE_2D, desc.render_target.depth);
+    glUniform1i(a.tex_history_color, 0);
+    glUniform1i(a.tex_history_t, 1);
+    glUniform1i(a.tex_depth, 2);
+    glUniform1i(a.use_depth, desc.render_target.depth != 0 ? 1 : 0);
+
+    const md_float4x4_t& P = desc.matrix.proj;
+    glUniform4f(a.proj_zw, P.elem[2][2], P.elem[3][2], P.elem[2][3], P.elem[3][3]);
+    glUniform1f(a.pixel_size, 2.0f / (P.elem[1][1] * (float)desc.render_target.height));
 }
 
 bool render(Target* t, const RenderDesc& desc, bool* converged) {
@@ -969,16 +987,15 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         }
         const MeanProgram& a = gl.accumulate;
         glUseProgram(a.program);
-        const GLuint mean_textures[4] = {t->tex_frame_color, t->tex_frame_t, t->tex_history_color[t->cur], t->tex_history_t[t->cur]};
-        const GLint mean_samplers[4] = {a.tex_color, a.tex_t, a.tex_history_color, a.tex_history_t};
-        for (int unit = 0; unit < 4; ++unit) {
-            bind_texture(unit, GL_TEXTURE_2D, mean_textures[unit]);
-            glUniform1i(mean_samplers[unit], unit);
-        }
+        bind_mean(a, *t, desc);
+        bind_texture(3, GL_TEXTURE_2D, t->tex_frame_color);
+        bind_texture(4, GL_TEXTURE_2D, t->tex_frame_t);
+        glUniform1i(a.tex_color, 3);
+        glUniform1i(a.tex_t, 4);
         glUniform1f(a.weight, 1.0f / (float)(MD_MIN(t->frame, MAX_FRAMES - 1) + 1));   // past MAX_FRAMES: keep_drawing
         glBindVertexArray(gl.vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        for (int unit = 0; unit < 4; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
+        for (int unit = 0; unit < 5; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_SCISSOR_TEST);
         if (composited) {
             glDisable(GL_BLEND);
@@ -1009,10 +1026,7 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 glUseProgram(gl.composite.program);
-                bind_texture(0, GL_TEXTURE_2D, t->tex_history_color[t->cur]);
-                bind_texture(1, GL_TEXTURE_2D, t->tex_history_t[t->cur]);
-                glUniform1i(gl.composite.tex_history_color, 0);
-                glUniform1i(gl.composite.tex_history_t, 1);
+                bind_mean(gl.composite, *t, desc);
                 glBindVertexArray(gl.vao);
                 glDrawArrays(GL_TRIANGLES, 0, 3);
                 glDisable(GL_SCISSOR_TEST);

@@ -4,16 +4,26 @@
 // n (from 0) enters with weight 1 / (n + 1), so after N frames the result is the plain average of N estimates.
 // With ISOMESH_COMPOSITE only the mean as it is, over the caller's targets.
 //
+// The caller's jitter moves the edges of the opaque scene, so a pixel across one has the nearer surface in some frames and
+// what is behind it in the others, and an isosurface between the two is hidden in the first and not in the others. One mean of
+// all of them would be over either: too thin over what is behind, which shines through along the edge. So the mean is of the
+// frames in which the scene is about as far away as it was in the first. In the others what goes over it is the mean of the
+// pixels beside this one that have theirs over that surface: those on the other side of the edge.
+//
 // The mean is kept in half floats, whose steps are about as large as what a late frame changes it by: rounded the same way
 // every time it would drift, by up to 3/255 over 128 frames. It is rounded up or down at random instead, right on average.
 //
 // out_color:     the radiance of the surfaces and of what they enclose, and how much of the view the estimates of it hide
-// out_t:         how much of the scene behind reaches the eye, which is exact
+// out_t:         how much of the scene behind reaches the eye, which is exact, and how far away that scene is
 // out_composite: the new mean over the caller's target, blended there (ONE, ONE_MINUS_SRC_ALPHA): in the same pass, so the
 //                mean is not read again for it
 
 uniform sampler2D   u_tex_history_color;
 uniform sampler2D   u_tex_history_t;
+uniform sampler2D   u_tex_depth;        // of the opaque scene in this frame
+uniform int         u_use_depth;
+uniform vec4        u_proj_zw;          // of the projection, what makes z and w: [2][2], [3][2], [2][3], [3][3]
+uniform float       u_pixel_size;       // the height of a pixel where w is 1
 
 #if defined(ISOMESH_COMPOSITE)
 layout(location = 0) out vec4 out_composite;
@@ -41,21 +51,63 @@ vec4 round_half(vec4 v, uvec4 random) {
 }
 #endif
 
+// How far away the opaque scene is, along the view axis
+float scene_distance(ivec2 px) {
+    if (u_use_depth == 0) return 0.0;
+    float z = 2.0 * texelFetch(u_tex_depth, px, 0).r - 1.0;
+    return min((u_proj_zw.y - z * u_proj_zw.w) / (u_proj_zw.x - z * u_proj_zw.z), 65000.0);    // half floats
+}
+
+// Whether that is on another surface than what is at z0: farther from it than the jitter moves over on a surface at an
+// angle of up to about 70 degrees to the view (and than z0 is rounded to)
+bool other_surface(float z, float z0) {
+    return abs(z - z0) > 4.0 * u_pixel_size * (u_proj_zw.w - z0 * u_proj_zw.z) + z0 / 1024.0;
+}
+
+// The mean over the surface at z of the pixels beside this one, if any has it
+void mean_beside(ivec2 px, float z, inout vec4 color, inout float t) {
+    vec4  sum_color = vec4(0.0);
+    vec2  sum_t     = vec2(0.0);
+    ivec2 last      = textureSize(u_tex_history_t, 0) - 1;
+    for (int i = 0; i < 9; ++i) {
+        ivec2 p = clamp(px + ivec2(i % 3, i / 3) - 1, ivec2(0), last);
+        vec2  h = texelFetch(u_tex_history_t, p, 0).rg;
+        if (other_surface(z, h.y)) continue;
+        sum_color += texelFetch(u_tex_history_color, p, 0);
+        sum_t     += vec2(h.x, 1.0);
+    }
+    if (sum_t.y > 0.0) {
+        color = sum_color / sum_t.y;
+        t     = sum_t.x / sum_t.y;
+    }
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
+    float z  = scene_distance(px);
 #if defined(ISOMESH_COMPOSITE)
     vec4  color = texelFetch(u_tex_history_color, px, 0);
-    float t     = texelFetch(u_tex_history_t, px, 0).r;
+    vec2  h     = texelFetch(u_tex_history_t, px, 0).rg;
+    float t     = h.x;
+    if (other_surface(z, h.y)) mean_beside(px, z, color, t);
 #else
     vec4  color = texelFetch(u_tex_color, px, 0);
     float t     = min(exp(texelFetch(u_tex_t, px, 0).r), 1.0);
+    vec4  mean  = color;
+    vec2  h     = vec2(t, z);
     if (u_weight < 1.0) {
-        color = mix(texelFetch(u_tex_history_color, px, 0), color, u_weight);
-        t     = mix(texelFetch(u_tex_history_t, px, 0).r, t, u_weight);
+        mean = texelFetch(u_tex_history_color, px, 0);
+        h    = texelFetch(u_tex_history_t, px, 0).rg;
+        if (other_surface(z, h.y)) {
+            mean_beside(px, z, color, t);   // of the frames before; this one's estimate where there is none
+        } else {
+            color = mean = mix(mean, color, u_weight);
+            t     = h.x  = mix(h.x, t, u_weight);
+        }
     }
     uvec4 random = pcg4d(uvec4(px, floatBitsToUint(u_weight), 0u));
-    out_color = round_half(color, random);
-    out_t     = round_half(vec4(t), pcg4d(random));
+    out_color = round_half(mean, random);
+    out_t     = vec4(round_half(h.xxxx, pcg4d(random)).x, h.y, 0.0, 0.0);
 #endif
 
     // The radiance scaled to what is really hidden (Enderton's alpha correction)

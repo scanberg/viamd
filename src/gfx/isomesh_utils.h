@@ -21,7 +21,10 @@
 // optical density), each a program of its own, into a target of a sample per pixel, and one pass into the mean that also puts
 // it over the caller's target (once the mean is kept, that alone), all over the pixels the surfaces' bounds cover. The mean
 // antialiases the edges: it is of the caller's jittered projections, or when there are none (proj as proj_no_jitter) of a
-// jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 20 for the history.
+// jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 24 for the history.
+//
+// The caller's jitter moves the edges of the opaque scene as well, and what goes over it has to be of the frames with the same
+// surface behind: the mean is of those alone, and has that surface's distance beside it (isomesh_accumulate.frag).
 
 #include <core/md_vec.h>
 #include <md_gl_post.h>
@@ -90,7 +93,7 @@ struct Target {
     uint32_t fbo_peel[2] = {};      // tex_peel_opacity + tex_peel_depth[i]
     uint32_t fbo       = 0;         // the history being written
     uint32_t tex_history_color[2] = {};
-    uint32_t tex_history_t[2]     = {};
+    uint32_t tex_history_t[2]     = {};     // and the distance of the opaque scene it is over (RG16F)
     uint32_t cur = 0;           // which history holds the mean
     uint32_t frame = 0;         // frames in the mean
     uint64_t hash = 0;          // of what the mean is of
