@@ -97,7 +97,8 @@ struct Desc {
     int   carry_most = 24;          // Samples that is worth, at most: they stay among those of this view
     bool  moving = false;           // Another view is to come: samples for one part of the image and for what was not seen before,
                                     // and a quicker filter
-    float needed = 0.5f;            // While it moves: the samples a pixel has to have, else it has one whichever part it is in,
+    int   moving_scale = 2;         // While it moves: all of it for one pixel in so many along either side,
+    float needed = 0.5f;            // the samples a pixel has to have, else it has one whichever part it is in,
     int   key_samples = 1;          // and those of the key light, of all pixels: little of what was found before is still true
 };
 
@@ -105,6 +106,7 @@ struct Light {
     uint32_t light = 0;             // md_gl_post_input_t::traced
     uint32_t visibility = 0;
     uint32_t layers = 0;            // For shade_layers, 0 without any
+    int      layers_scale = 1;
     int      samples = 0;           // Per pixel so far, in all parts of the image. None while the view moves
     bool     done = false;
 };

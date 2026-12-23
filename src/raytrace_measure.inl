@@ -10,8 +10,11 @@
 //             prior (0: none of the screen space light)
 //   shadows, ao   0: without the one or the other
 //   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, turned, the middle moved
+//   ortho     1: without perspective
 //   turn      Degrees the camera turns in each of `steps` frames, to yaw, before n samples are taken there: after `before` samples of
-//             where it began. zoom, pan: likewise closer by so much of the distance, and to the side by so many Å. carry: 0, nothing goes along; mpace: which of RAY_TRACING_PACES_MOVING
+//             where it began. zoom, pan: likewise closer by so much of the distance, and to the side by so many Å. carry: 0, nothing goes along; mpace: which of RAY_TRACING_PACES_MOVING, mscale:
+//             pixels to one of the grid.
+//             n 0, with quick: the last frame that turns
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
 //   quick     1: no anti-aliasing or other means over frames, so that it is done with the last sample
@@ -163,8 +166,10 @@ static void measure_update(ApplicationState* state) {
     state->app.window.vsync = false;
     m.ms.clear();
     raytrace::restart();
+    ray_tracing.traced = {};        // Else the view has only moved, and goes on with what the last one had
     auto& v = state->visuals;
     v.ray_tracing.enabled = one.get("rt", 1) != 0.0;
+    state->view.mode = one.get("ortho", 0) != 0.0 ? CameraMode::Orthographic : CameraMode::Perspective;
     const int steps = (int)one.get("steps", 0);
     m.turned = steps > 0 ? -1 : 0;
     v.ray_tracing.samples = steps > 0 ? 100000 : (int)one.get("n", 256);
@@ -180,7 +185,8 @@ static void measure_update(ApplicationState* state) {
     const bool live = one.get("live", 0) != 0.0;
     ray_tracing.fixed_samples = live ? 0 : MD_MAX((int)one.get("spp", 1), 1);
     ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);
-    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 2), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
+    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 1), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
+    ray_tracing.fixed_scale_moving = MD_MAX((int)one.get("mscale", 2), 1);
     ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
     measure_view(state, one, steps);
     state->view.camera = state->view.target;
@@ -224,6 +230,8 @@ static raytrace::Light measure_trace(ApplicationState* state, const IsoMeshSurfa
         if (timed && measuring.turned > 1) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - t0));
         return light;
     }
+    // The image of a view that moves: this one, as it is
+    if (one->get("steps", 0) > 0.0 && one->get("n", 256) == 0.0) light.done = true;
     // Of the frames that trace, but the first, which gives the scene
     if (timed && light.samples > ray_tracing.fixed_samples && !light.done && !one->get("steps", 0)) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - t0));
 

@@ -19,6 +19,9 @@
 //                  glance has few pixels for what are many now.
 //   PASS_BEGIN     The sums of this view begin with it. Of the many samples to come it is soon a small part.
 //
+//   PASS_SHRINK    The surfaces for a coarser grid, on which all this is done while the view moves: those of one pixel in so many.
+//   PASS_ENLARGE   The result of it for all pixels, each from those about it that are of the same surface.
+//
 //   PASS_LAYERS_*  The same for the translucent, which have no one surface in a pixel: their light as traced and as it is with
 //                  nothing in the way are filtered alike, and it is the one over the other their image is scaled by. That
 //                  changes less from layer to layer than either. What tells pixels apart are the means of the layers' normals
@@ -32,11 +35,13 @@
 #define PASS_RESOLVE 2
 #define PASS_CARRY   3
 #define PASS_BEGIN   4
-#define PASS_LAYERS_MEAN  5
-#define PASS_LAYERS_FIT   6
-#define PASS_LAYERS_APPLY 7
-#define PASS_LAYERS_CARRY 8
-#define PASS_LAYERS_BEGIN 9
+#define PASS_SHRINK  5
+#define PASS_ENLARGE 6
+#define PASS_LAYERS_MEAN  7
+#define PASS_LAYERS_FIT   8
+#define PASS_LAYERS_APPLY 9
+#define PASS_LAYERS_CARRY 10
+#define PASS_LAYERS_BEGIN 11
 
 #if PASS < PASS_LAYERS_MEAN
 
@@ -270,6 +275,7 @@ uniform mat4  u_proj;               // Of this view, likewise
 uniform vec4  u_last_unproject;     // As u_unproject
 uniform float u_most;               // Samples it may be worth
 uniform vec2  u_keep;               // How much of them is still true: of the light, of the visibility of the key light
+uniform float u_worth;              // Samples of this grid to one of the last
 
 vec2 unpack_normal(uint e) { return vec2(e & 0xFFFFu, e >> 16u) / 65535.0; }
 
@@ -283,8 +289,11 @@ void main() {
     vec3 P = (u_to_last * vec4(here.P, 1.0)).xyz, N = mat3(u_to_last) * here.N;
     vec4 to = u_last_proj * vec4(P, 1.0), from = u_proj * vec4(here.P, 1.0);
     if (to.w <= 0.0) return;
-    // By how the surface moved: where it is in a frame has the jitter in it, and what is there is of the middle of the pixel
-    vec2  at = vec2(pixel) + (to.xy / to.w - from.xy / from.w) * 0.5 * vec2(textureSize(u_light, 0));
+    // By how the surface moved: where it is in a frame has the jitter in it, and what is there is of the middle of the pixel. The
+    // last view may have had another grid
+    vec2  size = vec2(textureSize(u_light, 0)), ratio = size / vec2(textureSize(u_depth, 0));
+    vec2  at = (to.xy / to.w * 0.5 + 0.5) * size - 0.5;
+    at += (vec2(pixel) + 0.5) * ratio - (from.xy / from.w * 0.5 + 0.5) * size;
     ivec2 corner = ivec2(floor(at)), last = textureSize(u_light, 0) - 1;
     vec2  f = at - vec2(corner);
     float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective);
@@ -310,7 +319,7 @@ void main() {
     float before = abs(dot(N, u_perspective > 0.5 ? normalize(P) : vec3(0.0, 0.0, 1.0)));
     float now    = abs(dot(here.N, u_perspective > 0.5 ? normalize(here.P) : vec3(0.0, 0.0, 1.0)));
     float wider  = min(before / max(now, 1.0e-3), 1.0);
-    vec2  n = min(vec2(light.w, seen.w) / found * wider * wider, u_most) * u_keep;
+    vec2  n = min(vec2(light.w, seen.w) / found * wider * wider * u_worth, u_most) * u_keep;
     out_light      = vec4(light.rgb / light.w, n.x);
     out_visibility = vec4(seen.x / light.w, seen.y / max(seen.w, 1.0e-6), seen.z / light.w, n.y);
 }
@@ -335,6 +344,64 @@ void main() {
     out_light      = vec4(light.rgb * light.w, light.w);
     out_visibility = vec4(seen.xyz * vec3(light.w, seen.w, light.w), seen.w);
     out_surface    = uvec2(floatBitsToUint(here.there ? here.P.z : 0.0), pack_normal(texelFetch(u_normal, pixel, 0).xy));
+}
+
+#elif PASS == PASS_SHRINK
+
+uniform int u_scale;                // Pixels to one of the grid, along either side
+
+// The depth and the normal, as the G-buffer has them, of the first pixel of each: means would be of no surface
+void main() {
+    ivec2 pixel = min(ivec2(gl_FragCoord.xy) * u_scale, textureSize(u_depth, 0) - 1);
+    out_light      = vec4(texelFetch(u_depth, pixel, 0).r);
+    out_visibility = texelFetch(u_normal, pixel, 0);
+}
+
+#elif PASS == PASS_ENLARGE
+
+uniform sampler2D u_coarse_depth;
+uniform sampler2D u_coarse_normal;
+uniform vec4 u_coarse_unproject;
+uniform int  u_scale;
+
+Surface coarse_surface_at(ivec2 q) {
+    float d = texelFetch(u_coarse_depth, q, 0).r, ndc = d * 2.0 - 1.0;
+    float z = (u_linearize.x * ndc + u_linearize.y) / (u_linearize.z * ndc + u_linearize.w);
+    return Surface(vec3(((vec2(q) + 0.5) * u_coarse_unproject.xy + u_coarse_unproject.zw) * mix(1.0, -z, u_perspective), z),
+                   decode_normal(texelFetch(u_coarse_normal, q, 0).xy), d < 1.0);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    out_light = vec4(0.0);          // None of it: what screen space has
+    out_visibility = vec4(1.0, 1.0, 0.0, 0.0);
+    Surface here = surface_at(pixel);
+    if (!here.there) return;
+
+    vec2  at = vec2(pixel) / float(u_scale);
+    ivec2 corner = ivec2(at), last = textureSize(u_light, 0) - 1;
+    vec2  f = at - vec2(corner);
+    float reach = float(u_scale) * pixel_size(here.P.z), sum = 0.0;
+    vec4  light = vec4(0.0), seen = vec4(0.0);
+    // Between the four about it; where none of them is of this surface, any of the sixteen
+    for (int ring = 0; ring < 2 && sum < 0.02; ++ring) {
+        for (int y = -ring; y <= 1 + ring; ++y) for (int x = -ring; x <= 1 + ring; ++x) {
+            ivec2 q = corner + ivec2(x, y);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
+            Surface s = coarse_surface_at(q);
+            if (!s.there) continue;
+            vec2  d = abs(vec2(x, y) - f);
+            float w = ring == 0 ? (1.0 - d.x) * (1.0 - d.y) + 1.0e-3 : exp(-dot(d, d));
+            w *= same_surface(here, s, reach, 8.0);
+            light += w * texelFetch(u_light, q, 0);
+            seen  += w * texelFetch(u_visibility, q, 0);
+            sum   += w;
+        }
+    }
+    if (sum < 1.0e-4) return;
+    float sure = min(sum / 0.02, 1.0);
+    out_light      = light / sum * vec4(1.0, 1.0, 1.0, sure);
+    out_visibility = seen / sum * vec4(1.0, 1.0, sure, sure);
 }
 
 #elif PASS == PASS_RESOLVE
@@ -534,8 +601,16 @@ void main() {
 
 layout(location = 0) out vec4 out_ratio;
 
+uniform float u_scale;              // Pixels to one of the grid, along either side
+
 void main() {
-    out_ratio = texelFetch(u_light, ivec2(gl_FragCoord.xy), 0);
+    vec2  at = (gl_FragCoord.xy - 0.5) / u_scale, f = fract(at);
+    ivec2 q  = ivec2(at), last = textureSize(u_light, 0) - 1;
+    out_ratio = texelFetch(u_light, min(q, last), 0);
+    if (u_scale > 1.0) {
+        vec4 right = texelFetch(u_light, min(q + ivec2(1, 0), last), 0), above = texelFetch(u_light, min(q + ivec2(0, 1), last), 0);
+        out_ratio = mix(mix(out_ratio, right, f.x), mix(above, texelFetch(u_light, min(q + 1, last), 0), f.x), f.y);
+    }
 }
 
 #else
@@ -557,15 +632,17 @@ uniform mat4  u_last_proj;
 uniform vec3  u_middle;             // Of all layers, in this view: where they are taken to be until it is known
 uniform float u_most;
 uniform float u_keep;
+uniform float u_worth;
+uniform vec2  u_size;               // Of the grid of this view, the last may have had another
 
 vec3 point_at(vec2 pixel, vec4 unproject, float near, float t) {
     vec3 d = vec3((pixel + 0.5) * unproject.xy + unproject.zw, -1.0);
     return u_perspective > 0.5 ? d * near + normalize(d) * t : vec3(d.xy, -near - t);
 }
 
-vec2 pixel_of(mat4 proj, vec3 P) {
+vec2 pixel_of(mat4 proj, vec2 size, vec3 P) {
     vec4 c = proj * vec4(P, 1.0);
-    return (c.xy / c.w * 0.5 + 0.5) * vec2(textureSize(u_light, 0)) - 0.5;
+    return (c.xy / c.w * 0.5 + 0.5) * size - 0.5;
 }
 
 void main() {
@@ -574,7 +651,8 @@ void main() {
 
     // Where on screen is what is here now? Known is only where what was there is: from a guess, on by what it is off
     float middle = -u_middle.z - u_near, middle_last = -(u_to_last * vec4(u_middle, 1.0)).z - u_last_near;
-    vec2  at = pixel_of(u_last_proj, (u_to_last * vec4(point_at(vec2(pixel), u_unproject, u_near, middle), 1.0)).xyz);
+    vec2  last_size = vec2(textureSize(u_light, 0));
+    vec2  at = pixel_of(u_last_proj, last_size, (u_to_last * vec4(point_at(vec2(pixel), u_unproject, u_near, middle), 1.0)).xyz);
     vec4  there = vec4(0.0);        // The features at it
     vec3  P;                        // This view
     float off = 1.0e9;
@@ -584,9 +662,9 @@ void main() {
         float n = texelFetch(u_light, q, 0).w;
         there = n > 0.0 ? texelFetch(u_features, q, 0) / n : vec4(0.0);
         P = (u_from_last * vec4(point_at(at, u_last_unproject, u_last_near, there.z > 0.0 ? there.z : middle_last), 1.0)).xyz;
-        vec2 miss = vec2(pixel) - pixel_of(u_proj, P);
+        vec2 miss = vec2(pixel) - pixel_of(u_proj, u_size, P);
         off = length(miss);
-        at += miss;
+        at += miss * last_size / u_size;
     }
     if (off > 1.0) return;
 
@@ -610,7 +688,7 @@ void main() {
     if (found < 0.01 || light.w <= 0.0) return;
     features /= light.w;
     vec3 N = mat3(u_from_last) * vec3(features.xy, sqrt(max(1.0 - dot(features.xy, features.xy), 0.0)));
-    out_light     = vec4(light.rgb / light.w, min(light.w / found, u_most) * u_keep);
+    out_light     = vec4(light.rgb / light.w, min(light.w / found * u_worth, u_most) * u_keep);
     out_reference = reference / light.w;
     out_features  = vec4(N.xy, features.z > 0.0 ? distance(P, point_at(vec2(pixel), u_unproject, u_near, 0.0)) : 0.0, features.w);
 }
