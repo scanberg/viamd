@@ -90,8 +90,10 @@ struct Desc {
     float occlusion_power = 1.0f;   // Of the ambient occlusion, 1: as it is
     uint64_t scene_key = 0;         // Of the scene: another starts it over, as does another view or light
     int   bounces = 0;
-    int   samples = 1;              // Per pixel and frame
-    int   parts   = 1;              // Those of a frame over so many: one part of the image in each
+    int   samples = 1;              // Per pixel,
+    int   parts   = 1;              // over so many: one part of the image each time
+    bool (*more)(void* user) = nullptr;     // Asked after those, of a view that stands still: whether there is time for as many again,
+    void* user = nullptr;                   // in this frame too. They are filtered once, at the end
     int   samples_max = 1024;
     bool  denoise = true;
     bool  prior = true;             // Screen space until it is certain; else all of it from the start

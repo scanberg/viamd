@@ -452,7 +452,7 @@ struct IsoMeshSurfaces {
 };
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
 
-// How many samples of a frame (RAY_TRACING_PACES), adapted to the time it takes (ray_tracing_pace)
+// How many samples of a frame while the view moves (RAY_TRACING_PACES_MOVING), adapted to the time it takes (ray_tracing_pace)
 struct RayTracingPace {
     int   pace = 0;
     int   pace_max = 0;                 // one more made the frames late, not to be tried again for a while (hold frames)
@@ -468,14 +468,18 @@ static struct {
     uint64_t scene = 0;                 // what was given to be traced
     uint64_t last_scene = 0, last_seen = 0;
     int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
-    RayTracingPace pace_still  = {.pace = 2};
-    RayTracingPace pace_patient;        // of a still view, once nobody has touched anything for a while
-    double touched = 0.0;               // when that was last
-    bool  patient = false;
+    struct {
+        int   pace = 0;                 // of RAY_TRACING_PACES, a slice: a few ms, of which a frame has as many as there is time for
+        int   slices = 0;               // at that pace, and what they took
+        float slices_ms = 0.0f;
+        md_tick_t asked = 0;            // when the GPU was done with the last slice
+        float budget_ms = 0.0f;         // for all of the frame, from
+        md_tick_t began = 0;
+        bool  patient = false;          // nobody has touched anything for a while
+    } still_view;
+    double touched = 0.0;               // when anything was last
     RayTracingPace pace_moving = {.pace = 1};   // of the frames in which the view moves, all of which are filtered. From few on up
     bool  moved = false;                // the last frame was one of those
-    float drawn_ms[RayTracingPace::FRAMES] = {};    // the last in which nothing was traced
-    int   drawn_frames = 0;
     int   fixed_samples = 0;            // measuring (raytrace_measure.inl): so many instead
     int   fixed_parts = 1;
     int   fixed_pace_moving = 0;
@@ -486,6 +490,7 @@ static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfac
 static void measure_frame_end();
 // Makes the images asked for, if any (raytrace_measure.inl)
 static void measure_update(ApplicationState* state);
+static bool measure_touched();
 // All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
 static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
@@ -7413,8 +7418,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
 
 // ### RAY TRACING ###
 
-// How many samples of a frame: for each pixel, or over so many frames, each a part of the image
-static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, {1, 8}, {1, 4}, {1, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {6, 1}, {8, 1}, {12, 1}, {16, 1}, {24, 1}, {32, 1}};
+// How many samples of a slice (trace_light): for each pixel, or over so many slices, each of a part of the image
+static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, {1, 8}, {1, 4}, {1, 3}, {1, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {6, 1}, {8, 1}, {12, 1}, {16, 1}, {24, 1}, {32, 1}};
 
 // And while the view moves, when all frames are filtered: those of the key light are of all pixels. The pixels are those of the coarse
 // grid, one for so many of the image along either side (raytrace::Desc::moving_scale): a coarser one takes less for the filters too, and
@@ -7425,36 +7430,42 @@ static constexpr struct { int scale, parts, samples, key_samples; } RAY_TRACING_
 // long. Not while anything is touched, the windows neither: they would answer late
 static constexpr double RAY_TRACING_PATIENT_AFTER = 1.0;    // seconds
 static constexpr float  RAY_TRACING_PATIENCE = 2.0f;
+static constexpr float  RAY_TRACING_SLICE_MS = 32.0f;       // at most
+static constexpr int    RAY_TRACING_PACE_FIRST = 2;         // of a view: what the last one had time for may take seconds in this one
 
-// As many as there is time for. The time of a frame does not tell how much of it is left, as it is waited out for the display:
-// so more, a step at a time, until the frames are late. Where the drawing alone takes that long it gets half as much again, in a
-// view that is left alone: fewer samples would not make the frames shorter, only more of them. Of a still view a frame may be late by
-// a third, as nobody waits for it. Of one that moves it is to be in time, and what made it late is not tried again for longer
+// Between the slices of a view that stands still (raytrace::Desc::more): one at a time on the GPU, so that a frame ends when its time
+// is up, or as soon as someone wants another view. What was asked of the GPU can not be taken back
+static bool ray_tracing_more(void*) {
+    auto& v = ray_tracing.still_view;
+    glFinish();
+    const md_tick_t now = md_tick_now();
+    const float ms = (float)md_tick_to_milliseconds(now - v.asked);
+    v.slices_ms += ms;
+    v.slices += 1;
+    v.asked = now;
+    const int input = measure_touched() ? (int)application::Input_Pressed : application::input_waiting();
+    if (input == application::Input_Pressed || (input != application::Input_None && v.patient)) return false;
+    return (float)md_tick_to_milliseconds(now - v.began) + 0.5f * ms < v.budget_ms;
+}
+
+// Of a view that moves: as many samples as there is time for. The time of a frame does not tell how much of it is left, as it is waited
+// out for the display: so more, a step at a time, until the frames are late. What made them late is not tried again for a while
 static void ray_tracing_pace(RayTracingPace& p, int count, float ms, float target_ms) {
-    const auto& rt = ray_tracing;
-    constexpr int N = RayTracingPace::FRAMES;
+    constexpr int   N = RayTracingPace::FRAMES;
+    constexpr int   HOLD_FRAMES = 300;
+    constexpr float LATE = 1.12f;       // 60 frames a second, by default, also where the display makes them wait for it
     if (p.hold > 0) p.hold -= 1;
     p.frame_ms[p.frames % N] = ms;
     if (++p.frames < N + 1) return;             // The first after a change is still of what was before
     p.frames = 0;
     std::sort(p.frame_ms, p.frame_ms + N);
-    const float median = p.frame_ms[N / 2];     // Of a still view: that of one that did not filter
-    if (!rt.moved && rt.patient && rt.drawn_frames >= N) {
-        float drawn[N];
-        memcpy(drawn, rt.drawn_ms, sizeof(drawn));
-        std::sort(drawn, drawn + N);
-        target_ms = MD_MAX(target_ms, 1.5f * MD_MIN(drawn[N / 2], median));
-    }
-
-    const int hold_frames = rt.moved ? 300 : 90;
-    const float late  = rt.moved ? 1.12f : 1.35f;    // 60 frames a second, by default, also where the display makes them wait for it
-    const float early = MD_MIN(late, 1.15f);
-    if (median > late * target_ms) {
+    const float median = p.frame_ms[N / 2];
+    if (median > LATE * target_ms) {
         const int steps = MD_MAX(1, (int)log2f(median / target_ms));
         p.pace = MD_MAX(p.pace - steps, 0);
         p.pace_max = p.pace;
-        p.hold = hold_frames;
-    } else if (median < early * target_ms && p.pace < (p.hold > 0 ? p.pace_max : count - 1)) {
+        p.hold = HOLD_FRAMES;
+    } else if (p.pace < (p.hold > 0 ? p.pace_max : count - 1)) {
         p.pace += 1;
     }
 }
@@ -7476,12 +7487,6 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
 
-    // The frame before this one, if it drew the scene (as did the one before, so that no waiting is in it) and traced nothing
-    if (!rt.traced.light && (state->render.history & 6) == 6) {
-        rt.drawn_ms[rt.drawn_frames % MD_COUNTOF(rt.drawn_ms)] = (float)(state->app.timing.delta_s * 1000.0);
-        rt.drawn_frames += 1;
-    }
-
     constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4;
     rt.scene_still = scene == rt.last_scene ? rt.scene_still + 1 : 0;
     rt.still       = seen  == rt.last_seen  ? rt.still + 1 : 0;
@@ -7499,27 +7504,43 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         rt.scene = scene;
     }
 
-    // By the frame before this one: of a still view not by the first samples, all of which are filtered, nor once it has them all.
-    // The frames are short then, whatever the pace: the next view would begin with more in a frame than there are seconds for
-    if (rt.fixed_samples == 0 && (rt.moved ? moving : rt.traced.samples >= 8 && !rt.traced.done)) {
-        const float ms = (float)(state->app.timing.delta_s * 1000.0);
-        if (rt.moved)        ray_tracing_pace(rt.pace_moving,  (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING), ms, settings.frame_ms * 0.5f);
-        else if (rt.patient) ray_tracing_pace(rt.pace_patient, (int)MD_COUNTOF(RAY_TRACING_PACES), ms, settings.frame_ms * RAY_TRACING_PATIENCE);
-        else                 ray_tracing_pace(rt.pace_still,   (int)MD_COUNTOF(RAY_TRACING_PACES), ms, settings.frame_ms);
+    // By the frame before this one
+    if (rt.fixed_samples == 0 && rt.moved && moving) {
+        ray_tracing_pace(rt.pace_moving, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING), (float)(state->app.timing.delta_s * 1000.0), settings.frame_ms * 0.5f);
     }
-    rt.moved = moving;
+    const bool sliced = !moving && rt.fixed_samples == 0;
     const ImGuiIO& io = ImGui::GetIO();
     if (moving || input_activity() || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.InputQueueCharacters.Size > 0) rt.touched = ImGui::GetTime();
-    const bool patient = ImGui::GetTime() - rt.touched > RAY_TRACING_PATIENT_AFTER;
-    if (patient != rt.patient) {
-        // From where the other is, and back to that
-        if (patient) rt.pace_patient = {.pace = rt.pace_still.pace};
-        rt.pace_still.frames = 0;
-        rt.patient = patient;
+    auto& v = rt.still_view;
+    if (sliced) {
+        // What the drawing leaves of the frame, by what it took since the last slice. Where it takes most of the time itself they get half
+        // as much: fewer would not make the frames shorter, only more of them
+        glFinish();
+        const md_tick_t now = md_tick_now();
+        const float drawn_ms = rt.moved || !rt.traced.light ? 0.0f : (float)md_tick_to_milliseconds(now - v.asked);
+        v.patient   = ImGui::GetTime() - rt.touched > RAY_TRACING_PATIENT_AFTER;
+        v.budget_ms = settings.frame_ms * (v.patient ? RAY_TRACING_PATIENCE : 1.0f);
+        v.budget_ms = MD_MAX(v.budget_ms - drawn_ms, 0.5f * v.budget_ms);
+        if (rt.moved || !rt.traced.light) {
+            v.pace = RAY_TRACING_PACE_FIRST;
+            v.slices = 0;
+            v.slices_ms = 0.0f;
+        }
+        // The largest that are short enough, by whole samples of them: the parts of the image take more or less. Each takes some time by
+        // itself, all targets being loaded and stored (5 ms of an image of 5 million pixels with translucent surfaces), so that twice
+        // as much is done in less than twice the time
+        if (v.slices >= RAY_TRACING_PACES[v.pace].parts) {
+            const auto work = [](int pace) { return (float)RAY_TRACING_PACES[pace].samples / (float)RAY_TRACING_PACES[pace].parts; };
+            const float ms = v.slices_ms / (float)v.slices, most = MD_MIN(RAY_TRACING_SLICE_MS, v.budget_ms);
+            if (ms > most) v.pace = MD_MAX(v.pace - 1, 0);
+            else if (v.pace + 1 < (int)MD_COUNTOF(RAY_TRACING_PACES) && ms * work(v.pace + 1) / work(v.pace) < most) v.pace += 1;
+            v.slices = 0;
+            v.slices_ms = 0.0f;
+        }
+        v.began = v.asked = now;
     }
-    // One frame at a time on the GPU then: what is asked for next waits for this one, but not for others before it
-    if (patient) glFinish();
-    const auto& pace = RAY_TRACING_PACES[(patient ? rt.pace_patient : rt.pace_still).pace];
+    rt.moved = moving;
+    const auto& pace = RAY_TRACING_PACES[v.pace];
     const auto& pace_moving = RAY_TRACING_PACES_MOVING[rt.fixed_samples ? rt.fixed_pace_moving : rt.pace_moving.pace];
 
     return raytrace::trace({
@@ -7533,6 +7554,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .bounces = settings.bounces,
         .samples = moving ? pace_moving.samples : rt.fixed_samples ? rt.fixed_samples : pace.samples,
         .parts = moving ? pace_moving.parts : rt.fixed_samples ? rt.fixed_parts : pace.parts,
+        .more = sliced ? ray_tracing_more : nullptr,
         .samples_max = settings.samples,
         .denoise = settings.denoise,
         .prior = !rt.no_prior,

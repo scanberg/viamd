@@ -87,6 +87,8 @@ static struct {
     GLuint layers_carry = 0;
     GLuint layers_begin = 0;
     GLuint fbo = 0;             // Of a target of others
+    bool   rehearsing = false;  // Draws beside the targets (rehearse)
+    bool   rehearsed[2][VOLUMES_MAX + 1] = {};      // For scenes of the kinds of 'trace'
 
     Buffer nodes, children, solids, normals;
     GLuint bounds[VOLUMES_MAX] = {};        // Of the volumes
@@ -767,6 +769,7 @@ struct Program {
 
 static void draw_into(GLuint fbo) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    if (gl.rehearsing) glViewport(-2, -2, 1, 1);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
@@ -1108,6 +1111,29 @@ static void resolve_layers(const Desc& desc) {
     POP_GPU_SECTION()
 }
 
+// The passes of a view that moves, from this one that does not, drawn beside their targets. The driver compiles a program when it is
+// first drawn with, and again for other kinds of textures and targets: the first frame of a turn would wait half a second for them
+static void rehearse(Desc desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir) {
+    Grid* const still = gl.grid;
+    const Grid* from = still;
+    desc.moving = true;
+    Grid& g = ensure_grid(MD_CLAMP(desc.moving_scale, 2, GRID_SCALE_MAX));
+    gl.rehearsing = true;
+    gl.grid = &g;
+    shrink_surfaces(desc);
+    begin_surfaces(desc, light_dir, from);
+    add_samples(desc, light, environment, false);
+    if (scene_has_layers()) {
+        begin_layers(desc, light_dir, from);
+        add_samples(desc, light, environment, true);
+    }
+    resolve(desc);
+    if (scene_has_layers()) resolve_layers(desc);
+    enlarge(desc);
+    gl.rehearsing = false;
+    gl.grid = still;
+}
+
 void restart(int first_sample) {
     gl.key = 0;
     gl.resolved = 0;
@@ -1164,8 +1190,18 @@ Light trace(const Desc& desc) {
         begin_surfaces(desc, light_dir, from);
     }
 
-    const bool trace = desc.moving || gl.samples < desc.samples_max;
-    if (trace) {
+    // Only between the parts are the sums of as many samples everywhere, but for what was carried over. The result stays until there
+    // are a fifth more samples than it is of, or all of them: filtering takes as long as a few samples, and what so few add to many
+    // is not seen
+    const float how[4] = {desc.denoise ? 1.0f : 0.0f, desc.prior ? 1.0f : 0.0f, desc.shadows ? 1.0f : 0.0f, desc.occlusion_power};
+    const uint64_t of = md_hash64(how, sizeof(how), key);
+    const auto all = [&]() { return gl.samples >= desc.samples_max && !desc.moving; };
+    const auto due = [&]() {
+        return gl.part == 0 && (of != gl.resolved || (gl.samples > gl.resolved_samples && (all() || gl.samples * 5 >= gl.resolved_samples * 6)));
+    };
+
+    bool first = true;
+    for (bool trace = !all(); trace; first = false) {
         if (desc.moving) {
             gl.parts = MD_MAX(desc.parts, 1);
             gl.part  = gl.turn++ % gl.parts;
@@ -1177,42 +1213,44 @@ Light trace(const Desc& desc) {
         PUSH_GPU_SECTION("Trace")
         add_samples(desc, light, environment, false);
         POP_GPU_SECTION()
-    }
-    if (layers) {
-        if (other) begin_layers(desc, light_dir, from);
-        if (trace) {
+        if (layers) {
+            if (other && first) begin_layers(desc, light_dir, from);
             PUSH_GPU_SECTION("Trace layers")
             add_samples(desc, light, environment, true);
             POP_GPU_SECTION()
         }
+        if (desc.moving) {
+            // Not all have as many of them: not counted, but those of a view that stands still go on from there
+            gl.first += key_samples(desc);
+            gl.part = 0;
+            break;
+        }
+        if (++gl.part == gl.parts) {
+            gl.part = 0;
+            gl.samples += gl.part_samples;
+        }
+        trace = desc.more && desc.more(desc.user) && !all() && !due();
     }
     if (other) {
         gl.key     = key;
         gl.lit_key = lit_key;
         gl.last    = {m.view, m.proj, m.proj_no_jitter, light_dir, desc.view->clip_planes.near};
     }
-    if (desc.moving) {
-        // Not all have as many of them: not counted, but those of a view that stands still go on from there
-        gl.first += key_samples(desc);
-        gl.part = 0;
-    } else if (trace && ++gl.part == gl.parts) {
-        gl.part = 0;
-        gl.samples += gl.part_samples;
-    }
 
-    // Only between the parts are the sums of as many samples everywhere, but for what was carried over. The result stays until there
-    // are a fifth more samples than it is of, or all of them: filtering takes as long as a few samples, and what so few add to many
-    // is not seen
-    const float how[4] = {desc.denoise ? 1.0f : 0.0f, desc.prior ? 1.0f : 0.0f, desc.shadows ? 1.0f : 0.0f, desc.occlusion_power};
-    const uint64_t of = md_hash64(how, sizeof(how), key);
-    const bool done = gl.samples >= desc.samples_max && !desc.moving;
-    if (carry || (gl.part == 0 && (of != gl.resolved || (gl.samples > gl.resolved_samples && (done || gl.samples * 5 >= gl.resolved_samples * 6))))) {
+    const bool done = all();
+    if (carry || due()) {
         resolve(desc);
         if (layers) resolve_layers(desc);
         if (g.scale > 1) enlarge(desc);
         gl.resolved = of;
         gl.resolved_samples = gl.samples;
         gl.lit = true;
+    }
+
+    bool& rehearsed = gl.rehearsed[scene.translucent > 0][scene.volumes];
+    if (!rehearsed && desc.carry && !desc.moving) {
+        rehearse(desc, light, environment, light_dir);
+        rehearsed = true;
     }
 
     for (int i = units_used - 1; i >= 0; --i) {

@@ -17,6 +17,9 @@
 //             n 0, with quick: the last frame that turns
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
+//   touch     1: the mouse moves before the view turns, as it does in use: a view that is left alone has longer frames
+//   late      the view is touched so many ms after it has its samples, whatever is under way by then, as input comes. How long it takes
+//             from there until the first turned image is made
 //   blur      0: no motion blur. vsync 1: the frames wait for the display, as in use
 //   seed      Other random numbers: what differs between two of them is noise
 //   quick     1: no anti-aliasing or other means over frames, isosurface meshes neither, so that it is done with the last sample
@@ -54,10 +57,18 @@ static struct {
     int    drawn = 0, drawn_settled = 0;    // times the scene was
     int    frames = 0;                      // of the application since it began
     int    turned = 0;                      // frames of the turn, -1: not yet begun
+    md_tick_t touched = 0;                  // when the view had its samples (late)
+    double answered = 0.0;
 } measuring;
 
 static const Measurement* measurement() {
     return measuring.active ? &measuring.list[measuring.next] : nullptr;
+}
+
+// Whether the view is to turn by now (late)
+static bool measure_touched() {
+    const Measurement* one = measurement();
+    return one && measuring.turned < 0 && measuring.touched && md_tick_to_milliseconds(md_tick_now() - measuring.touched) >= one->get("late", 0);
 }
 
 static void measure_frame_end() {
@@ -131,7 +142,15 @@ static void measure_update(ApplicationState* state) {
         }
         const int steps = (int)current.get("steps", 0);
         if (current.get("profile", 0) != 0.0) profiler::look();
-        if (m.turned < steps && (m.turned >= 0 || ray_tracing.traced.samples >= (int)current.get("before", 64))) {
+        if (current.get("touch", 0) != 0.0 && m.turned < 0) ImGui::GetIO().AddMousePosEvent(200.0f + (float)(m.frames & 1), 200.0f);
+        if (m.turned < 0 && m.touched == 0 && ray_tracing.traced.samples >= (int)current.get("before", 64)) {
+            m.touched = md_tick_now();
+        }
+        if (m.turned == 1 && current.get("late", 0) > 0.0 && m.answered == 0.0) {
+            glFinish();
+            m.answered = md_tick_to_milliseconds(md_tick_now() - m.touched) - current.get("late", 0);
+        }
+        if (m.turned < steps && (m.turned >= 0 || measure_touched())) {
             m.turned += 1;
             if (m.turned == 0) m.turned = 1;
             measure_view(state, current, steps - m.turned);
@@ -156,12 +175,13 @@ static void measure_update(ApplicationState* state) {
                 return;
             }
             if (now - m.settled < 1.0) return;
-            printf("MEASURE %s: settled after %.2f s, %d samples, drawn %d times, then %d (%.1f ms a frame, %d samples per frame, in 1 of %d parts)\n", m.list[m.next].name.c_str(), m.settled - m.began,
-                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[(ray_tracing.patient ? ray_tracing.pace_patient : ray_tracing.pace_still).pace].samples, RAY_TRACING_PACES[(ray_tracing.patient ? ray_tracing.pace_patient : ray_tracing.pace_still).pace].parts);
+            printf("MEASURE %s: settled after %.2f s, %d samples, drawn %d times, then %d (%.1f ms a frame, slices of %d samples, in 1 of %d parts)\n", m.list[m.next].name.c_str(), m.settled - m.began,
+                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[ray_tracing.still_view.pace].samples, RAY_TRACING_PACES[ray_tracing.still_view.pace].parts);
             if (steps > 0) printf("MEASURE %s: while it turned, at pace %d of %d\n", m.list[m.next].name.c_str(), ray_tracing.pace_moving.pace, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
             fflush(stdout);
         }
         if (!m.ms.empty()) {
+            if (m.answered > 0.0) printf("MEASURE %s: turned %.1f ms after it was touched\n", m.list[m.next].name.c_str(), m.answered);
             if (m.ms.size() > 4) printf("MEASURE %s: the first %.1f %.1f %.1f %.1f ms\n", m.list[m.next].name.c_str(), m.ms[0], m.ms[1], m.ms[2], m.ms[3]);
             const size_t longest = (size_t)(std::max_element(m.ms.begin(), m.ms.end()) - m.ms.begin());
             std::sort(m.ms.begin(), m.ms.end());
@@ -183,6 +203,8 @@ static void measure_update(ApplicationState* state) {
     m.active = true;
     state->app.window.vsync = one.get("vsync", 0) != 0.0;
     m.ms.clear();
+    m.touched  = 0;
+    m.answered = 0.0;
     raytrace::restart((int)one.get("seed", 0) * 10007);
     ray_tracing.traced = {};        // Else the view has only moved, and goes on with what the last one had
     auto& v = state->visuals;

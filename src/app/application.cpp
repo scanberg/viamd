@@ -34,6 +34,7 @@
 #include <nfd_glfw3.h>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <implot.h>
 #include <implot3d.h>
 #include <plot_input.h>
@@ -558,6 +559,15 @@ void render_imgui(Context* ctx) {
     }
 
     glfwMakeContextCurrent(window);
+}
+
+int input_waiting() {
+    glfwPollEvents();       // Into ImGui's queue
+    int input = Input_None;
+    for (const ImGuiInputEvent& e : ImGui::GetCurrentContext()->InputEventsQueue) {
+        input = MD_MAX(input, e.Type == ImGuiInputEventType_MousePos ? (int)Input_Moved : (int)Input_Pressed);
+    }
+    return input;
 }
 
 void swap_buffers(Context* ctx) { glfwSwapBuffers((GLFWwindow*)ctx->window.ptr); }

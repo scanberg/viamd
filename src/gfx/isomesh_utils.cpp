@@ -84,6 +84,8 @@ static struct {
     GLuint vao = 0;     // empty, for the fullscreen triangle
     GLuint fbo = 0;     // onto the caller's target
     bool   ok  = false;
+    bool   rehearsed[Pass_Count][2] = {};   // drawn both flat and not, without media and with them (they have other targets)
+    bool   rehearsed_passing = false;       // the mean's program, onto the caller's target alone
 } gl;
 
 // A blue noise threshold map, n x n (a power of two), toroidal: the rank of each pixel in a void and cluster
@@ -313,6 +315,8 @@ void shutdown() {
     gl.fbo = 0;
     gl.tex_blue_noise = 0;
     gl.ok = false;
+    memset(gl.rehearsed, 0, sizeof(gl.rehearsed));
+    gl.rehearsed_passing = false;
 }
 
 bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t stride, uint32_t vertex_count, const uint32_t* index, uint32_t index_count) {
@@ -1088,10 +1092,22 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
 
         // A pass: its program, then the surfaces. The same in all of them, which compare depths
         const bool flat = draw_flat(desc.surfaces, desc.num_surfaces, V, P, h, t->frame < SMOOTH_FRAMES);
-        auto draw_pass = [&](Pass pass) {
-            const MeshProgram& m = flat ? gl.flat[pass] : gl.pass[pass];
+        auto draw_pass_as = [&](Pass pass, bool as_flat) {
+            const MeshProgram& m = as_flat ? gl.flat[pass] : gl.pass[pass];
             set_frame_uniforms(m);
-            draw_surfaces(m, desc.surfaces, desc.num_surfaces, flat);
+            draw_surfaces(m, desc.surfaces, desc.num_surfaces, as_flat);
+        };
+        // The driver compiles a program when it is first drawn with, for the targets it draws into: what a view needs that begins to
+        // move is drawn beside them before, or its first frames would take as long as that
+        auto draw_pass = [&](Pass pass) {
+            bool& rehearsed = gl.rehearsed[pass][num_media > 0];
+            if (!rehearsed) {
+                glViewport(-2, -2, 1, 1);
+                draw_pass_as(pass, !flat);
+                glViewport(0, 0, (GLsizei)w, (GLsizei)h);
+                rehearsed = true;
+            }
+            draw_pass_as(pass, flat);
         };
 
         // The two nearest layers, exactly: their depths and opacities in each sample
@@ -1172,14 +1188,15 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         // Resolved into the running mean
         PUSH_GPU_SECTION("Mean")
         const uint32_t next = 1 - t->cur;
-        if (passing) {
-            // Over the caller's target alone. Not even attached, or the GPU would load and store the two of the mean
+        // Over the caller's target alone. The two of the mean are not even attached, or the GPU would load and store them
+        auto bind_passing = [&]() {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
             glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, desc.render_target.color, 0);
             const GLenum last_of_three[3] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
             glDrawBuffers(3, last_of_three);
-            composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-        }
+            return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        };
+        if (passing) composited = bind_passing();
         const bool kept = !composited;
         if (kept) {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
@@ -1214,12 +1231,19 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         glUniform1f(a.weight, 1.0f / (float)(MD_MIN(t->frame, MAX_FRAMES - 1) + 1));   // past MAX_FRAMES: keep_drawing
         glBindVertexArray(gl.vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (composited) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        if (composited && kept && !gl.rehearsed_passing) {
+            if (bind_passing()) {
+                glViewport(-2, -2, 1, 1);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glViewport(0, 0, (GLsizei)w, (GLsizei)h);
+            }
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            gl.rehearsed_passing = true;
+        }
         for (int unit = 0; unit < 6; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_SCISSOR_TEST);
-        if (composited) {
-            glDisable(GL_BLEND);
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-        }
+        if (composited) glDisable(GL_BLEND);
         POP_GPU_SECTION()
 
         if (kept) {
