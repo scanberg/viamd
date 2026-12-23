@@ -480,6 +480,7 @@ static struct {
     std::vector<md_float3_t> atoms;     // where some of those shown were
     bool  follows_late = false;         // but takes too long for it: not again until they stand still
     float follows_ms = 0.0f;
+    GLsync captured = 0;                // the GPU is done with what of it is read then (ray_tracing_followed)
     uint64_t given = 0;                 // what is being made of it (raytrace::scene_end), 0: nothing
     SceneDetail given_detail;
     uint64_t last_scene = 0, last_seen = 0;
@@ -509,7 +510,7 @@ static void measure_update(ApplicationState* state);
 static bool measure_touched();
 // All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
 static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max);
-static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail);
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later = false);
 static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
 static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
@@ -7551,10 +7552,9 @@ static uint64_t ray_tracing_scene(const ApplicationState* state, const IsoMeshSu
 }
 
 // The scene goes with the atoms: from frame to frame as they are drawn, for as long as there is time for it. Not with isosurfaces and
-// volumes, which are of one frame or made anew for each. Before the image is begun: what is read back in the midst of it has it stored
-// and loaded again
+// volumes, which are of one frame or made anew for each. This before the image is begun, so that the GPU is done with it by the time
+// that it is read (ray_tracing_followed), and goes on with the image meanwhile
 static bool ray_tracing_follow(ApplicationState* state) {
-    constexpr float LATE_MS = 10.0f;
     auto& rt = ray_tracing;
     // Not in every frame that they do where they jump from one of the trajectory to the next
     if (!state->render.atoms_moved && state->animation.mode != PlaybackMode::Playing) {
@@ -7569,6 +7569,12 @@ static bool ray_tracing_follow(ApplicationState* state) {
     const IsoMeshSurfaces meshes;
     const uint64_t scene = ray_tracing_scene(state, meshes);
     if (scene == rt.scene) return false;
+    // Known before it is tried: unlike splines, these are as many whatever the detail
+    const raytrace::SceneInfo& info = raytrace::scene_info();
+    if (info.spheres + info.capsules > RAY_TRACING_SOLIDS_MAX_FOLLOWED) {
+        rt.follows_late = true;
+        return false;
+    }
     const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
     rt.moved_atoms = ray_tracing_moved(state);
     if (rt.given) {
@@ -7577,22 +7583,36 @@ static bool ray_tracing_follow(ApplicationState* state) {
         raytrace::scene_drop();
         rt.given = 0;
     }
-    // It waits for the GPU to be done with the last frame, which is not of the time it takes
-    glFinish();
-    const md_tick_t began = md_tick_now();
+    if (!rt.follows) rt.follows_ms = 0.0f;
     if (!rt.follows || ray_tracing_detail_off(tolerance)) rt.detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
     raytrace::scene_begin(rt.detail.solids);
-    capture_scene(state, meshes, rt.detail);
+    capture_scene(state, meshes, rt.detail, true);
+    if (rt.captured) glDeleteSync(rt.captured);
+    rt.captured = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    rt.scene = scene;
+    return true;
+}
+
+// Once the surfaces are drawn, which the GPU does while it is read what it captured before
+static void ray_tracing_followed() {
+    constexpr float LATE_MS = 8.0f;
+    auto& rt = ray_tracing;
+    glFlush();
+    // For the last frame too, which is not of the time it takes
+    glClientWaitSync(rt.captured, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
+    glDeleteSync(rt.captured);
+    rt.captured = 0;
+    const md_tick_t began = md_tick_now();
+    md_gl_capture_read();
     if (!raytrace::scene_follow(rt.detail.used)) {
         raytrace::scene_end(rt.detail.used);
         raytrace::scene_made(true);
         raytrace::scene_take();
     }
     const float ms = (float)md_tick_to_milliseconds(md_tick_now() - began);
-    rt.follows_ms = rt.follows ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.0f;      // The first may have to be made
+    rt.follows_ms = rt.follows_ms > 0.0f ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.01f;     // The first may have to be made
     rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_samples == 0;
-    rt.scene = scene;
-    return true;
 }
 
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
@@ -7608,6 +7628,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         return {.done = true};
     }
 
+    if (rt.follows) ray_tracing_followed();
     const ViewParam& view = state->view.param;
     const uint64_t scene = ray_tracing_scene(state, meshes);
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
@@ -8522,12 +8543,13 @@ static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoM
     return h;
 }
 
-static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrace::Tolerance& tolerance, md_gl_capture_fn fn) {
+static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrace::Tolerance& tolerance, md_gl_capture_fn fn, bool later) {
     const md_gl_capture_desc_t desc = {
         .fn = fn,
         .error = tolerance.error,
         .error_distance = tolerance.error_distance,
         .eye = {tolerance.eye.x, tolerance.eye.y, tolerance.eye.z},
+        .later = later,
     };
     md_gl_capture_begin(&desc);
     draw_representations_opaque(state);         // which adds to the list what it did for the image
@@ -8541,7 +8563,7 @@ static SceneDetail capture_detail(ApplicationState* state, const raytrace::Toler
     constexpr int    STEPS = 8;                 // to where they are as coarse as they get in any view
     SceneDetail detail = {.asked = asked, .used = asked, .solids_max = solids_max};
     for (int i = 0; ; ++i) {
-        const md_gl_capture_info_t info = capture_drawn(state, detail.used, nullptr);
+        const md_gl_capture_info_t info = capture_drawn(state, detail.used, nullptr, false);
         detail.used.error_max = info.error;
         detail.key    = info.detail;
         detail.solids = info.count;
@@ -8552,9 +8574,9 @@ static SceneDetail capture_detail(ApplicationState* state, const raytrace::Toler
     return detail;
 }
 
-// Not: the isosurfaces raycast through their volume, and fields drawn on planes
-static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail) {
-    capture_drawn(state, detail.used, raytrace::scene_add);
+// Not: the isosurfaces raycast through their volume, and fields drawn on planes. What is drawn from the atoms later: by md_gl_capture_read
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later) {
+    capture_drawn(state, detail.used, raytrace::scene_add, later);
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
         if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) {

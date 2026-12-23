@@ -16,7 +16,8 @@
 //             pixels to one of the grid.
 //             n 0, with quick: the last frame that turns
 //   play      The trajectory plays in each of the `steps` frames, so many of its frames in a second of 60 of them, from `frame` on. In use
-//             (live) as it does there
+//             (live) as it does there, and with press by the key for it
+//   shake     The atoms swing so many Å about where they are, in the frames of `steps`, without a trajectory: as a vibration does
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
 //   touch     1: the mouse moves before the view turns, as it does in use: a view that is left alone has longer frames
@@ -61,6 +62,7 @@ static struct {
     int    turned = 0;                      // frames of the turn, -1: not yet begun
     md_tick_t touched = 0;                  // when the view had its samples (late)
     double answered = 0.0;
+    std::vector<md_float3_t> rest;          // of the atoms (shake)
 } measuring;
 
 static const Measurement* measurement() {
@@ -162,11 +164,28 @@ static void measure_update(ApplicationState* state) {
         if (m.turned < steps && (m.turned >= 0 || measure_touched())) {
             m.turned += 1;
             if (m.turned == 0) m.turned = 1;
+            if (const double shake = current.get("shake", 0); shake > 0.0) {
+                md_system_state_t& atoms = state->mold.state;
+                if (m.turned == 1) m.rest.assign(atoms.xyz, atoms.xyz + atoms.num_atoms);
+                for (size_t i = 0; i < m.rest.size(); ++i) {
+                    const float s = m.turned < steps ? (float)(shake * sin(m.turned * 0.13)) : 0.0f, a = 2.4f * (float)i, z = 1.0f - 2.0f * fmodf(0.618f * (float)i, 1.0f), r = sqrtf(1.0f - z * z);
+                    atoms.xyz[i].x = m.rest[i].x + s * r * cosf(a);
+                    atoms.xyz[i].y = m.rest[i].y + s * r * sinf(a);
+                    atoms.xyz[i].z = m.rest[i].z + s * z;
+                }
+                state->mold.dirty_gpu_buffers |= MolBit_DirtyPosition | (m.turned < steps ? 0 : MolBit_ClearVelocity);
+            }
             measure_view(state, current, steps - m.turned);
             if (const double play = current.get("play", 0); play > 0.0) {
                 if (current.get("live", 0) != 0.0) {
                     state->animation.fps  = (float)play;
-                    state->animation.mode = m.turned < steps ? PlaybackMode::Playing : PlaybackMode::Stopped;
+                    if (current.get("press", 0) != 0.0) {
+                        // Down in one frame, up in the next
+                        if (m.turned == 1 || m.turned == steps - 2) ImGui::GetIO().AddKeyEvent(KEY_PLAY_PAUSE, true);
+                        if (m.turned == 2 || m.turned == steps - 1) ImGui::GetIO().AddKeyEvent(KEY_PLAY_PAUSE, false);
+                    } else {
+                        state->animation.mode = m.turned < steps ? PlaybackMode::Playing : PlaybackMode::Stopped;
+                    }
                 } else {
                     state->animation.frame = current.get("frame", 0) + m.turned * play / 60.0;
                 }
