@@ -262,7 +262,7 @@ void main() {
 
 uniform sampler2D u_light;
 uniform sampler2D u_reference;
-uniform sampler2D u_features;
+uniform sampler2D u_features;       // Summed over the frames as the light is: at an outline of what is on both sides
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
@@ -278,7 +278,7 @@ const float DARK = 1.0e-4;          // Of the radiance, against none
 #if PASS == PASS_LAYERS_MEAN
 
 // The mean as traced, and the variance of the luminance of the one over the other, negative without a sample; the mean with
-// nothing in the way
+// nothing in the way, and of how many samples both are
 layout(location = 0) out vec4 out_light;
 layout(location = 1) out vec4 out_reference;
 
@@ -293,7 +293,7 @@ void main() {
     if (n == 0.0) return;
 
     // That of what is added for what is in the way: of its own samples and those around
-    vec4  here = texelFetch(u_features, pixel, 0);
+    vec4  here = texelFetch(u_features, pixel, 0) / n;
     vec4  around = vec4(0.0);       // Of the difference, of its square, of the reference, how many
     ivec2 last = textureSize(u_light, 0) - 1;
     for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
@@ -301,7 +301,7 @@ void main() {
         vec4  l = texelFetch(u_light, q, 0);
         if (l.w == 0.0) continue;
         vec4  r = texelFetch(u_reference, q, 0);
-        float w = same_layers(here, texelFetch(u_features, q, 0), 4.0);
+        float w = same_layers(here, texelFetch(u_features, q, 0) / l.w, 4.0);
         float plain = luminance(r.rgb);
         around += w * vec4(luminance(l.rgb) - plain, r.w, plain, l.w);
     }
@@ -313,7 +313,7 @@ void main() {
     float mean = max(around.z, DARK);
     float variance = (own * n + near * PRIOR) / (n + PRIOR) / (n * pow(n, u_even)) / (mean * mean);
     out_light     = vec4(light.rgb / n, min(variance, 100.0));      // What a half float holds
-    out_reference = vec4(reference.rgb / n, 0.0);
+    out_reference = vec4(reference.rgb / n, n);
 }
 
 #elif PASS == PASS_LAYERS_FIT
@@ -328,6 +328,8 @@ uniform int   u_radius;             // 0: the pixel alone
 uniform int   u_output;
 uniform float u_expected;           // How far off the image is without, squared. 0: none of it is kept
 
+const float FEW = 2.0;              // Pixels alike, itself among them
+
 void write(vec3 light, vec3 reference, float variance) {
     if (u_output == 0) {
         out_ratio = vec4(luminance(light) / max(luminance(reference), DARK), variance, 0.0, 0.0);
@@ -339,12 +341,47 @@ void write(vec3 light, vec3 reference, float variance) {
     }
 }
 
+// As PASS_FIT has it: a + b x + c y, x and y the change of the mean normal
+struct Fit {
+    float s1;
+    vec2  s;
+    vec3  ss;                       // xx, xy, yy
+    vec3  l1, lx, ly, r1, rx, ry;   // Of the light, of the reference
+    float variance;
+};
+
+void fit_add(inout Fit f, float w, vec2 n, vec4 l, vec3 p) {
+    vec2 wn = w * n;
+    f.s1 += w;
+    f.s  += wn;
+    f.ss += vec3(wn.x * n, wn.y * n.y);
+    f.l1 += w * l.rgb;  f.lx += wn.x * l.rgb;  f.ly += wn.y * l.rgb;
+    f.r1 += w * p;      f.rx += wn.x * p;      f.ry += wn.y * p;
+    f.variance += w * w * l.w;
+}
+
+void fit_solve(Fit f, out vec3 light, out vec3 reference, out float variance) {
+    f.ss.xz += 1.0e-3 * f.s1 + 1.0e-7;
+    vec2  q = vec2(f.ss.z * f.s.x - f.ss.y * f.s.y, f.ss.x * f.s.y - f.ss.y * f.s.x) / (f.ss.x * f.ss.z - f.ss.y * f.ss.y);
+    float a = max(f.s1 - dot(q, f.s), 1.0e-3 * f.s1);
+    light     = (f.l1 - q.x * f.lx - q.y * f.ly) / a;
+    reference = (f.r1 - q.x * f.rx - q.y * f.ry) / a;
+    // The slopes may take either below what there is at all, where there is little to tell them by
+    if (any(lessThan(reference, 0.25 * f.r1 / f.s1)) || any(lessThan(light, vec3(0.0)))) {
+        light     = f.l1 / f.s1;
+        reference = f.r1 / f.s1;
+        a = f.s1;
+    }
+    variance = f.variance / (f.s1 * a);
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec4  light = texelFetch(u_light, pixel, 0), reference = texelFetch(u_reference, pixel, 0);
     ivec2 last = textureSize(u_light, 0) - 1;
     if (light.w < 0.0) {
-        // Nothing was met, but something may be drawn: the edge of a surface, which is coarser for the rays. As beside it then
+        // Nothing was met, but something may be drawn: the edge of a surface, curved as it is drawn (isomesh.tese) and flat between
+        // its vertices for the rays. As beside it then
         vec4 sum = vec4(0.0, 0.0, 0.0, -1.0);
         for (int y = -2; y <= 2 && u_output != 0; ++y) for (int x = -2; x <= 2; ++x) {
             ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), last);
@@ -364,14 +401,14 @@ void main() {
         return;
     }
 
-    vec4  here  = texelFetch(u_features, pixel, 0);
+    vec4  here  = texelFetch(u_features, pixel, 0) / reference.w;
     vec2  guide = u_guided != 0 ? texelFetch(u_guide, pixel, 0).xy : vec2(0.0, -1.0);
     bool  guided = guide.y >= 0.0;
     float noise = 2.0 * guide.y, guard = 1.0 / (9.0 * noise + 2.5e-5);
 
-    // As PASS_FIT: a + b x + c y, x and y the change of the mean normal
-    float s1 = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0, variance = 0.0;
-    vec3  l1 = vec3(0.0), lx = vec3(0.0), ly = vec3(0.0), r1 = vec3(0.0), rx = vec3(0.0), ry = vec3(0.0);
+    // Where one surface ends before another a pixel has some of each, and is like none beside it. Its light is between theirs by as
+    // much as its normal is: from all close by then
+    Fit alike = Fit(0.0, vec2(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0.0), close = alike;
     float r = float(u_radius), spread = 1.0 / (0.72 * r * r);
     for (int y = -u_radius; y <= u_radius; ++y) for (int x = -u_radius; x <= u_radius; ++x) {
         float d2 = float(x * x + y * y);
@@ -379,32 +416,28 @@ void main() {
         if (d2 > r * (r + 0.9) || any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
         vec4 l = texelFetch(u_light, q, 0);
         if (l.w < 0.0) continue;
-        vec4  f = texelFetch(u_features, q, 0);
+        vec4  p = texelFetch(u_reference, q, 0), f = texelFetch(u_features, q, 0) / p.w;
         float w = exp(-d2 * spread) * same_layers(here, f, 1.0);
         if (guided) {
             float d = texelFetch(u_guide, q, 0).x - guide.x;
             w *= exp(-max(d * d - 2.0 * noise, 0.0) * guard);
         }
-        vec3 p = texelFetch(u_reference, q, 0).rgb;
-        vec2 n = f.xy - here.xy, wn = w * n;
-        s1 += w;  sx += wn.x;  sy += wn.y;
-        sxx += wn.x * n.x;  sxy += wn.x * n.y;  syy += wn.y * n.y;
-        l1 += w * l.rgb;  lx += wn.x * l.rgb;  ly += wn.y * l.rgb;
-        r1 += w * p;      rx += wn.x * p;      ry += wn.y * p;
-        variance += w * w * l.w;
+        fit_add(alike, w, f.xy - here.xy, l, p.rgb);
+        if (d2 <= 5.0) fit_add(close, exp(-0.4 * d2), f.xy - here.xy, l, p.rgb);
     }
-    sxx += 1.0e-3 * s1 + 1.0e-7;
-    syy += 1.0e-3 * s1 + 1.0e-7;
-    float det = sxx * syy - sxy * sxy, qx = (syy * sx - sxy * sy) / det, qy = (sxx * sy - sxy * sx) / det;
-    float a = max(s1 - qx * sx - qy * sy, 1.0e-3 * s1);
-    vec3  fit_light = (l1 - qx * lx - qy * ly) / a, fit_reference = (r1 - qx * rx - qy * ry) / a;
-    // The slopes may take either below what there is at all, where there is little to tell them by
-    if (any(lessThan(fit_reference, 0.25 * r1 / s1)) || any(lessThan(fit_light, vec3(0.0)))) {
-        fit_light     = l1 / s1;
-        fit_reference = r1 / s1;
-        a = s1;
+    vec3  fit_light, fit_reference;
+    float variance;
+    fit_solve(alike, fit_light, fit_reference, variance);
+    float few = 1.0 - smoothstep(FEW, 3.0 * FEW, alike.s1);
+    if (few > 0.0) {
+        vec3  close_light, close_reference;
+        float close_variance;
+        fit_solve(close, close_light, close_reference, close_variance);
+        fit_light     = mix(fit_light, close_light, few);
+        fit_reference = mix(fit_reference, close_reference, few);
+        variance      = mix(variance, close_variance, few);
     }
-    write(fit_light, fit_reference, variance / (s1 * a));
+    write(fit_light, fit_reference, variance);
 }
 
 #else

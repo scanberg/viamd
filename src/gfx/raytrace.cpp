@@ -48,7 +48,7 @@ struct Pair {
 struct Layers {
     GLuint light = 0;           // The sums (RGBA32F)
     GLuint reference = 0;
-    GLuint features = 0;        // Of the last frame (RGBA16F)
+    GLuint features = 0;
     GLuint result = 0;          // What their image is to be scaled by, less 1 (RGBA16F)
     GLuint fbo = 0;
     GLuint fbo_result = 0;
@@ -311,47 +311,6 @@ static uint32_t encode_octahedral(const float* n) {
     return bits(x) | bits(y) << 16;
 }
 
-static constexpr float TRANSLUCENT_CELL = 0.2f;     // Å
-
-// The vertex each is to be taken for: of all in a cell of this size, the one nearest their middle, so that it is on the surface.
-// Triangles with a corner less for it go. What was closed stays so: as often as a ray comes in it goes out
-static std::vector<uint32_t> merge_vertices(const Mesh& mesh, float cell) {
-    struct Cell {
-        uint64_t key = UINT64_MAX;
-        uint32_t count = 0, vertex = 0;
-        float    sum[3] = {}, distance = FLT_MAX;
-    };
-    size_t size = 16;
-    while (size < mesh.vertex_count * 2) size *= 2;
-    std::vector<Cell> cells(size);
-    std::vector<uint32_t> to(mesh.vertex_count);
-    for (size_t v = 0; v < mesh.vertex_count; ++v) {
-        const float* p = mesh.positions + 3 * v;
-        uint64_t key = 0;
-        for (int k = 0; k < 3; ++k) key = key << 21 | ((uint64_t)((int64_t)floorf(p[k] / cell) + (1 << 20)) & 0x1FFFFF);
-        size_t at = (size_t)(key * 0x9E3779B97F4A7C15ull >> 20) & (size - 1);
-        while (cells[at].key != key && cells[at].key != UINT64_MAX) at = (at + 1) & (size - 1);
-        cells[at].key = key;
-        cells[at].count += 1;
-        for (int k = 0; k < 3; ++k) cells[at].sum[k] += p[k];
-        to[v] = (uint32_t)at;
-    }
-    for (size_t v = 0; v < mesh.vertex_count; ++v) {
-        Cell& c = cells[to[v]];
-        float d2 = 0.0f;
-        for (int k = 0; k < 3; ++k) {
-            const float d = mesh.positions[3 * v + k] - c.sum[k] / (float)c.count;
-            d2 += d * d;
-        }
-        if (d2 < c.distance) {
-            c.distance = d2;
-            c.vertex   = (uint32_t)v;
-        }
-    }
-    for (uint32_t& t : to) t = cells[t].vertex;
-    return to;
-}
-
 void scene_add_mesh(const Mesh& mesh) {
     // The media are few, told apart by their density
     constexpr size_t MEDIA_MAX = 32;
@@ -362,21 +321,10 @@ void scene_add_mesh(const Mesh& mesh) {
             if (medium < MEDIA_MAX) scene_densities.push_back(mesh.density); else --medium;
         }
     }
-    // The surfaces of the G-buffer are where the opaque are, and light would be in the way of itself were they moved. The others
-    // are seen as they are here
-    std::vector<uint32_t> to;
-    bool all_opaque = mesh.density <= 0.0f;
-    for (size_t i = 0; i < mesh.triangle_count && all_opaque; ++i) all_opaque = mesh.colors[i] >> 24 == 255;
-    if (!all_opaque) to = merge_vertices(mesh, TRANSLUCENT_CELL);
-
     scene_solids.reserve(scene_solids.size() + mesh.triangle_count);
     scene_faces.resize(scene_solids.size());
     for (size_t i = 0; i < mesh.triangle_count; ++i) {
-        uint32_t v[3] = {mesh.indices[3 * i], mesh.indices[3 * i + 1], mesh.indices[3 * i + 2]};
-        if (!all_opaque) {
-            for (uint32_t& k : v) k = to[k];
-            if (v[0] == v[1] || v[1] == v[2] || v[2] == v[0]) continue;
-        }
+        const uint32_t* v = mesh.indices + 3 * i;
         const uint32_t color = mesh.colors[i], opacity = color >> 24;
         scene_solids.emplace_back();
         scene_faces.emplace_back();
@@ -691,7 +639,7 @@ static void ensure_layers() {
     if (l.fbo) return;
     texture_create(&l.light,     GL_RGBA32F, gl.width, gl.height);
     texture_create(&l.reference, GL_RGBA32F, gl.width, gl.height);
-    texture_create(&l.features,  GL_RGBA16F, gl.width, gl.height);
+    texture_create(&l.features,  GL_RGBA32F, gl.width, gl.height);
     texture_create(&l.result,    GL_RGBA16F, gl.width, gl.height);
     static const GLenum buffers[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
     glGenFramebuffers(1, &l.fbo);
@@ -835,7 +783,6 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE);
-    if (layers) glDisablei(GL_BLEND, 2);
     draw_into(layers ? gl.layers.fbo : gl.sum.fbo);
     glDisable(GL_BLEND);
     units_used = MD_MAX(units_used, p.units);

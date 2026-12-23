@@ -74,7 +74,7 @@ uniform vec3  u_layers_max;
 
 layout(location = 0) out vec4 out_light;        // The radiance as traced (RGB), samples
 layout(location = 1) out vec4 out_reference;    // With nothing in the way, the luminance of the difference squared
-layout(location = 2) out vec4 out_features;     // Not summed: the mean of the faces' normals (view space, xy), of how far they are,
+layout(location = 2) out vec4 out_features;     // Summed as they are: the mean of the faces' normals (view space, xy), of how far they are,
                                                 // and what they hide
 #else
 layout(location = 0) out vec4 out_light;        // The light over pi (RGB), samples
@@ -753,7 +753,7 @@ vec3 smooth_normal(int solid, vec3 o, vec3 d, out vec3 lift) {
     vec3  na = decode_octahedral(n.x), nb = decode_octahedral(n.y), nc = decode_octahedral(n.z);
     vec3  N = normalize(na * w.x + nb * w.y + nc * w.z), P = a * w.x + b * w.y + c * w.z;
     // The side the face is met from, as at an outline the normal may be turned away already. By the normal where the two do not
-    // agree: where a face got folded over (raytrace.cpp, merge_vertices)
+    // agree, as of a sliver
     float side = dot(cross(b - a, c - a), N) > 0.0 ? sign(det) : -sign(dot(N, d));
     lift = w.x * min(dot(P - a, na) * side, 0.0) * na + w.y * min(dot(P - b, nb) * side, 0.0) * nb + w.z * min(dot(P - c, nc) * side, 0.0) * nc;
     lift *= -side;
@@ -836,7 +836,7 @@ void main() {
 #if VOLUMES == 0
     if (weights <= 0.0) discard;
 #endif
-    out_features = vec4(weights > 0.0 ? features / weights : vec3(0.0), 1.0 - passes);
+    out_features = vec4(weights > 0.0 ? features / weights : vec3(0.0), 1.0 - passes) * float(u_samples);
 
     // The light of a point all around, where nothing is in the way
     vec3 around = u_light_irradiance / (4.0 * PI) + 0.5 * (u_sky + u_ground);
