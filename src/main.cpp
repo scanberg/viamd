@@ -472,7 +472,7 @@ static struct {
     RayTracingPace pace_patient;        // of a still view, once nobody has touched anything for a while
     double touched = 0.0;               // when that was last
     bool  patient = false;
-    RayTracingPace pace_moving = {.pace = 3};   // of the frames in which the view moves, all of which are filtered
+    RayTracingPace pace_moving = {.pace = 1};   // of the frames in which the view moves, all of which are filtered. From few on up
     bool  moved = false;                // the last frame was one of those
     float drawn_ms[RayTracingPace::FRAMES] = {};    // the last in which nothing was traced
     int   drawn_frames = 0;
@@ -2227,7 +2227,7 @@ static void draw_main_menu(ApplicationState* data) {
                     prop::row("history max", "How much of the previous frames is kept where the image is still");
                     machine_dirty |= ImGui::SliderFloat("##history_max", &data->visuals.temporal_aa.feedback_max, 0.5f, 1.0f, "%.2f");
                     // On, and how much, on one row each: the amount means nothing while off
-                    prop::row("motion blur");
+                    prop::row("motion blur", "Of the atoms while they move. A view that turns about a scene that stands still stays sharp");
                     machine_dirty |= ImGui::Checkbox("##motion_blur", &data->visuals.temporal_aa.motion_blur.enabled);
                     if (data->visuals.temporal_aa.motion_blur.enabled) {
                         ImGui::SameLine(0.0f, gap);
@@ -7020,6 +7020,7 @@ static void update_md_buffers(ApplicationState* data) {
     const md_system_t& sys = data->mold.sys;
 	const md_system_state_t& state = data->mold.state;
 
+    data->render.atoms_moved = false;
     if (sys.atom.count == 0) return;
 
     if (data->mold.dirty_gpu_buffers) {
@@ -7035,6 +7036,7 @@ static void update_md_buffers(ApplicationState* data) {
     md_float3_t pbc_ext = {0};
     md_unitcell_diag_extract_float(pbc_ext.elem, &state.unitcell);
     const bool   moved = (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) && !(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity);
+    data->render.atoms_moved = moved;
     const float* atoms_from  = moved ? pbc_ext.elem : nullptr;
     const float* glyphs_from = moved && glyphs.positions_valid ? pbc_ext.elem : nullptr;
 
@@ -7396,7 +7398,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
         s.taa.enabled      = true;
         s.taa.feedback_min = v.temporal_aa.feedback_min;
         s.taa.feedback_max = v.temporal_aa.feedback_max;
-        if (v.temporal_aa.motion_blur.enabled) {
+        // Of atoms that move, not of a view that does: of a scene that stands still it would only take time and hide what turns
+        if (v.temporal_aa.motion_blur.enabled && state->render.atoms_moved) {
             // That of a frame of 1/60 s, whatever this one takes
             constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
             s.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
@@ -7416,7 +7419,7 @@ static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, 
 // And while the view moves, when all frames are filtered: those of the key light are of all pixels. The pixels are those of the coarse
 // grid, one for so many of the image along either side (raytrace::Desc::moving_scale): a coarser one takes less for the filters too, and
 // is hardly seen in a view that moves
-static constexpr struct { int scale, parts, samples, key_samples; } RAY_TRACING_PACES_MOVING[] = {{4, 4, 1, 1}, {3, 4, 1, 1}, {2, 4, 1, 1}, {2, 2, 1, 2}, {2, 1, 1, 3}, {2, 1, 2, 4}, {2, 1, 3, 6}, {2, 1, 4, 8}, {2, 1, 6, 12}};
+static constexpr struct { int scale, parts, samples, key_samples; } RAY_TRACING_PACES_MOVING[] = {{4, 8, 1, 1}, {4, 4, 1, 1}, {3, 4, 1, 1}, {2, 4, 1, 1}, {2, 2, 1, 2}, {2, 1, 1, 3}, {2, 1, 2, 4}, {2, 1, 3, 6}, {2, 1, 4, 8}, {2, 1, 6, 12}};
 
 // Longer frames converge sooner, as less of each goes to drawing the scene again: a view that is left alone may take so many times as
 // long. Not while anything is touched, the windows neither: they would answer late
@@ -7425,7 +7428,8 @@ static constexpr float  RAY_TRACING_PATIENCE = 2.0f;
 
 // As many as there is time for. The time of a frame does not tell how much of it is left, as it is waited out for the display:
 // so more, a step at a time, until the frames are late. Where the drawing alone takes that long it gets half as much again, in a
-// view that is left alone: fewer samples would not make the frames shorter, only more of them
+// view that is left alone: fewer samples would not make the frames shorter, only more of them. Of a still view a frame may be late by
+// a third, as nobody waits for it. Of one that moves it is to be in time, and what made it late is not tried again for longer
 static void ray_tracing_pace(RayTracingPace& p, int count, float ms, float target_ms) {
     const auto& rt = ray_tracing;
     constexpr int N = RayTracingPace::FRAMES;
@@ -7442,13 +7446,15 @@ static void ray_tracing_pace(RayTracingPace& p, int count, float ms, float targe
         target_ms = MD_MAX(target_ms, 1.5f * MD_MIN(drawn[N / 2], median));
     }
 
-    constexpr int HOLD_FRAMES = 90;
-    if (median > 1.35f * target_ms) {
+    const int hold_frames = rt.moved ? 300 : 90;
+    const float late  = rt.moved ? 1.12f : 1.35f;    // 60 frames a second, by default, also where the display makes them wait for it
+    const float early = MD_MIN(late, 1.15f);
+    if (median > late * target_ms) {
         const int steps = MD_MAX(1, (int)log2f(median / target_ms));
         p.pace = MD_MAX(p.pace - steps, 0);
         p.pace_max = p.pace;
-        p.hold = HOLD_FRAMES;
-    } else if (median < 1.15f * target_ms && p.pace < (p.hold > 0 ? p.pace_max : count - 1)) {
+        p.hold = hold_frames;
+    } else if (median < early * target_ms && p.pace < (p.hold > 0 ? p.pace_max : count - 1)) {
         p.pace += 1;
     }
 }
@@ -7493,8 +7499,9 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         rt.scene = scene;
     }
 
-    // By the frame before this one: of a still view not by the first samples, all of which are filtered
-    if (rt.fixed_samples == 0 && (rt.moved ? moving : rt.traced.samples >= 8)) {
+    // By the frame before this one: of a still view not by the first samples, all of which are filtered, nor once it has them all.
+    // The frames are short then, whatever the pace: the next view would begin with more in a frame than there are seconds for
+    if (rt.fixed_samples == 0 && (rt.moved ? moving : rt.traced.samples >= 8 && !rt.traced.done)) {
         const float ms = (float)(state->app.timing.delta_s * 1000.0);
         if (rt.moved)        ray_tracing_pace(rt.pace_moving,  (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING), ms, settings.frame_ms * 0.5f);
         else if (rt.patient) ray_tracing_pace(rt.pace_patient, (int)MD_COUNTOF(RAY_TRACING_PACES), ms, settings.frame_ms * RAY_TRACING_PATIENCE);

@@ -661,7 +661,7 @@ void main() {
     vec3  o = P + N * offset;
     rng = hash(uvec2(pixel));
 #if TRANSLUCENT
-    vec4  media = media_at(o, normalize(to_world(gl_FragCoord.xy, 0.0) - P));
+    vec4  media = paths ? media_at(o, normalize(to_world(gl_FragCoord.xy, 0.0) - P)) : vec4(0.0);
 #else
     vec4  media = vec4(0.0);
 #endif

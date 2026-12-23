@@ -777,8 +777,10 @@ static void draw_into(const Pair& target) {
 constexpr float LAYERS_ROUGHNESS = 0.3f;
 constexpr float LAYERS_F0 = 0.04f;
 // The light of the translucent is not carried far (CARRY_LAYERS), so while the view moves there is little of it in a pixel: a path in
-// each frame where there is less than one. That costs no time: the pixels which need one are scattered among those which do not
+// each frame where there is less than one. That costs about a millisecond in a fast turn, so not where the parts are as many as this
+// already, for want of time
 constexpr float LAYERS_NEEDED = 1.0f;
+constexpr int   PARTS_HURRIED = 8;
 static int units_used = 6;              // Of the textures
 
 static md_float3_t direction_to_world(const md_float4x4_t& view_to_world, md_float3_t d) {
@@ -832,7 +834,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_parts", gl.parts);
     p.set("u_part", gl.part);
     p.texture("u_carried_light", GL_TEXTURE_2D, g.means.light);
-    p.set("u_needed", desc.moving ? MD_MAX(layers ? MD_MAX(desc.needed, LAYERS_NEEDED) : desc.needed, 1.0e-3f) : 0.0f);
+    p.set("u_needed", desc.moving ? MD_MAX(layers && gl.parts < PARTS_HURRIED ? MD_MAX(desc.needed, LAYERS_NEEDED) : desc.needed, 1.0e-3f) : 0.0f);
     p.set("u_key_samples", key_samples(desc));
     if (scene.translucent) {
         p.texture("u_normals", GL_TEXTURE_BUFFER, gl.normals.tex);

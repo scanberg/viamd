@@ -8,12 +8,11 @@
 //   PASS_PEEL1          the nearest one behind that, and its opacity
 //   PASS_DEPTH          the stochastic depth of the fragments behind those two: each covers the pixel with
 //                       probability = its opacity, and the depth test keeps the nearest covering one
-//   PASS_MEDIUM         the last fragment in front of a random distance behind the second layer, of all and of one
-//                       surface, and the first of that surface: what that distance is inside of (the maximum of every
-//                       fragment, no depth test; below)
 //   PASS_TRANSMITTANCE  every fragment, no depth test: sum log(1 - opacity) (the exact coverage of all of them
 //                       together) and the optical depth of what they enclose, in all and in front of each of those
-//                       depths, additively
+//                       depths, additively. Where any enclose something, in targets of their own that keep the
+//                       maximum, the last fragment in front of a random distance behind the second layer, of all and
+//                       of one surface, and the first of that surface: what that distance is inside of (below)
 //   PASS_ACCUMULATE     the fragments at the first three depths add their radiance times their visibility: 1 for the
 //                       nearest, 1 - o0 for the second, (1 - o0)(1 - o1) / opacity for the one at the stochastic
 //                       depth, which is there with a probability of its opacity times the transmittance of those
@@ -100,17 +99,16 @@ uniform uint  u_surface_id;         // tells the draws apart (gl_PrimitiveID sta
 #define PASS_PEEL0         0
 #define PASS_PEEL1         1
 #define PASS_DEPTH         2
-#define PASS_MEDIUM        3
-#define PASS_TRANSMITTANCE 4
-#define PASS_ACCUMULATE    5
-#define PASS_OPAQUE        6
+#define PASS_TRANSMITTANCE 3
+#define PASS_ACCUMULATE    4
+#define PASS_OPAQUE        5
 #ifndef ISOMESH_PASS
 #error "isomesh.frag is built for a pass: ISOMESH_PASS"
 #endif
 
 uniform sampler2D   u_tex_od;       // PASS_ACCUMULATE: the optical depths of this frame (out_od)
 uniform sampler2D   u_tex_stochastic_depth; // that of PASS_DEPTH
-uniform sampler2D   u_tex_medium_last;  // PASS_ACCUMULATE: those of PASS_MEDIUM (out_last, out_first)
+uniform sampler2D   u_tex_medium_last;  // PASS_ACCUMULATE: those of PASS_TRANSMITTANCE (out_last, out_first)
 uniform sampler2D   u_tex_medium_first;
 uniform sampler2D   u_tex_peel_depth0;  // the depth of the nearest layer (PASS_PEEL0)
 uniform sampler2D   u_tex_peel_depth1;  // and of the second (PASS_PEEL1)
@@ -133,10 +131,10 @@ uniform int   u_ortho;
 layout(location = 0) out vec4 out_t;        // log of the transmittance of all, the surfaces and what they enclose
 layout(location = 1) out vec4 out_od;       // the optical depth in front of the two peeled layers, of the stochastic depth, of the
                                             // random distance
-#elif ISOMESH_PASS == PASS_MEDIUM
-layout(location = 0) out vec4 out_last;     // the depths of the last fragment of all in front of the random distance, and of the last
+// Where the ray entered what they enclose: the maximum of all fragments, where any encloses something
+layout(location = 2) out vec4 out_last;     // the depths of the last fragment of all in front of the random distance, and of the last
                                             // one of the surface whose turn it is
-layout(location = 1) out vec4 out_first;    // the depth of the first fragment of that surface, negative (the maximum is kept)
+layout(location = 3) out vec4 out_first;    // the depth of the first fragment of that surface, negative (the maximum is kept)
 #else
 layout(location = 0) out vec4 out_color;    // PASS_ACCUMULATE: radiance, and what it is the radiance of: the part of the view that
                                             // the surfaces and what they enclose hide. PASS_PEEL*: the opacity. PASS_DEPTH: the depth.
@@ -324,7 +322,7 @@ float medium_integral(float len, float od0, float od1) {
 
 #if ISOMESH_PASS == PASS_ACCUMULATE
 // How much is seen of the medium a surface encloses, per optical density, if the ray enters the surface by this fragment: the first
-// layer, or the last fragment in front of the random distance (PASS_MEDIUM). A surface the ray starts in has no such fragment: by
+// layer, or the last fragment in front of the random distance (PASS_TRANSMITTANCE). A surface the ray starts in has no such fragment: by
 // its first one then, a back face. od: out_od, vis1 and vis2: the transmittance of the first layer and of the two
 float medium_seen(ivec2 px, float z, float z_opaque, bool is0, vec4 od, float vis1, float vis2) {
     vec2 last  = texelFetch(u_tex_medium_last, px, 0).rg;
@@ -355,11 +353,9 @@ bool covers(ivec2 px, float opacity) {
 }
 
 void main() {
-#if ISOMESH_PASS != PASS_MEDIUM
     vec3 V = view_dir(v_view_pos);
     vec3 N = normalize(v_view_nrm);
     if (dot(N, V) < 0.0) N = -N;
-#endif
 
 #if ISOMESH_PASS == PASS_OPAQUE
     vec4 c = surface_paint(N).lines;
@@ -387,12 +383,6 @@ void main() {
     out_color = vec4(opacity);
 #endif
 
-#elif ISOMESH_PASS == PASS_MEDIUM
-    float last = (ray_distance(v_view_pos) < media(px, z_opaque).d) ? z : 0.0;
-    bool  turn = media_turn(px);
-    out_last  = vec4(last, turn ? last : 0.0, 0.0, 0.0);
-    out_first = vec4(turn ? -z : -2.0);
-
 #elif ISOMESH_PASS == PASS_TRANSMITTANCE
     // From the nearest layer on, so that the sums stay small (half floats): as many entries as exits lie behind it, so where the
     // distances are from does not matter. It does where the near plane cuts the surfaces: from there then, where the ray starts.
@@ -405,6 +395,11 @@ void main() {
     // Behind the opaque scene: hides nothing, and the ray through what is enclosed ends at the scene
     float opacity = surface_opacity(surface_alpha(N), N, V);
     out_t = vec4((occluded ? 0.0 : log(1.0 - opacity)) - tau * (min(d, ray_distance_at(z_opaque)) - from), 0.0, 0.0, 0.0);
+
+    float last = (d < m.d) ? z : 0.0;
+    bool  turn = u_medium_count > 0 && media_turn(px);
+    out_last  = vec4(last, turn ? last : 0.0, 0.0, 0.0);
+    out_first = vec4(turn ? -z : -2.0);
 
 #elif ISOMESH_PASS == PASS_ACCUMULATE
     // Which of the layers that are seen this is, if any

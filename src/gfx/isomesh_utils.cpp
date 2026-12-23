@@ -46,9 +46,8 @@ enum Pass {     // isomesh.frag, in the order they are drawn
     Pass_Peel0         = 0,
     Pass_Peel1         = 1,
     Pass_Depth         = 2,
-    Pass_Medium        = 3,
-    Pass_Transmittance = 4,
-    Pass_Accumulate    = 5,
+    Pass_Transmittance = 3,
+    Pass_Accumulate    = 4,
     Pass_Count,             // and PASS_OPAQUE
 };
 
@@ -253,7 +252,7 @@ void initialize() {
     shutdown();
 
     // The passes and, after them, PASS_OPAQUE, which writes the G-buffer
-    static const char* const pass_names[Pass_Count + 1] = {"first peel", "second peel", "stochastic depth", "medium", "transmittance", "radiance", "opaque"};
+    static const char* const pass_names[Pass_Count + 1] = {"first peel", "second peel", "stochastic depth", "transmittance", "radiance", "opaque"};
     const md_str_t shared = {(const char*)isosurface_glsl, isosurface_glsl_size - 1};       // without its terminating zero
     for (int p = 0; p <= Pass_Count; ++p) {
         md_temp_scope_t temp = md_temp_begin();
@@ -552,14 +551,12 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_depth);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_z, 0);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,  target, t->tex_frame_depth, 0);
-    glGenFramebuffers(1, &t->fbo_medium);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_medium);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_medium[0], 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, target, t->tex_frame_medium[1], 0);
-    glGenFramebuffers(1, &t->fbo_t);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_t);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_t, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, target, t->tex_frame_od, 0);
+    const GLuint behind[4] = {t->tex_frame_t, t->tex_frame_od, t->tex_frame_medium[0], t->tex_frame_medium[1]};
+    for (GLuint* fbo : {&t->fbo_t, &t->fbo_medium}) {
+        glGenFramebuffers(1, fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, *fbo);
+        for (int i = 0; i < (fbo == &t->fbo_t ? 2 : 4); ++i) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, target, behind[i], 0);
+    }
     for (int i = 0; i < 2; ++i) {
         glGenFramebuffers(1, &t->fbo_peel[i]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_peel[i]);
@@ -670,7 +667,7 @@ static void bind_texture(int unit, GLenum target, GLuint tex) {
 
 // Draws to the first 'count' colour attachments
 static void draw_buffers(int count) {
-    const GLenum bufs[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+    const GLenum bufs[4] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
     glDrawBuffers(count, bufs);
 }
 
@@ -944,7 +941,11 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     }
 
     const uint64_t hash = desc_hash(desc);
-    if (hash != t->hash) {
+    const bool changed = hash != t->hash;
+    // One that has changed twice in a row goes on changing: its mean is not kept, as the next frame would not use it
+    const bool passing = changed && t->changed;
+    t->changed = changed;
+    if (changed) {
         t->hash  = hash;
         t->first += t->frame;   // other thresholds than the last view had: the same ones would stand still on a scene that moves
         t->frame = 0;
@@ -1130,26 +1131,22 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         glEnable(GL_BLEND);
         glBlendFunc(GL_ONE, GL_ONE);
 
-        // Where the ray entered the surfaces it is in at a random distance behind the second layer: the maximum of every fragment
-        if (num_media > 0) {
-            PUSH_GPU_SECTION("Medium")
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_medium);
-            draw_buffers(2);
-            clear_color(0);
-            clear_color(1, -2.0f);
-            glBlendEquation(GL_MAX);
-            draw_pass(Pass_Medium);
-            glBlendEquation(GL_FUNC_ADD);
-            POP_GPU_SECTION()
-        }
-
-        // The coverage of all the surfaces together, and the optical depth of what they enclose in front of each of those layers
+        // The coverage of all the surfaces together, and the optical depth of what they enclose in front of each of those layers. In
+        // the same pass, if they enclose any, where the ray entered those it is in at a random distance behind the second layer: the
+        // maximum of every fragment
         PUSH_GPU_SECTION("Transmittance")
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_t);
-        draw_buffers(2);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, num_media > 0 ? t->fbo_medium : t->fbo_t);
+        draw_buffers(num_media > 0 ? 4 : 2);
         clear_color(0);
         clear_color(1);
+        if (num_media > 0) {
+            clear_color(2);
+            clear_color(3, -2.0f);
+            glBlendEquationi(2, GL_MAX);
+            glBlendEquationi(3, GL_MAX);
+        }
         draw_pass(Pass_Transmittance);
+        glBlendEquation(GL_FUNC_ADD);
         POP_GPU_SECTION()
 
         // Those layers times their visibility, and what they enclose. Where the ray starts inside of a surface, by its back wherever
@@ -1175,19 +1172,29 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         // Resolved into the running mean
         PUSH_GPU_SECTION("Mean")
         const uint32_t next = 1 - t->cur;
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex_history_color[next], 0);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t->tex_history_t[next], 0);
-        // and the new mean over the caller's target in the same pass (out_composite), blended there alone
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, desc.render_target.color, 0);
-        draw_buffers(3);
-        composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-        if (!composited) {
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
-            draw_buffers(2);
-        } else if (desc.render_target.clear_color) {
-            clear_color(2);
+        if (passing) {
+            // Over the caller's target alone. Not even attached, or the GPU would load and store the two of the mean
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, desc.render_target.color, 0);
+            const GLenum last_of_three[3] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
+            glDrawBuffers(3, last_of_three);
+            composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         }
+        const bool kept = !composited;
+        if (kept) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex_history_color[next], 0);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t->tex_history_t[next], 0);
+            // and the new mean over the caller's target in the same pass (out_composite), blended there alone
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, desc.render_target.color, 0);
+            draw_buffers(3);
+            composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if (!composited) {
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
+                draw_buffers(2);
+            }
+        }
+        if (composited && desc.render_target.clear_color) clear_color(2);
         glEnable(GL_SCISSOR_TEST);
         glScissor(rect[0], rect[1], rect[2], rect[3]);
         if (composited) {
@@ -1211,12 +1218,16 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         glDisable(GL_SCISSOR_TEST);
         if (composited) {
             glDisable(GL_BLEND);
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
         }
         POP_GPU_SECTION()
 
-        t->cur = next;
-        t->frame += 1;
+        if (kept) {
+            t->cur = next;
+            t->frame += 1;
+        } else {
+            t->first += 1;
+        }
     }
     if (!any) {
         t->frame = 0;

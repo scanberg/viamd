@@ -2124,6 +2124,7 @@ struct ApplicationState {
         bool traced = true;             // the ray traced light has all its samples (or there is none): it takes far more frames
         bool image_valid = false;       // image holds the scene (not after it is made anew)
         uint64_t version = 0;           // render_invalidate()
+        bool atoms_moved = false;       // in this frame, from where they were in the last: what motion blur is of
 
         // Of the main loop's: for the keys
         uint64_t selection_hash = 0;

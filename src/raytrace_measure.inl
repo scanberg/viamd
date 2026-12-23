@@ -17,6 +17,7 @@
 //             n 0, with quick: the last frame that turns
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
+//   blur      0: no motion blur. vsync 1: the frames wait for the display, as in use
 //   seed      Other random numbers: what differs between two of them is noise
 //   quick     1: no anti-aliasing or other means over frames, isosurface meshes neither, so that it is done with the last sample
 //   time      1: the time of the tracing and filtering of a frame, waited for, is printed
@@ -129,6 +130,7 @@ static void measure_update(ApplicationState* state) {
             if (frame == 10) ImGui::GetIO().AddMouseButtonEvent(0, false);
         }
         const int steps = (int)current.get("steps", 0);
+        if (current.get("profile", 0) != 0.0) profiler::look();
         if (m.turned < steps && (m.turned >= 0 || ray_tracing.traced.samples >= (int)current.get("before", 64))) {
             m.turned += 1;
             if (m.turned == 0) m.turned = 1;
@@ -163,7 +165,7 @@ static void measure_update(ApplicationState* state) {
             if (m.ms.size() > 4) printf("MEASURE %s: the first %.1f %.1f %.1f %.1f ms\n", m.list[m.next].name.c_str(), m.ms[0], m.ms[1], m.ms[2], m.ms[3]);
             const size_t longest = (size_t)(std::max_element(m.ms.begin(), m.ms.end()) - m.ms.begin());
             std::sort(m.ms.begin(), m.ms.end());
-            printf("MEASURE %s: %.2f ms (median of %zu, longest %.2f, number %zu)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), m.ms.back(), longest + 1);
+            printf("MEASURE %s: %.2f ms (median of %zu, 95%% %.2f, longest %.2f, number %zu)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), m.ms[m.ms.size() * 95 / 100], m.ms.back(), longest + 1);
             fflush(stdout);
         }
         m.active = false;
@@ -179,7 +181,7 @@ static void measure_update(ApplicationState* state) {
 
     const Measurement& one = m.list[m.next];
     m.active = true;
-    state->app.window.vsync = false;
+    state->app.window.vsync = one.get("vsync", 0) != 0.0;
     m.ms.clear();
     raytrace::restart((int)one.get("seed", 0) * 10007);
     ray_tracing.traced = {};        // Else the view has only moved, and goes on with what the last one had
@@ -198,10 +200,11 @@ static void measure_update(ApplicationState* state) {
     v.anti_aliasing.enabled = !quick;
     v.occlusion_temporal    = !quick;
     v.temporal_aa.jitter  = one.get("jitter", 0) != 0.0;
+    v.temporal_aa.motion_blur.enabled = one.get("blur", 1) != 0.0;
     const bool live = one.get("live", 0) != 0.0;
     ray_tracing.fixed_samples = live ? 0 : MD_MAX((int)one.get("spp", 1), 1);
     ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);
-    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 3), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
+    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 4), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
     ray_tracing.fixed_scale_moving = (int)one.get("mscale", 0);
     ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
     measure_view(state, one, steps);

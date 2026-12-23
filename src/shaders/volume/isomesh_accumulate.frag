@@ -99,6 +99,7 @@ vec4 behind(ivec2 px, float z, float t, float exact) {
     vec4  sum    = vec4(0.0);
     float weight = 0.0;
     for (int y = -u_smooth; y <= u_smooth; ++y) for (int x = -u_smooth; x <= u_smooth; ++x) {
+        if (((x + y) & 1) != 0) continue;       // Every other one: as smooth, by the thresholds, in half the time
         ivec2 p = px + ivec2(x, y);
         if (any(lessThan(p, ivec2(0))) || any(greaterThan(p, last))) continue;
         float d = (exp(texelFetch(u_tex_t, p, 0).r) - t) / (0.02 + 0.1 * t);
