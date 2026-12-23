@@ -15,6 +15,10 @@
 // that and its sections'. So no other GL_TIME_ELAPSED query may run inside a frame: one that has to (in a library)
 // runs within a profiler::Pause, which stops the GPU timing until it ends.
 //
+// The GPU is timed only while someone looks (look()). A query is not free: on macOS each ends the command buffer, of which
+// the driver has 64 at most, about those of one frame with all its sections. The CPU then waits for the GPU inside of the
+// frame and the GPU for the CPU after it, 1 to 3 ms of 18.
+//
 // Sections are for the thread of the GL context. Outside frame_begin() / frame_end() they are debug groups only, and
 // so are sections nested deeper than the profiler keeps.
 
@@ -48,6 +52,9 @@ struct Pause {
     Pause(const Pause&) = delete;
     Pause& operator=(const Pause&) = delete;
 };
+
+// Has the GPU timed for the next frames: called every frame that its times are wanted in. The table and the summary do
+void look();
 
 // The published times per frame, in ms, 0 until there are any: of the sections named 'name' (all of them, added up),
 // or only of those within a section named 'within' (anywhere above them)

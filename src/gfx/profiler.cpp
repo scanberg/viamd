@@ -22,6 +22,7 @@ static constexpr int MAX_DEPTH      = 64;       // sections open at once; deeper
 static constexpr int FRAMES         = 4;        // frames whose queries can be in flight; a fifth waits for the oldest
 static constexpr int PUBLISH_FRAMES = 30;       // frames a published average is over
 static constexpr int NAME_LEN       = 48;
+static constexpr int LOOKED_FRAMES  = 120;      // frames the GPU timing goes on after its times were last looked at
 
 // A section, by its path (its name and its parent's path): what the times are gathered into
 struct Node {
@@ -81,8 +82,10 @@ static struct {
     bool   query_running = false;
     int    paused = 0;
 
+    bool   timing = false;         // the GPU is timed in this frame: someone looks
     bool   in_frame = false;
     int    frame = 0;
+    int    looked = -1;            // the last frame the GPU times were looked at, or none yet (look())
     int    window_start = 0;       // the frame the current window began in
     int    cpu_frames = 0;         // frames in the current window
     int    gpu_frames = 0;         // frames whose GPU times went into it
@@ -146,7 +149,7 @@ static int node_get(int parent, const char* name) {
 // One query runs at a time, for the innermost section
 
 static void segment_begin(int node) {
-    if (!g.rec || g.paused || node < 0) return;
+    if (!g.rec || !g.timing || g.paused || node < 0) return;
     Record& r = *g.rec;
     if (r.count == r.query_cap) {
         const int cap = r.query_cap ? 2 * r.query_cap : 256;
@@ -226,6 +229,7 @@ void frame_begin() {
     Record& r = g.records[g.frame % FRAMES];
     g.rec = r.pending ? nullptr : &r;
     if (g.rec) g.rec->count = 0;
+    g.timing = g.looked >= 0 && g.frame - g.looked <= LOOKED_FRAMES;
 
     g.in_frame = true;
     g.depth = 0;
@@ -304,6 +308,8 @@ Pause::~Pause() {
 }
 
 // RESULTS
+
+void look() { g.looked = g.frame; }
 
 static bool within_named(const Node& n, const char* within) {
     if (!within) return true;
@@ -384,7 +390,8 @@ static void draw_row(int i, float frame_ms) {
 }
 
 void draw_table() {
-    if (!g.node_count || !g.nodes[0].shown) {
+    look();
+    if (!g.node_count || !g.nodes[0].shown || !g.published_gpu_frames) {
         ImGui::TextDisabled("Measuring...");
         return;
     }
@@ -403,7 +410,8 @@ void draw_table() {
 }
 
 void draw_summary() {
-    if (!g.node_count || !g.nodes[0].shown) {
+    look();
+    if (!g.node_count || !g.nodes[0].shown || !g.published_gpu_frames) {
         ImGui::TextDisabled("Measuring...");
         return;
     }
