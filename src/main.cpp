@@ -370,7 +370,7 @@ static uint32_t jitter_count(const ApplicationState* state) {
 }
 
 // Which anti-aliasing passes run: the switch and the mode. Temporal carries more than the smoothing (the jitter,
-// motion blur, sharpening), all of it off with it.
+// motion blur), all of it off with it.
 static inline bool fxaa_active(const ApplicationState* state) {
     const auto& aa = state->visuals.anti_aliasing;
     return aa.enabled && aa.mode == AntiAliasingMode::FXAA;
@@ -731,8 +731,6 @@ int main(int argc, char** argv) {
     app_settings::bind(MD_STR_LIT("taa_history_max"), &state.visuals.temporal_aa.feedback_max);
     app_settings::bind(MD_STR_LIT("motion_blur"), &state.visuals.temporal_aa.motion_blur.enabled);
     app_settings::bind(MD_STR_LIT("motion_blur_strength"), &state.visuals.temporal_aa.motion_blur.motion_scale);
-    app_settings::bind(MD_STR_LIT("sharpen"), &state.visuals.sharpen.enabled);
-    app_settings::bind(MD_STR_LIT("sharpen_strength"), &state.visuals.sharpen.weight);
     // The look a session starts with (Visuals > Save as Default)
     {
         auto& look = state.settings.look;
@@ -2215,13 +2213,6 @@ static void draw_main_menu(ApplicationState* data) {
                         ImGui::SameLine(0.0f, gap);
                         ImGui::SetNextItemWidth(-FLT_MIN);
                         machine_dirty |= ImGui::SliderFloat("##motion_blur_strength", &data->visuals.temporal_aa.motion_blur.motion_scale, 0.f, 2.0f, "strength %.2f");
-                    }
-                    prop::row("sharpen");
-                    machine_dirty |= ImGui::Checkbox("##sharpen", &data->visuals.sharpen.enabled);
-                    if (data->visuals.sharpen.enabled) {
-                        ImGui::SameLine(0.0f, gap);
-                        ImGui::SetNextItemWidth(-FLT_MIN);
-                        machine_dirty |= ImGui::SliderFloat("##sharpen_strength", &data->visuals.sharpen.weight, 0.0f, 4.0f, "strength %.2f");
                     }
                 }
                 prop::section_end();
@@ -7390,7 +7381,6 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
             constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
             s.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
         }
-        s.sharpen = v.sharpen.enabled ? v.sharpen.weight : 0.0f;
     }
 
     // Kept, and presented after (render())

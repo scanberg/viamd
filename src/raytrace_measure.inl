@@ -11,7 +11,7 @@
 //   shadows, ao   0: without the one or the other
 //   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, turned, the middle moved
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
-//   jitter    1: the frames are jittered, as in use (default 0), sharpen   0: not sharpened
+//   jitter    1: the frames are jittered, as in use (default 0)
 //   quick     1: no anti-aliasing or other means over frames, so that it is done with the last sample
 //   time      1: the time of the tracing and filtering of a frame, waited for, is printed
 //   live      1: no image, but how it is in use: as many samples a frame as there is time for, and how long until the scene is
@@ -141,7 +141,6 @@ static void measure_update(ApplicationState* state) {
     v.anti_aliasing.enabled = !quick;
     v.occlusion_temporal    = !quick;
     v.temporal_aa.jitter  = one.get("jitter", 0) != 0.0;
-    v.sharpen.enabled     = one.get("sharpen", 1) != 0.0;
     const bool live = one.get("live", 0) != 0.0;
     ray_tracing.fixed_samples = live ? 0 : MD_MAX((int)one.get("spp", 1), 1);
     ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);

@@ -1874,11 +1874,6 @@ struct ApplicationState {
         } temporal_aa;
 
         struct {
-            bool enabled = true;
-            float weight = 1.0f;
-        } sharpen;
-
-        struct {
             bool draw_control_points = false;
             bool draw_spline = false;
         } spline;
