@@ -91,7 +91,6 @@ static struct {
     bool   rehearsed[2][VOLUMES_MAX + 1] = {};      // For scenes of the kinds of 'trace'
 
     Buffer nodes, children, solids, normals;
-    GLuint bounds[VOLUMES_MAX] = {};        // Of the volumes
 
     int    width = 0, height = 0;
     Grid   grids[GRID_SCALE_MAX];   // Of all pixels, and the coarse ones: made when first used. Each its own, so that the samples go along
@@ -302,32 +301,54 @@ struct Face {
     uint32_t code;              // 0: opaque, else the opacity, of 255, and the medium << 8
 };
 
-static std::vector<md_gl_solid_t> scene_solids;
-static std::vector<Face>  scene_faces;          // Of the first so many of the solids
-static std::vector<float> scene_densities;      // Of the media
-static std::vector<Volume> scene_volumes;
-static Box  scene_layers;                       // Around all light passes through
-static SceneInfo scene;
-static md_tick_t scene_time;
-static bool scene_ready = false;
+struct Scene {
+    SceneInfo info;
+    std::vector<float>  densities = {0.0f};     // Of the media
+    std::vector<Volume> volumes;
+    GLuint    bounds[VOLUMES_MAX] = {};
+    Box       layers;                           // Around all light passes through
+    Tolerance tolerance;
+    bool      valid = false;
+};
 
-const SceneInfo& scene_info() {
-    return scene;
+static Scene scene;                             // What is traced
+
+// And what is to be, as it is given and then as the shaders read it
+static struct {
+    Scene     scene;
+    md_tick_t began = 0;
+    std::vector<md_gl_solid_t> solids;
+    std::vector<Face>  faces;                   // Of the first so many of the solids
+    std::vector<float> node_texels;
+    std::vector<int>   children;
+    std::vector<float> solid_texels;
+    std::vector<Face>  normals;
+    std::future<void>  making;
+} next;
+
+static void scene_free(Scene& s) {
+    glDeleteTextures(VOLUMES_MAX, s.bounds);
+    s = {};
 }
 
-void scene_begin() {
-    scene_time = md_tick_now();
-    scene_solids.clear();
-    scene_faces.clear();
-    scene_densities.assign(1, 0.0f);
-    scene_volumes.clear();
-    scene_layers = {};
-    scene = {};
-    scene_ready = false;
+const SceneInfo& scene_info() {
+    return scene.info;
+}
+
+void scene_drop() {
+    if (next.making.valid()) next.making.get();
+    scene_free(next.scene);
+    next = {};
+}
+
+void scene_begin(size_t solid_count) {
+    scene_drop();
+    next.began = md_tick_now();
+    next.solids.reserve(solid_count);
 }
 
 void scene_add(void*, const md_gl_solid_t* solids, size_t count) {
-    scene_solids.insert(scene_solids.end(), solids, solids + count);
+    next.solids.insert(next.solids.end(), solids, solids + count);
 }
 
 static uint32_t encode_octahedral(const float* n) {
@@ -347,20 +368,20 @@ void scene_add_mesh(const Mesh& mesh) {
     constexpr size_t MEDIA_MAX = 32;
     uint32_t medium = 0;
     if (mesh.density > 0.0f) {
-        while (medium < scene_densities.size() && scene_densities[medium] != mesh.density) ++medium;
-        if (medium == scene_densities.size()) {
-            if (medium < MEDIA_MAX) scene_densities.push_back(mesh.density); else --medium;
+        while (medium < next.scene.densities.size() && next.scene.densities[medium] != mesh.density) ++medium;
+        if (medium == next.scene.densities.size()) {
+            if (medium < MEDIA_MAX) next.scene.densities.push_back(mesh.density); else --medium;
         }
     }
-    scene_solids.reserve(scene_solids.size() + mesh.triangle_count);
-    scene_faces.resize(scene_solids.size());
+    next.solids.reserve(next.solids.size() + mesh.triangle_count);
+    next.faces.resize(next.solids.size());
     for (size_t i = 0; i < mesh.triangle_count; ++i) {
         const uint32_t* v = mesh.indices + 3 * i;
         const uint32_t color = mesh.colors[i], opacity = color >> 24;
-        scene_solids.emplace_back();
-        scene_faces.emplace_back();
-        md_gl_solid_t& solid = scene_solids.back();
-        Face& face = scene_faces.back();
+        next.solids.emplace_back();
+        next.faces.emplace_back();
+        md_gl_solid_t& solid = next.solids.back();
+        Face& face = next.faces.back();
         solid = {.color0 = color, .color1 = color};
         float* const corner[3] = {solid.p0, solid.p1, solid.p2};
         const bool translucent = opacity < 255;
@@ -370,11 +391,11 @@ void scene_add_mesh(const Mesh& mesh) {
             memcpy(corner[k], mesh.positions + 3 * (size_t)v[k], sizeof(float) * 3);
             face.normals[k] = encode_octahedral(mesh.normals + 3 * (size_t)v[k]);
             for (int c = 0; c < 3 && translucent; ++c) {
-                scene_layers.min[c] = MD_MIN(scene_layers.min[c], corner[k][c]);
-                scene_layers.max[c] = MD_MAX(scene_layers.max[c], corner[k][c]);
+                next.scene.layers.min[c] = MD_MIN(next.scene.layers.min[c], corner[k][c]);
+                next.scene.layers.max[c] = MD_MAX(next.scene.layers.max[c], corner[k][c]);
             }
         }
-        scene.translucent += translucent;
+        next.scene.info.translucent += translucent;
     }
 }
 
@@ -441,17 +462,17 @@ static void bounds_create(GLuint* tex, const Volume& volume) {
 
 void scene_add_volume(const Volume& volume) {
     if (!volume.values || !volume.transfer) return;
-    if (scene_volumes.size() == VOLUMES_MAX) {
+    if (next.scene.volumes.size() == VOLUMES_MAX) {
         MD_LOG_DEBUG("Ray tracing: more than %i volumes, the rest is left out", VOLUMES_MAX);
         return;
     }
-    bounds_create(&gl.bounds[scene_volumes.size()], volume);
-    scene_volumes.push_back(volume);
+    bounds_create(&next.scene.bounds[next.scene.volumes.size()], volume);
+    next.scene.volumes.push_back(volume);
     for (int i = 0; i < 8; ++i) {
         const md_float4_t p = md_float4x4_mul_float4(volume.texture_to_world, md_float4_set((float)(i & 1), (float)(i >> 1 & 1), (float)(i >> 2), 1.0f));
         for (int c = 0; c < 3; ++c) {
-            scene_layers.min[c] = MD_MIN(scene_layers.min[c], p.elem[c]);
-            scene_layers.max[c] = MD_MAX(scene_layers.max[c], p.elem[c]);
+            next.scene.layers.min[c] = MD_MIN(next.scene.layers.min[c], p.elem[c]);
+            next.scene.layers.max[c] = MD_MAX(next.scene.layers.max[c], p.elem[c]);
         }
     }
 }
@@ -470,24 +491,15 @@ static size_t upload(Buffer* buffer, GLenum format, const void* data, size_t siz
     return size;
 }
 
-void scene_end() {
-    // One far away stands for none, so that the shader has a node to begin at
-    if (scene_solids.empty()) {
-        scene_solids.push_back({.p0 = {1.0e8f, 1.0e8f, 1.0e8f}, .radius = 1.0f, .p1 = {1.0e8f, 1.0e8f, 1.0e8f}, .p2 = {1.0e8f, 1.0e8f, 1.0e8f}});
-    }
-    const size_t count = scene_solids.size();
-    scene_faces.resize(count);
-    GLint texels_max = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels_max);
-    if (count * 6 > (size_t)texels_max || count >= (1u << 28)) {
-        MD_LOG_ERROR("Ray tracing: the scene has more than fits (%zu solids)", count);
-        return;
-    }
-
+// On its own thread, of which there are more within
+static void scene_make() {
+    const std::vector<md_gl_solid_t>& solids = next.solids;
+    SceneInfo&   info  = next.scene.info;
+    const size_t count = solids.size();
     std::vector<Item> items(count);
     Box all;
     for (size_t i = 0; i < count; ++i) {
-        const md_gl_solid_t& s = scene_solids[i];
+        const md_gl_solid_t& s = solids[i];
         Item& item = items[i];
         const float reach = fabsf(s.radius) + 1.0e-4f;
         for (int k = 0; k < 3; ++k) {
@@ -499,8 +511,10 @@ void scene_end() {
         }
         item.solid = (uint32_t)i;
         all.add(item.box);
-        (s.radius > 0.0f ? scene.spheres : s.radius < 0.0f ? scene.capsules : scene.triangles) += 1;
+        (s.radius > 0.0f ? info.spheres : s.radius < 0.0f ? info.capsules : info.triangles) += 1;
     }
+    info.box[0] = md_float3_load(all.min);
+    info.box[1] = md_float3_load(all.max);
 
     std::vector<WideNode> nodes;
     {
@@ -525,44 +539,74 @@ void scene_end() {
     }
 
     // The least of the four along each axis, then the most
-    std::vector<float> texels(nodes.size() * 24);
-    std::vector<int>   children(nodes.size() * 4);
+    next.node_texels.resize(nodes.size() * 24);
+    next.children.resize(nodes.size() * 4);
     for (size_t i = 0; i < nodes.size(); ++i) {
         for (size_t c = 0; c < 4; ++c) {
             for (size_t k = 0; k < 3; ++k) {
-                texels[i * 24 + k * 8 + c]     = nodes[i].box[c].min[k];
-                texels[i * 24 + k * 8 + c + 4] = nodes[i].box[c].max[k];
+                next.node_texels[i * 24 + k * 8 + c]     = nodes[i].box[c].min[k];
+                next.node_texels[i * 24 + k * 8 + c + 4] = nodes[i].box[c].max[k];
             }
-            children[i * 4 + c] = nodes[i].child[c];
+            next.children[i * 4 + c] = nodes[i].child[c];
         }
     }
-    scene.bytes  = upload(&gl.nodes, GL_RGBA32F, texels.data(), texels.size() * sizeof(float));
-    scene.bytes += upload(&gl.children, GL_RGBA32I, children.data(), children.size() * sizeof(int));
 
     // In the order of the leaves. The colors as numbers: their bits as a float may be none, which need not come through
-    texels.resize(count * 12);
+    next.faces.resize(count);
+    next.solid_texels.resize(count * 12);
     for (size_t i = 0; i < count; ++i) {
-        const md_gl_solid_t& s = scene_solids[items[i].solid];
-        const uint32_t last = s.radius == 0.0f ? scene_faces[items[i].solid].code : s.color1 & 0xFFFFFF;
+        const md_gl_solid_t& s = solids[items[i].solid];
+        const uint32_t last = s.radius == 0.0f ? next.faces[items[i].solid].code : s.color1 & 0xFFFFFF;
         const float t[12] = {s.p0[0], s.p0[1], s.p0[2], s.radius,
                              s.p1[0], s.p1[1], s.p1[2], (float)(s.color0 & 0xFFFFFF),
                              s.p2[0], s.p2[1], s.p2[2], (float)last};
-        memcpy(&texels[i * 12], t, sizeof(t));
+        memcpy(&next.solid_texels[i * 12], t, sizeof(t));
     }
-    scene.bytes += upload(&gl.solids, GL_RGBA32F, texels.data(), texels.size() * sizeof(float));
-    if (scene.translucent) {
-        std::vector<Face> faces(count);
-        for (size_t i = 0; i < count; ++i) faces[i] = scene_faces[items[i].solid];
-        scene.bytes += upload(&gl.normals, GL_RGBA32UI, faces.data(), faces.size() * sizeof(Face));
+    if (info.translucent) {
+        next.normals.resize(count);
+        for (size_t i = 0; i < count; ++i) next.normals[i] = next.faces[items[i].solid];
     }
-    scene.volumes = scene_volumes.size();
+    next.solids = {};
+    next.faces  = {};
+    info.build_ms = (float)md_tick_to_milliseconds(md_tick_now() - next.began);
+    next.scene.valid = true;
+}
 
-    scene.build_ms = (float)md_tick_to_milliseconds(md_tick_now() - scene_time);
-    scene_solids = {};
-    scene_faces  = {};
-    scene_ready  = true;
-    MD_LOG_DEBUG("Ray tracing: %zu spheres, %zu capsules, %zu triangles (%zu translucent), %zu volumes in %zu nodes (%.1f MB), %.1f ms", scene.spheres,
-                 scene.capsules, scene.triangles, scene.translucent, scene.volumes, nodes.size(), (double)scene.bytes / (1024.0 * 1024.0), scene.build_ms);
+void scene_end(const Tolerance& tolerance) {
+    // One far away stands for none, so that the shader has a node to begin at
+    if (next.solids.empty()) {
+        next.solids.push_back({.p0 = {1.0e8f, 1.0e8f, 1.0e8f}, .radius = 1.0f, .p1 = {1.0e8f, 1.0e8f, 1.0e8f}, .p2 = {1.0e8f, 1.0e8f, 1.0e8f}});
+    }
+    next.scene.tolerance    = tolerance;
+    next.scene.info.volumes = next.scene.volumes.size();
+    GLint texels_max = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels_max);
+    if (next.solids.size() * 6 > (size_t)texels_max || next.solids.size() >= (1u << 28)) {
+        MD_LOG_ERROR("Ray tracing: the scene has more than fits (%zu solids)", next.solids.size());
+        return;
+    }
+    next.making = std::async(std::launch::async, scene_make);
+}
+
+bool scene_made(bool wait) {
+    if (wait && next.making.valid()) next.making.wait();
+    return !next.making.valid() || next.making.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+void scene_take() {
+    if (next.making.valid()) next.making.get();
+    scene_free(scene);
+    std::swap(scene, next.scene);
+    if (scene.valid) {
+        SceneInfo& info = scene.info;
+        info.bytes  = upload(&gl.nodes,    GL_RGBA32F, next.node_texels.data(),  next.node_texels.size()  * sizeof(float));
+        info.bytes += upload(&gl.children, GL_RGBA32I, next.children.data(),     next.children.size()     * sizeof(int));
+        info.bytes += upload(&gl.solids,   GL_RGBA32F, next.solid_texels.data(), next.solid_texels.size() * sizeof(float));
+        if (info.translucent) info.bytes += upload(&gl.normals, GL_RGBA32UI, next.normals.data(), next.normals.size() * sizeof(Face));
+        MD_LOG_DEBUG("Ray tracing: %zu spheres, %zu capsules, %zu triangles (%zu translucent), %zu volumes in %zu nodes (%.1f MB), %.1f ms", info.spheres,
+                     info.capsules, info.triangles, info.translucent, info.volumes, next.children.size() / 4, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
+    }
+    next = {};
 }
 
 // ### PROGRAMS AND TARGETS ###
@@ -608,10 +652,10 @@ static bool ensure_programs() {
 
 // That for the scene there is, 0 if it failed
 static GLuint trace_program(bool layers) {
-    GLuint& program = gl.trace[scene.translucent > 0][scene.volumes][layers];
+    GLuint& program = gl.trace[scene.info.translucent > 0][scene.info.volumes][layers];
     if (!program && !gl.failed) {
         char defines[128];
-        snprintf(defines, sizeof(defines), "#define TRANSLUCENT %i\n#define VOLUMES %i\n#define LAYERS %i\n", scene.translucent > 0, (int)scene.volumes, layers);
+        snprintf(defines, sizeof(defines), "#define TRANSLUCENT %i\n#define VOLUMES %i\n#define LAYERS %i\n", scene.info.translucent > 0, (int)scene.info.volumes, layers);
         program = program_create({(const char*)raytrace_frag, raytrace_frag_size}, defines, "trace");
         gl.failed = !program;
     }
@@ -619,7 +663,7 @@ static GLuint trace_program(bool layers) {
 }
 
 static bool scene_has_layers() {
-    return scene.translucent > 0 || scene.volumes > 0;
+    return scene.info.translucent > 0 || scene.info.volumes > 0;
 }
 
 static void texture_create(GLuint* tex, GLenum format, int width, int height) {
@@ -729,6 +773,8 @@ static Grid& ensure_grid(int scale) {
 }
 
 void shutdown() {
+    scene_drop();
+    scene_free(scene);
     if (!gl.vao && !gl.nodes.buf) return;
     for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_carry, gl.layers_begin}) glDeleteProgram(p);
     for (auto& volumes : gl.trace) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
@@ -737,11 +783,9 @@ void shutdown() {
         glDeleteBuffers(1, &b->buf);
     }
     for (Grid& g : gl.grids) grid_free(g);
-    glDeleteTextures(VOLUMES_MAX, gl.bounds);
     glDeleteFramebuffers(1, &gl.fbo);
     glDeleteVertexArrays(1, &gl.vao);
     gl = {};
-    scene_ready = false;
 }
 
 // ### PASSES ###
@@ -823,6 +867,8 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_clip_to_world", md_float4x4_mul(view_to_world, md_float4x4_inverse(proj_on(g, m.proj))));
     p.set("u_view_to_world", md_float3x3_from_float4x4(view_to_world));
     p.set("u_eye", md_float3_from_float4(view_to_world.col[3]));
+    p.set("u_tolerance", md_float3_set(scene.tolerance.error, scene.tolerance.error_distance, scene.tolerance.error_max));
+    p.set("u_tolerance_eye", scene.tolerance.eye);
     p.set("u_up",  direction_to_world(view_to_world, md_float3_set(0.0f, 1.0f, 0.0f)));
     p.set("u_inv_size", 1.0f / (float)g.width, 1.0f / (float)g.height);
     p.set("u_light_dir", direction_to_world(view_to_world, light.light_dir));
@@ -839,12 +885,12 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.texture("u_carried_light", GL_TEXTURE_2D, g.means.light);
     p.set("u_needed", desc.moving ? MD_MAX(layers && gl.parts < PARTS_HURRIED ? MD_MAX(desc.needed, LAYERS_NEEDED) : desc.needed, 1.0e-3f) : 0.0f);
     p.set("u_key_samples", key_samples(desc));
-    if (scene.translucent) {
+    if (scene.info.translucent) {
         p.texture("u_normals", GL_TEXTURE_BUFFER, gl.normals.tex);
-        glUniform1fv(p.at("u_density"), (GLsizei)scene_densities.size(), scene_densities.data());
+        glUniform1fv(p.at("u_density"), (GLsizei)scene.densities.size(), scene.densities.data());
     }
-    for (size_t i = 0; i < scene_volumes.size(); ++i) {
-        const Volume& v = scene_volumes[i];
+    for (size_t i = 0; i < scene.volumes.size(); ++i) {
+        const Volume& v = scene.volumes[i];
         const auto at = [](const char* name, size_t k) {
             static char text[64];
             snprintf(text, sizeof(text), "%s[%zu]", name, k);
@@ -852,7 +898,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
         };
         p.texture(at("u_volume", i),   GL_TEXTURE_3D, v.values);
         p.texture(at("u_transfer", i), GL_TEXTURE_2D, v.transfer);
-        p.texture(at("u_bounds", i),   GL_TEXTURE_3D, gl.bounds[i]);
+        p.texture(at("u_bounds", i),   GL_TEXTURE_3D, scene.bounds[i]);
         p.set(at("u_world_to_volume", i), md_float4x4_inverse(v.texture_to_world));
         const float extent = v.range_end - v.range_beg;
         p.set(at("u_transfer_range", i), v.range_beg, extent != 0.0f ? 1.0f / extent : 0.0f);
@@ -868,8 +914,8 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
         p.set("u_basic_specular", MD_MAX(desc.shading.specular, 0.0f));
         p.set("u_light_strength", MD_MAX(desc.shading.light, 0.0f));
         p.set("u_shadows", desc.shadows ? 1.0f : 0.0f);
-        p.set("u_layers_min", md_float3_set(scene_layers.min[0], scene_layers.min[1], scene_layers.min[2]));
-        p.set("u_layers_max", md_float3_set(scene_layers.max[0], scene_layers.max[1], scene_layers.max[2]));
+        p.set("u_layers_min", md_float3_set(scene.layers.min[0], scene.layers.min[1], scene.layers.min[2]));
+        p.set("u_layers_max", md_float3_set(scene.layers.max[0], scene.layers.max[1], scene.layers.max[2]));
     }
 
     glEnable(GL_BLEND);
@@ -965,7 +1011,7 @@ static void begin_layers(const Desc& desc, md_float3_t light_dir, const Grid* fr
     PUSH_GPU_SECTION("Carry layers")
     if (from) {
         const md_float4x4_t to_last = md_float4x4_mul(gl.last.view, md_float4x4_inverse(m.view));
-        const md_float3_t middle = md_float3_set(0.5f * (scene_layers.min[0] + scene_layers.max[0]), 0.5f * (scene_layers.min[1] + scene_layers.max[1]), 0.5f * (scene_layers.min[2] + scene_layers.max[2]));
+        const md_float3_t middle = md_float3_set(0.5f * (scene.layers.min[0] + scene.layers.max[0]), 0.5f * (scene.layers.min[1] + scene.layers.max[1]), 0.5f * (scene.layers.min[2] + scene.layers.max[2]));
         Program p(gl.layers_carry);
         p.texture("u_light",     GL_TEXTURE_2D, from->layers.light);
         p.texture("u_reference", GL_TEXTURE_2D, from->layers.reference);
@@ -1145,7 +1191,7 @@ void restart(int first_sample) {
 Light trace(const Desc& desc) {
     MD_ASSERT(desc.gbuffer && desc.view);
     const int width = desc.gbuffer->width, height = desc.gbuffer->height;
-    if (!scene_ready || width <= 0 || height <= 0 || !ensure_programs()) return {.done = true};
+    if (!scene.valid || width <= 0 || height <= 0 || !ensure_programs()) return {.done = true};
 
     GLint fbo = 0, viewport[4] = {};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
@@ -1247,7 +1293,7 @@ Light trace(const Desc& desc) {
         gl.lit = true;
     }
 
-    bool& rehearsed = gl.rehearsed[scene.translucent > 0][scene.volumes];
+    bool& rehearsed = gl.rehearsed[scene.info.translucent > 0][scene.info.volumes];
     if (!rehearsed && desc.carry && !desc.moving) {
         rehearse(desc, light, environment, light_dir);
         rehearsed = true;

@@ -46,6 +46,8 @@ uniform float u_density[32];            // Of the media: what of the light is st
 uniform mat4  u_clip_to_world;
 uniform mat3  u_view_to_world;
 uniform vec3  u_eye;                    // World space
+uniform vec3  u_tolerance;              // How far the solids may be from what is drawn: at least, by how much more per length from
+uniform vec3  u_tolerance_eye;          // here (raytrace::Tolerance), at most
 uniform vec3  u_up;                     // The y axis of the view, in world space: the sky is there
 uniform vec2  u_inv_size;
 uniform vec3  u_light_dir;              // Toward the key light, world space
@@ -657,7 +659,7 @@ void main() {
 
     vec3  P = to_world(gl_FragCoord.xy, depth);
     vec3  N = normalize(u_view_to_world * decode_normal(texelFetch(u_normal, pixel, 0).xy));
-    float offset = OFFSET + OFFSET_DEPTH * distance(P, u_eye);
+    float offset = OFFSET + OFFSET_DEPTH * distance(P, u_eye) + min(u_tolerance.x + u_tolerance.y * distance(P, u_tolerance_eye), u_tolerance.z);
     vec3  o = P + N * offset;
     rng = hash(uvec2(pixel));
 #if TRANSLUCENT

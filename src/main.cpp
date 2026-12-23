@@ -462,10 +462,20 @@ struct RayTracingPace {
     int   frames = 0;
 };
 
+// How coarse the splines may be which are traced (capture_scene): by the view it was found for
+struct SceneDetail {
+    raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
+    uint64_t key = 0;                   // of the levels of detail it comes to, 0: there are no splines
+    size_t   solids = 0;
+};
+
 // The main view's (trace_light)
 static struct {
     raytrace::Light traced;             // of the frame
-    uint64_t scene = 0;                 // what was given to be traced
+    uint64_t scene = 0;                 // what is traced
+    SceneDetail detail;                 // and how coarse its splines are
+    uint64_t given = 0;                 // what is being made of it (raytrace::scene_end), 0: nothing
+    SceneDetail given_detail;
     uint64_t last_scene = 0, last_seen = 0;
     int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
     struct {
@@ -492,7 +502,8 @@ static void measure_frame_end();
 static void measure_update(ApplicationState* state);
 static bool measure_touched();
 // All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
-static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes);
+static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked);
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail);
 static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
 static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
@@ -7470,15 +7481,41 @@ static void ray_tracing_pace(RayTracingPace& p, int count, float ms, float targe
     }
 }
 
+// How far the splines that are traced may be from those drawn: so much of a pixel
+static constexpr float RAY_TRACING_TOLERANCE = 0.5f;
+
+static raytrace::Tolerance ray_tracing_tolerance(const ApplicationState* state) {
+    const auto& m = state->view.param.matrix;
+    const md_float4x4_t& proj = m.curr.proj_no_jitter;
+    const float pixels = proj.elem[1][1] * 0.5f * (float)state->gbuffer.height;     // of 1 Å, at a distance of 1 unless orthographic
+    const float error  = RAY_TRACING_TOLERANCE / MD_MAX(pixels, 1.0e-6f);
+    const bool  ortho  = proj.elem[2][3] == 0.0f;
+    return {.error = ortho ? error : 0.0f, .error_distance = ortho ? 0.0f : error, .eye = md_float3_from_float4(m.inv.view.col[3])};
+}
+
+// Whether the view is another one than what is traced is as detailed as it should be for, by twice as much or half: from how much
+// closer to any of it, or farther, the eye is. Not within the distance at which all is as fine as it gets
+static bool ray_tracing_detail_off(const raytrace::Tolerance& now) {
+    constexpr float FINEST = 0.04f;     // what the next coarser splines are off, Å
+    const SceneDetail& detail = ray_tracing.detail;
+    if (!detail.key) return false;
+    const float ratio = (now.error + now.error_distance) / (detail.asked.error + detail.asked.error_distance);
+    if (ratio > 1.5f || ratio < 1.0f / 1.5f) return true;
+    if (now.error_distance == 0.0f) return false;
+    const md_float3_t* box = raytrace::scene_info().box;
+    const float nearest = md_float3_distance(now.eye, md_float3_max(box[0], md_float3_min(box[1], now.eye)));
+    return md_float3_distance(now.eye, detail.asked.eye) > MD_MAX(nearest, 0.5f * FINEST / now.error_distance);
+}
+
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
 // goes along with the view, for as long as the scene stays as it is. The scene is given again when it changed and has stood
-// still for a moment, as that takes tens of milliseconds
+// still for a moment, as that takes tens of milliseconds, and so it is when it is not as detailed as the view would have it
 static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     const raytrace::Settings& settings = state->visuals.ray_tracing;
     auto& rt = ray_tracing;
     if (!settings.enabled || !(state->visuals.shadows.enabled || state->visuals.ssao.enabled)) {
         raytrace::shutdown();
-        rt.scene = 0;
+        rt.scene = rt.given = 0;
         return {.done = true};
     }
 
@@ -7487,22 +7524,42 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
 
-    constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4;
+    constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4, STILL_FRAMES_DETAIL = 15;
     rt.scene_still = scene == rt.last_scene ? rt.scene_still + 1 : 0;
     rt.still       = seen  == rt.last_seen  ? rt.still + 1 : 0;
     rt.last_scene  = scene;
     rt.last_seen   = seen;
+
+    const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
+    const bool measured = rt.fixed_samples > 0;
+    const bool detail_off = scene == rt.scene && ray_tracing_detail_off(tolerance);
+    if (!rt.given && rt.still >= STILL_FRAMES && (scene != rt.scene ? rt.scene_still >= STILL_FRAMES_SCENE : detail_off && (measured || rt.still >= STILL_FRAMES_DETAIL))) {
+        const SceneDetail detail = capture_detail(state, tolerance);
+        if (scene == rt.scene && detail.key == rt.detail.key) {
+            rt.detail.asked = tolerance;
+        } else {
+            raytrace::scene_begin(detail.solids);
+            capture_scene(state, meshes, detail);
+            raytrace::scene_end(detail.used);
+            rt.given = scene;
+            rt.given_detail = detail;
+        }
+    }
+    if (rt.given && raytrace::scene_made(measured)) {
+        if (rt.given == scene) {
+            raytrace::scene_take();
+            rt.scene  = scene;
+            rt.detail = rt.given_detail;
+        } else {
+            raytrace::scene_drop();
+        }
+        rt.given = 0;
+    }
+    if (scene != rt.scene) return {};
     // While the view moves the light goes along, once there is some
-    const bool goes_on = settings.carry && scene == rt.scene && rt.traced.light;
+    const bool goes_on = settings.carry && rt.traced.light;
     const bool moving  = goes_on && rt.still < STILL_FRAMES;
     if (rt.still < STILL_FRAMES && !goes_on) return {};
-    if (scene != rt.scene && rt.scene_still < STILL_FRAMES_SCENE) return {};
-    if (scene != rt.scene) {
-        raytrace::scene_begin();
-        capture_scene(state, meshes);
-        raytrace::scene_end();
-        rt.scene = scene;
-    }
 
     // By the frame before this one
     if (rt.fixed_samples == 0 && rt.moved && moving) {
@@ -7543,7 +7600,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     const auto& pace = RAY_TRACING_PACES[v.pace];
     const auto& pace_moving = RAY_TRACING_PACES_MOVING[rt.fixed_samples ? rt.fixed_pace_moving : rt.pace_moving.pace];
 
-    return raytrace::trace({
+    raytrace::Light light = raytrace::trace({
         .gbuffer = &state->gbuffer,
         .view = &view,
         .shading = visuals_shading(*state),
@@ -7564,6 +7621,8 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .moving_scale = rt.fixed_samples && rt.fixed_scale_moving ? rt.fixed_scale_moving : pace_moving.scale,
         .key_samples = pace_moving.key_samples,
     });
+    if (rt.given || detail_off) light.done = false;     // There is more to come of it
+    return light;
 }
 
 #include "raytrace_measure.inl"
@@ -8368,14 +8427,40 @@ static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoM
     return h;
 }
 
-// Not: the isosurfaces raycast through their volume, and fields drawn on planes
-static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes) {
-    // The splines as finely as they are drawn close by
-    constexpr float PIXELS_PER_ANGSTROM = 12.0f;
-    md_gl_capture_begin(PIXELS_PER_ANGSTROM, raytrace::scene_add, nullptr);
+static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrace::Tolerance& tolerance, md_gl_capture_fn fn) {
+    const md_gl_capture_desc_t desc = {
+        .fn = fn,
+        .error = tolerance.error,
+        .error_distance = tolerance.error_distance,
+        .eye = {tolerance.eye.x, tolerance.eye.y, tolerance.eye.z},
+    };
+    md_gl_capture_begin(&desc);
     draw_representations_opaque(state);         // which adds to the list what it did for the image
     draw_list(state, &state->gfx.world);
-    md_gl_capture_end();
+    return md_gl_capture_end();
+}
+
+// How coarse the splines are to be: as asked for, or else coarser, until there are not too many triangles
+static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked) {
+    constexpr size_t SOLIDS_MAX = 5000000;      // which take 350 MB, and half a second to make
+    constexpr float  STEP = 1.5f;
+    constexpr int    STEPS = 8;                 // to where they are as coarse as they get in any view
+    SceneDetail detail = {.asked = asked, .used = asked};
+    for (int i = 0; ; ++i) {
+        const md_gl_capture_info_t info = capture_drawn(state, detail.used, nullptr);
+        detail.used.error_max = info.error;
+        detail.key    = info.detail;
+        detail.solids = info.count;
+        if (!info.detail || info.count <= SOLIDS_MAX || i == STEPS) break;
+        detail.used.error          *= STEP;
+        detail.used.error_distance *= STEP;
+    }
+    return detail;
+}
+
+// Not: the isosurfaces raycast through their volume, and fields drawn on planes
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail) {
+    capture_drawn(state, detail.used, raytrace::scene_add);
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
         if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) {

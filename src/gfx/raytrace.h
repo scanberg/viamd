@@ -41,8 +41,17 @@ struct Settings {
 
 // ### THE SCENE ###
 
-// The solids of all that is drawn (md_gl_capture_begin), given again whenever any of it changes. The end builds the hierarchy
-void scene_begin();
+// How far what is given may be from what is drawn (md_gl_capture_desc_t), which the light starts at: it leaves by as much more
+struct Tolerance {
+    float error = 0.0f;
+    float error_distance = 0.0f;            // Per Å from the eye
+    float error_max = 0.0f;
+    md_float3_t eye = {};
+};
+
+// The solids of all that is drawn (md_gl_capture_begin), given again whenever any of it changes. From the end on it is made into a
+// hierarchy, on another thread: what there was before is traced until it is taken in its place
+void scene_begin(size_t solid_count = 0);   // About so many
 void scene_add(void* unused, const md_gl_solid_t* solids, size_t count);    // md_gl_capture_fn
 // Triangles in world space, counter-clockwise seen from outside
 struct Mesh {
@@ -68,16 +77,20 @@ struct Volume {
 };
 constexpr int VOLUMES_MAX = 3;              // More are left out
 void scene_add_volume(const Volume& volume);
-void scene_end();
+void scene_end(const Tolerance& tolerance = {});
+bool scene_made(bool wait = false);         // Whether it can be taken
+void scene_take();
+void scene_drop();                          // Or not
 
 struct SceneInfo {
     size_t spheres = 0, capsules = 0, triangles = 0;
     size_t translucent = 0;     // Of the triangles
     size_t volumes = 0;
     size_t bytes = 0;           // On the GPU
-    float  build_ms = 0;        // From the begin to the end
+    float  build_ms = 0;        // From the begin to when it was made
+    md_float3_t box[2] = {};    // Around the solids
 };
-const SceneInfo& scene_info();
+const SceneInfo& scene_info();  // Of what is traced
 
 // ### THE LIGHT ###
 
