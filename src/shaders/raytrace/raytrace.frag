@@ -69,6 +69,7 @@ uniform int   u_part;
 uniform sampler2D u_carried_light;
 uniform float u_needed;
 uniform int   u_key_samples;
+uniform int   u_key_everywhere;         // 0: those too only where there are paths
 
 #if LAYERS
 uniform float u_roughness;
@@ -655,7 +656,7 @@ void main() {
     float depth = texelFetch(u_depth, pixel, 0).r;
     if (depth >= 1.0) discard;
     bool  paths = has_path(pixel);
-    if (!paths && u_needed <= 0.0) discard;
+    if (!paths && u_key_everywhere == 0) discard;
 
     vec3  P = to_world(gl_FragCoord.xy, depth);
     vec3  N = normalize(u_view_to_world * decode_normal(texelFetch(u_normal, pixel, 0).xy));

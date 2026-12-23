@@ -45,6 +45,7 @@
 #include <gfx/camera_utils.h>
 #include <gfx/volumerender_utils.h>
 #include <gfx/isomesh_utils.h>
+#include <gfx/lens_mean.h>
 #include <iso_meshes.h>
 #include <density_cache.h>
 #include <es_planes.h>
@@ -463,6 +464,17 @@ struct RayTracingPace {
 };
 
 // How coarse the splines may be which are traced (capture_scene): by the view it was found for
+// The view from many points of the lens, once it stands still (render_lens)
+static struct {
+    bool on = false;                    // this frame is of one of them
+    bool off = false;                   // never: it can not, or is not to be measured (raytrace_measure.inl)
+    int  count = 0;                     // those in the mean, 0: it has not begun
+    bool again = false;                 // once it has them all: input may have changed something
+    bool renews = false;                // there was one before
+    int  still = 0;                     // frames the image has been the same before
+    ViewParam param;                    // of the last one
+} lens;
+
 struct SceneDetail {
     raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
     uint64_t key = 0;                   // of the levels of detail it comes to, 0: there are no splines
@@ -511,6 +523,7 @@ static void measure_frame_end();
 // Makes the images asked for, if any (raytrace_measure.inl)
 static void measure_update(ApplicationState* state);
 static bool measure_touched();
+static bool measure_quick();
 // All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
 static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max);
 static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later = false);
@@ -1756,6 +1769,7 @@ int main(int argc, char** argv) {
     md_gl_gbuffer_free(&state.gbuffer);
     md_gl_marks_free(&state.marks);
     image_free(&state);
+    lens_mean::shutdown();
 #if MD_ENABLE_GPU
     if (state.gpu_device) {
         // A queued readback writes into a GL texture and frees its staging memory, so nothing
@@ -1855,6 +1869,23 @@ static void update_view_param(ApplicationState* data) {
             param.matrix.inv.proj = camera_clip_to_view_matrix_ortho(-w, w, -h, h, n, f);
         }
         param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
+    }
+
+    if (data->view.mode == CameraMode::Perspective && (data->view.lens.x != 0.0f || data->view.lens.y != 0.0f)) {
+        // The radius of the lens is that by which what is at infinity moves by the aperture, a part of the height of the view
+        const float focus = MD_MAX(data->visuals.dof.focus_depth, 1.0e-3f);
+        const float radius = 2.0f * focus * data->visuals.dof.aperture * 0.01f / param.matrix.curr.proj_no_jitter.elem[1][1];
+        const float x = data->view.lens.x * radius, y = data->view.lens.y * radius;
+        md_float4x4_t skew = md_float4x4_ident(), skew_inv = skew;
+        skew.elem[2][0] = -x / focus;
+        skew.elem[2][1] = -y / focus;
+        skew_inv.elem[2][0] = x / focus;
+        skew_inv.elem[2][1] = y / focus;
+        param.matrix.curr.view = md_float4x4_translate(-x, -y, 0.0f) * param.matrix.curr.view;
+        param.matrix.inv.view  = param.matrix.inv.view * md_float4x4_translate(x, y, 0.0f);
+        param.matrix.curr.proj = param.matrix.curr.proj * skew;
+        param.matrix.inv.proj  = skew_inv * param.matrix.inv.proj;
+        param.matrix.curr.proj_no_jitter = param.matrix.curr.proj_no_jitter * skew;
     }
 
     param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
@@ -7405,6 +7436,25 @@ static void draw_script_visualization(ApplicationState* state, const script::Dra
     }
 }
 
+constexpr int   LENS_VIEWS = 128;
+constexpr int   LENS_STILL_FRAMES = 6;      // before it begins
+constexpr float LENS_BLUR  = 0.16f;         // About the distance between as many points of a unit disk
+
+// Depth of field as of a camera is of a view that stands still. Else, and until there are enough views, it is that of post-processing
+static bool lens_wanted(const ApplicationState* state) {
+    return state->visuals.dof.enabled && state->visuals.dof.aperture > 0.0f && state->view.mode == CameraMode::Perspective && !lens.off && !measure_quick();
+}
+
+static bool lens_settled(const ApplicationState* state) {
+    return !lens_wanted(state) || (lens.count >= LENS_VIEWS && !lens.again);
+}
+
+// Evenly spread over the unit disk however many there are (the R2 sequence)
+static md_float2_t lens_point(int i) {
+    const float r = sqrtf((float)fmod(0.5 + i * 0.7548776662466927, 1.0)), a = (float)(fmod(0.5 + i * 0.5698402909980532, 1.0) * 2.0 * MD_PI);
+    return {r * cosf(a), r * sinf(a)};
+}
+
 // How the main view is made into an image
 static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     const auto& v = state->visuals;
@@ -7432,6 +7482,13 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
             constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
             s.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
         }
+    }
+
+    if (lens.on) {
+        // Each frame by itself, which are averaged. What is far out of focus would show as so many images: each is blurred by as much as
+        // they are apart
+        s.taa.enabled = false;
+        s.dof.aperture *= LENS_BLUR;
     }
 
     // Kept, and presented after (render())
@@ -7638,9 +7695,31 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         return {.done = true};
     }
 
-    if (rt.follows) ray_tracing_followed();
     const ViewParam& view = state->view.param;
     const uint64_t scene = ray_tracing_scene(state, meshes);
+    raytrace::Desc desc = {
+        .gbuffer = &state->gbuffer,
+        .view = &view,
+        .shading = visuals_shading(*state),
+        .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
+        .shadows = state->visuals.shadows.enabled,
+        .occlusion_power = state->visuals.ssao.intensity * 0.2f,     // as ambient occlusion of the screen has it
+        .scene_key = scene,
+        .bounces = settings.bounces,
+        .denoise = settings.denoise,
+        .prior = !rt.no_prior,
+        .carry = settings.carry,
+    };
+    if (lens.on) {
+        // By that of the view from the middle, which has all of its samples
+        desc.samples = 2;
+        desc.moving  = desc.beside = true;
+        desc.carry_most = settings.samples;
+        desc.moving_scale = 2;
+        return raytrace::trace(desc);
+    }
+
+    if (rt.follows) ray_tracing_followed();
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
 
@@ -7727,29 +7806,17 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     const auto& pace = RAY_TRACING_PACES[v.pace];
     const auto& pace_moving = RAY_TRACING_PACES_MOVING[rt.fixed_samples ? rt.fixed_pace_moving : rt.pace_moving.pace];
 
-    raytrace::Light light = raytrace::trace({
-        .gbuffer = &state->gbuffer,
-        .view = &view,
-        .shading = visuals_shading(*state),
-        .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
-        .shadows = state->visuals.shadows.enabled,
-        .occlusion_power = state->visuals.ssao.intensity * 0.2f,     // as ambient occlusion of the screen has it
-        .scene_key = scene,
-        .bounces = settings.bounces,
-        .samples = moving ? pace_moving.samples : rt.fixed_samples ? rt.fixed_samples : pace.samples,
-        .parts = moving ? pace_moving.parts : rt.fixed_samples ? rt.fixed_parts : pace.parts,
-        .more = sliced ? ray_tracing_more : nullptr,
-        .samples_max = settings.samples,
-        .denoise = settings.denoise,
-        .prior = !rt.no_prior,
-        .carry = settings.carry,
-        .carry_most = rt.fixed_samples ? 24 : MD_MIN(24, settings.samples / 8),     // outnumbered by those to come
-        .followed = follows,
-        .moved = rt.moved_atoms,
-        .moving = moving,
-        .moving_scale = rt.fixed_samples && rt.fixed_scale_moving ? rt.fixed_scale_moving : pace_moving.scale,
-        .key_samples = pace_moving.key_samples,
-    });
+    desc.samples = moving ? pace_moving.samples : rt.fixed_samples ? rt.fixed_samples : pace.samples;
+    desc.parts   = moving ? pace_moving.parts : rt.fixed_samples ? rt.fixed_parts : pace.parts;
+    desc.more    = sliced ? ray_tracing_more : nullptr;
+    desc.samples_max = settings.samples;
+    desc.carry_most  = rt.fixed_samples ? 24 : MD_MIN(24, settings.samples / 8);     // outnumbered by those to come
+    desc.followed = follows;
+    desc.moved    = rt.moved_atoms;
+    desc.moving   = moving;
+    desc.moving_scale = rt.fixed_samples && rt.fixed_scale_moving ? rt.fixed_scale_moving : pace_moving.scale;
+    desc.key_samples  = pace_moving.key_samples;
+    raytrace::Light light = raytrace::trace(desc);
     if (rt.given || detail_off) light.done = false;     // There is more to come of it
     return light;
 }
@@ -7808,6 +7875,49 @@ static void render_scene(ApplicationState* state) {
     POP_GPU_SECTION()
 }
 
+// The scene from the next point of the lens, into the mean of those there are, which takes the place of the image kept
+static void render_lens(ApplicationState* state) {
+    if (lens.count == 0 || lens.count >= LENS_VIEWS) {
+        lens.renews = lens.count > 0;
+        lens.count = 0;
+        lens.again = false;
+        lens.param = state->view.param;
+        if (!lens_mean::begin(state->image.tex, state->image.width, state->image.height)) {
+            lens.off = true;
+            return;
+        }
+    }
+    const ViewParam param = state->view.param;
+    const raytrace::Light light = ray_tracing.traced;
+    const bool traced = state->render.traced;
+
+    lens.on = true;
+    state->view.param = lens.param;
+    state->view.lens  = lens.count > 0 ? lens_point(lens.count) : md_float2_t{0, 0};
+    render_scene(state);
+    state->view.lens  = {0, 0};
+    lens.param = state->view.param;
+    state->view.param = param;
+    lens.on = false;
+    state->render.traced = traced;
+    ray_tracing.traced = light;
+    iso_mesh_converged = true;      // By the mean of the views
+
+    // The first is from the middle, and what is picked and marked is where it is seen from there
+    if (lens.count == 0) lens_mean::middle_take(state->gbuffer);
+    else lens_mean::middle_put(state->gbuffer);
+
+    lens_mean::add(state->image.tex);
+    lens.count += 1;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, state->image.width, state->image.height);
+    // While there are few it is seen as so many images. Later if there is a mean already, to one that is most likely the same
+    const float from = lens.renews ? 0.5f * LENS_VIEWS : 8.0f, to = lens.renews ? 1.0f * LENS_VIEWS : 48.0f;
+    const float t = MD_CLAMP(((float)lens.count - from) / (to - from), 0.0f, 1.0f);
+    lens_mean::draw(t * t * (3.0f - 2.0f * t));
+}
+
 // Saves the screenshot from the framebuffer bound (create_screenshot), and it is no longer pending
 static void screenshot_save(ApplicationState* state) {
     create_screenshot(state->screenshot.path_to_file);
@@ -7849,13 +7959,30 @@ static void render(ApplicationState* state) {
     // it starts the settling again, but not while a screenshot waits for it.
     auto& lazy = state->render;
     const uint64_t key = scene_key(state);
-    if (key != lazy.scene_key || !lazy.image_valid || (!screenshot && input_activity())) {
-        lazy.scene_key = key;
-        lazy.settle_frames = settle_frames(state);
+    const bool changed = key != lazy.scene_key || !lazy.image_valid;
+    if (changed) {
+        lens.count = lens.still = 0;
+        lens.again = false;
     }
-    const bool scene = !state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged || !lazy.traced;
+    if (changed || (!screenshot && input_activity())) {
+        lazy.scene_key = key;
+        if (lens.count > 0) lens.again = true;
+        else lazy.settle_frames = settle_frames(state);
+    }
+    // Once it stands still, from many points of the lens. That settles all else too, but for the ray traced light, which these go by
+    const bool by_lens = lens_wanted(state);
+    lens.still = by_lens && !changed && lazy.traced ? lens.still + 1 : 0;
+    const bool lens_view = lens.still > LENS_STILL_FRAMES && (!lens_settled(state) || !state->settings.lazy_rendering);
+    if (lens.still > LENS_STILL_FRAMES) lazy.settle_frames = 0;
+    if (!by_lens) lens_mean::shutdown();
+
+    const bool scene = lens_view || (lens.count == 0 && (!state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged || !lazy.traced));
     lazy.history = (lazy.history << 1) | (scene ? 1 : 0);
-    if (scene) {
+    if (lens_view) {
+        PUSH_GPU_SECTION("Lens")
+        render_lens(state);
+        POP_GPU_SECTION()
+    } else if (scene) {
         PUSH_GPU_SECTION("Scene")
         render_scene(state);
         POP_GPU_SECTION()
@@ -7864,7 +7991,7 @@ static void render(ApplicationState* state) {
     }
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
     const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES || measure_quick();
-    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced;
+    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced && lens_settled(state);
 
     // The marks of the selection and the highlight: the selected and highlighted atoms drawn once, both, into a target
     // of the size of the image made, unjittered, each fragment marked in view or behind the scene (its depth, from the
@@ -7881,7 +8008,8 @@ static void render(ApplicationState* state) {
         marks_key = md_hash64(&lazy.highlight_hash, sizeof(lazy.highlight_hash), marks_key);
         marks_key = md_hash64(&state->selection.highlight_groups.key, sizeof(state->selection.highlight_groups.key), marks_key);
         marks_key = marks_key ? marks_key : 1;
-        if (scene || marks_key != lazy.marks_key) {
+        // The views from the lens are all of the same scene
+        if ((scene && (!lens_view || lens.count == 1)) || marks_key != lazy.marks_key) {
             PUSH_GPU_SECTION("Marks")
             md_gl_marks_begin(&state->marks, &state->gbuffer);
             draw_representations_marks(state);
@@ -7941,6 +8069,7 @@ static void render(ApplicationState* state) {
         float fraction = screenshot_pending(state) ? 1.0f - (float)lazy.settle_frames / (float)total : 1.0f;
         if (!meshes_settled) fraction = MD_MIN(fraction, (float)iso_mesh_target.frame / (float)isomesh::MAX_FRAMES);
         if (!lazy.traced) fraction = MD_MIN(fraction, (float)ray_tracing.traced.samples / (float)MD_MAX(state->visuals.ray_tracing.samples, 1));
+        if (by_lens) fraction = MD_MIN(fraction, (float)lens.count / (float)LENS_VIEWS);
         if (screenshot_pending(state)) ImGui::OpenPopup("Capturing Frame");
         ImVec2 size = ImGui::CalcTextSize("Capturing Frame");
         ImGui::SetNextWindowSize(size * ImVec2(2, 5), ImGuiCond_Always);

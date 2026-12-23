@@ -19,6 +19,8 @@
 //             (live) as it does there, and with press by the key for it
 //   shake     The atoms swing so many Å about where they are, in the frames of `steps`, without a trajectory: as a vibration does. hold 1:
 //             they stay where they are in the last of them, for the n samples there
+//   dof       1: depth of field, of `aperture` (default 1), with post 1 that of a view that moves. lx, ly: seen from that point of the
+//             lens, in the unit disk, without any
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
 //   touch     1: the mouse moves before the view turns, as it does in use: a view that is left alone has longer frames
@@ -209,7 +211,7 @@ static void measure_update(ApplicationState* state) {
             const double now = ImGui::GetTime();
             if (m.settled == 0.0) {
                 if (now - m.began > 60.0) { m.settled = now; printf("MEASURE %s: not settled in a minute\n", m.list[m.next].name.c_str()); }
-                else if (m.drawn > 4 && lazy.traced && lazy.image_valid && lazy.settle_frames == 0) m.settled = now;
+                else if (m.drawn > 4 && lazy.traced && lazy.image_valid && lazy.settle_frames == 0 && lens_settled(state)) m.settled = now;
                 m.drawn_settled = m.drawn;
                 return;
             }
@@ -255,6 +257,10 @@ static void measure_update(ApplicationState* state) {
     v.ray_tracing.samples = steps > 0 ? 100000 : (int)one.get("n", 256);
     v.ray_tracing.carry = one.get("carry", 1) != 0.0;
     v.ray_tracing.bounces = (int)one.get("bounces", 3);
+    v.dof.enabled  = one.get("dof", 0) != 0.0;
+    v.dof.aperture = (float)one.get("aperture", 1.0);
+    state->view.lens = {(float)one.get("lx", 0), (float)one.get("ly", 0)};
+    lens.off = one.get("post", 0) != 0.0;
     v.ray_tracing.denoise = one.get("denoise", 1) != 0.0;
     v.shadows.enabled = one.get("shadows", 1) != 0.0;
     v.ssao.enabled = one.get("ao", 1) != 0.0;
@@ -305,7 +311,7 @@ static bool measure_quick() {
 static raytrace::Light measure_trace(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     const Measurement* one = measurement();
     measuring.drawn += 1;
-    if (!one || one->get("live", 0) != 0.0) return trace_light(state, meshes);
+    if (!one || one->get("live", 0) != 0.0 || lens.on) return trace_light(state, meshes);
 
     const bool timed = one->get("time", 0) != 0.0;
     if (timed) glFinish();

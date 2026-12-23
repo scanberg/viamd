@@ -131,6 +131,8 @@ struct Desc {
     int   moving_scale = 2;         // While it moves: all of it for one pixel in so many along either side,
     float needed = 0.5f;            // the samples a pixel has to have, else it has one whichever part it is in,
     int   key_samples = 1;          // and those of the key light, of all pixels: little of what was found before is still true
+    bool  beside = false;           // Seen from a point beside that of the last view, which stands still and stays the last: the light is
+                                    // what was found for that one, and samples are only of what it did not see
 };
 
 struct Light {

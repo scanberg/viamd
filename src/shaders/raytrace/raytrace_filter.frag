@@ -21,6 +21,7 @@
 //
 //   PASS_SHRINK    The surfaces for a coarser grid, on which all this is done while the view moves: those of one pixel in so many.
 //   PASS_ENLARGE   The result of it for all pixels, each from those about it that are of the same surface.
+//   PASS_BESIDE    The same for a view beside one that stands still: what that one has, where it sees the surface.
 //
 //   PASS_LAYERS_*  The same for the translucent, which have no one surface in a pixel: their light as traced and as it is with
 //                  nothing in the way are filtered alike, and it is the one over the other their image is scaled by. That
@@ -42,8 +43,9 @@
 #define PASS_LAYERS_APPLY 9
 #define PASS_LAYERS_CARRY 10
 #define PASS_LAYERS_BEGIN 11
+#define PASS_BESIDE  12
 
-#if PASS < PASS_LAYERS_MEAN
+#if PASS < PASS_LAYERS_MEAN || PASS == PASS_BESIDE
 
 // Of either: the light (RGB), the variance of its luminance, negative without a sample; the visibility of the surroundings, that
 // of the key light, the variance of each. After PASS_RESOLVE md_gl_post_input_t::traced
@@ -370,7 +372,7 @@ void main() {
     out_visibility = texelFetch(u_normal, pixel, 0);
 }
 
-#elif PASS == PASS_ENLARGE
+#elif PASS == PASS_ENLARGE || PASS == PASS_BESIDE
 
 uniform sampler2D u_coarse_depth;
 uniform sampler2D u_coarse_normal;
@@ -383,6 +385,45 @@ Surface coarse_surface_at(ivec2 q) {
     return Surface(vec3(((vec2(q) + 0.5) * u_coarse_unproject.xy + u_coarse_unproject.zw) * mix(1.0, -z, u_perspective), z),
                    decode_normal(texelFetch(u_coarse_normal, q, 0).xy), d < 1.0);
 }
+
+#if PASS == PASS_BESIDE
+
+uniform sampler2D  u_still_light;       // Its result, of all pixels
+uniform sampler2D  u_still_visibility;
+uniform usampler2D u_last_surface;      // As PASS_CARRY
+uniform mat4  u_to_last;
+uniform mat4  u_last_proj;
+uniform vec4  u_last_unproject;
+
+void beside(ivec2 pixel, Surface here) {
+    vec3  P = (u_to_last * vec4(here.P, 1.0)).xyz, N = mat3(u_to_last) * here.N;
+    vec4  to = u_last_proj * vec4(P, 1.0);
+    vec2  at = (to.xy / to.w * 0.5 + 0.5) * vec2(textureSize(u_still_light, 0)) - 0.5;
+    ivec2 corner = ivec2(floor(at)), last = textureSize(u_still_light, 0) - 1;
+    vec2  f = at - vec2(corner);
+    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective), found = 0.0;
+    vec4  light = vec4(0.0), seen = vec4(0.0);
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
+        uvec2 surface = texelFetch(u_last_surface, q, 0).xy;
+        float z = uintBitsToFloat(surface.x);
+        if (z == 0.0) continue;
+        vec3  Q = vec3(((vec2(q) + 0.5) * u_last_unproject.xy + u_last_unproject.zw) * mix(1.0, -z, u_perspective), z);
+        if (abs(dot(N, Q - P)) > reach || dot(N, decode_normal(vec2(surface.y & 0xFFFFu, surface.y >> 16u) / 65535.0)) < 0.8) continue;
+        vec2  a = mix(1.0 - f, f, vec2(o));
+        float w = a.x * a.y;
+        light += w * texelFetch(u_still_light, q, 0);
+        seen  += w * texelFetch(u_still_visibility, q, 0);
+        found += w;
+    }
+    if (found <= 0.0) return;
+    float share = smoothstep(0.0, 0.5, found);
+    out_light      = mix(out_light, light / found, share);
+    out_visibility = mix(out_visibility, seen / found, share);
+}
+
+#endif
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -411,10 +452,14 @@ void main() {
             sum   += w;
         }
     }
-    if (sum < 1.0e-4) return;
-    float sure = min(sum / 0.02, 1.0);
-    out_light      = light / sum * vec4(1.0, 1.0, 1.0, sure);
-    out_visibility = seen / sum * vec4(1.0, 1.0, sure, sure);
+    if (sum >= 1.0e-4) {
+        float sure = min(sum / 0.02, 1.0);
+        out_light      = light / sum * vec4(1.0, 1.0, 1.0, sure);
+        out_visibility = seen / sum * vec4(1.0, 1.0, sure, sure);
+    }
+#if PASS == PASS_BESIDE
+    beside(pixel, here);
+#endif
 }
 
 #elif PASS == PASS_RESOLVE

@@ -1467,6 +1467,10 @@ struct ApplicationState {
             md_float2_t sequence[JITTER_SEQUENCE_MAX] {};
         } jitter;
 
+        // From which point of the lens the scene is seen: x, y in the unit disk, {0, 0} its middle. What is in focus stays where it is
+        // in the image, all else moves by as much as the depth of field blurs it (visuals.dof). Not while orthographic
+        md_float2_t lens = {0, 0};
+
 		ViewTransform target = {};
 
         // Where it is drawn: the dockspace's central node, what the windows docked about it leave (CreateDockspace),

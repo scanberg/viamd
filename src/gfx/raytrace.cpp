@@ -91,6 +91,7 @@ static struct {
     GLuint layers_apply = 0;
     GLuint layers_carry = 0;
     GLuint layers_begin = 0;
+    GLuint beside = 0;
     GLuint fbo = 0;             // Of a target of others
     bool   rehearsing = false;  // Draws beside the targets (rehearse)
     bool   rehearsed[2][VOLUMES_MAX + 1] = {};      // For scenes of the kinds of 'trace'
@@ -101,6 +102,7 @@ static struct {
     Grid   grids[GRID_SCALE_MAX];   // Of all pixels, and the coarse ones: made when first used. Each its own, so that the samples go along
                                 // from one to another
     Grid*  grid = nullptr;      // The one the samples are in
+    Pair   of_beside;           // The result of a view beside that (Desc::beside), made when first used
 
     uint64_t key = 0;           // Of what the samples are of
     uint64_t lit_key = 0;       // The same but for the view
@@ -1184,7 +1186,8 @@ static bool ensure_programs() {
     gl.layers_apply = program_create(filter, "#define PASS 9\n", "light of the layers");
     gl.layers_carry = program_create(filter, "#define PASS 10\n", "carry of the layers");
     gl.layers_begin = program_create(filter, "#define PASS 11\n", "begin of the layers");
-    gl.failed  = !(gl.mean && gl.fit && gl.resolve && gl.carry && gl.begin && gl.shrink && gl.enlarge && gl.layers_mean && gl.layers_fit && gl.layers_apply && gl.layers_carry && gl.layers_begin);
+    gl.beside  = program_create(filter, "#define PASS 12\n", "beside");
+    gl.failed  = !(gl.mean && gl.fit && gl.resolve && gl.carry && gl.begin && gl.shrink && gl.enlarge && gl.layers_mean && gl.layers_fit && gl.layers_apply && gl.layers_carry && gl.layers_begin && gl.beside);
     return !gl.failed;
 }
 
@@ -1265,6 +1268,7 @@ static void grid_free(Grid& g) {
 static void ensure_size(int width, int height) {
     if (gl.width == width && gl.height == height) return;
     for (Grid& g : gl.grids) grid_free(g);
+    pair_free(&gl.of_beside);
     gl.width  = width;
     gl.height = height;
     gl.grid   = nullptr;
@@ -1318,13 +1322,14 @@ void shutdown() {
     followed  = {};
     hierarchy = {};
     if (!gl.vao && !gl.nodes.buf) return;
-    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_carry, gl.layers_begin}) glDeleteProgram(p);
+    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_carry, gl.layers_begin, gl.beside}) glDeleteProgram(p);
     for (auto& volumes : gl.trace) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
     for (Buffer* b : {&gl.nodes, &gl.children, &gl.solids, &gl.normals}) {
         glDeleteTextures(1, &b->tex);
         glDeleteBuffers(1, &b->buf);
     }
     for (Grid& g : gl.grids) grid_free(g);
+    pair_free(&gl.of_beside);
     glDeleteFramebuffers(1, &gl.fbo);
     glDeleteVertexArrays(1, &gl.vao);
     gl = {};
@@ -1427,6 +1432,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.texture("u_carried_light", GL_TEXTURE_2D, g.means.light);
     p.set("u_needed", desc.moving ? MD_MAX(layers && gl.parts < PARTS_HURRIED ? MD_MAX(desc.needed, LAYERS_NEEDED) : desc.needed, 1.0e-3f) : 0.0f);
     p.set("u_key_samples", key_samples(desc));
+    p.set("u_key_everywhere", desc.moving && !desc.beside ? 1 : 0);
     if (scene.info.translucent) {
         p.texture("u_normals", GL_TEXTURE_BUFFER, gl.normals.tex);
         glUniform1fv(p.at("u_density"), (GLsizei)scene.densities.size(), scene.densities.data());
@@ -1661,13 +1667,21 @@ static void enlarge(const Desc& desc) {
     const Grid& all = gl.grids[0];
     PUSH_GPU_SECTION("Enlarge")
     glViewport(0, 0, gl.width, gl.height);
-    Program p(gl.enlarge);
+    Program p(desc.beside ? gl.beside : gl.enlarge);
+    if (desc.beside) {
+        p.texture("u_still_light",      GL_TEXTURE_2D, all.result.light);
+        p.texture("u_still_visibility", GL_TEXTURE_2D, all.result.visibility);
+        p.texture("u_last_surface",     GL_TEXTURE_2D, all.surface);
+        p.set("u_to_last", md_float4x4_mul(gl.last.view, md_float4x4_inverse(desc.view->matrix.curr.view)));
+        p.set("u_last_proj", gl.last.proj);
+        p.set("u_last_unproject", unproject(all, gl.last.proj));
+    }
     set_input(p, desc, all, g.result);
     p.texture("u_coarse_depth",  GL_TEXTURE_2D, g.depth);
     p.texture("u_coarse_normal", GL_TEXTURE_2D, g.normal);
     p.set("u_coarse_unproject", unproject(g, desc.view->matrix.curr.proj));
     p.set("u_scale", g.scale);
-    draw_into(all.result);
+    draw_into(desc.beside ? gl.of_beside : all.result);
     POP_GPU_SECTION()
 }
 
@@ -1730,6 +1744,53 @@ static void rehearse(Desc desc, const md_gl_lighting_t& light, float environment
     gl.grid = still;
 }
 
+// The light of a view beside the one that stands still, whose samples stay as they are
+static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir) {
+    constexpr int PARTS = 4096;         // All but none, as samples are of what is new
+    Grid* const still = gl.grid;
+    const int parts = gl.parts, part = gl.part, part_samples = gl.part_samples, samples = gl.samples;
+    if (!gl.of_beside.fbo) pair_create(&gl.of_beside, GL_RGBA16F, gl.width, gl.height);
+    Grid& g = ensure_grid(MD_CLAMP(desc.moving_scale, 2, GRID_SCALE_MAX));
+    const bool layers = scene_has_layers();
+
+    gl.grid = &g;
+    gl.first  += samples;
+    gl.samples = 0;
+    gl.parts   = PARTS;
+    gl.part    = 0;
+    gl.part_samples = MD_MAX(desc.samples, 1);
+    glViewport(0, 0, g.width, g.height);
+    shrink_surfaces(desc);
+    begin_surfaces(desc, light_dir, still);
+    PUSH_GPU_SECTION("Trace")
+    add_samples(desc, light, environment, false);
+    POP_GPU_SECTION()
+    if (layers) {
+        begin_layers(desc, light_dir, still);
+        PUSH_GPU_SECTION("Trace layers")
+        add_samples(desc, light, environment, true);
+        POP_GPU_SECTION()
+    }
+    resolve(desc);
+    if (layers) resolve_layers(desc);
+    enlarge(desc);
+
+    gl.first  += gl.part_samples - samples;
+    gl.grid    = still;
+    gl.samples = samples;
+    gl.parts   = parts;
+    gl.part    = part;
+    gl.part_samples = part_samples;
+    return {
+        .light      = gl.of_beside.light,
+        .visibility = gl.of_beside.visibility,
+        .layers     = layers ? g.layers.result : 0,
+        .layers_scale = g.scale,
+        .samples    = samples,
+        .done       = true,
+    };
+}
+
 void restart(int first_sample) {
     gl.key = 0;
     gl.resolved = 0;
@@ -1748,7 +1809,7 @@ Light trace(const Desc& desc) {
     glGetIntegerv(GL_VIEWPORT, viewport);
     PUSH_GPU_SECTION("Ray tracing")
     ensure_size(width, height);
-    Grid& g = ensure_grid(desc.moving ? MD_CLAMP(desc.moving_scale, 1, GRID_SCALE_MAX) : 1);
+    Grid& g = ensure_grid(desc.moving && !desc.beside ? MD_CLAMP(desc.moving_scale, 1, GRID_SCALE_MAX) : 1);
     const bool layers = scene_has_layers();
 
     const md_gl_lighting_t light = md_gl_lighting(desc.shading.mode);
@@ -1772,6 +1833,29 @@ Light trace(const Desc& desc) {
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
     glColorMask(1, 1, 1, 1);
+
+    const auto end = [&] {
+        for (int i = units_used - 1; i >= 0; --i) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glBindTexture(GL_TEXTURE_3D, 0);
+            glBindTexture(GL_TEXTURE_BUFFER, 0);
+        }
+        glUseProgram(0);
+        glBindVertexArray(0);
+        glEnable(GL_DEPTH_TEST);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fbo);
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        POP_GPU_SECTION()
+    };
+    if (desc.beside) {
+        Light beside = {.done = true};
+        if (&g == gl.grid && gl.lit && lit_key == gl.lit_key) {
+            beside = trace_beside(desc, light, environment, direction_to_world(md_float4x4_inverse(m.view), light.light_dir));
+        }
+        end();
+        return beside;
+    }
 
     const bool other = key != gl.key || &g != gl.grid || desc.moving;               // than the last frame's
     const bool carry = other && desc.carry && gl.key && (lit_key == gl.lit_key || desc.followed);   // what is seen, but from elsewhere, or as it moves
@@ -1849,19 +1933,7 @@ Light trace(const Desc& desc) {
         rehearsed = true;
     }
 
-    for (int i = units_used - 1; i >= 0; --i) {
-        glActiveTexture(GL_TEXTURE0 + i);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glBindTexture(GL_TEXTURE_3D, 0);
-        glBindTexture(GL_TEXTURE_BUFFER, 0);
-    }
-    glUseProgram(0);
-    glBindVertexArray(0);
-    glEnable(GL_DEPTH_TEST);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fbo);
-    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-    POP_GPU_SECTION()
-
+    end();
     return {
         .light      = gl.lit ? gl.grids[0].result.light : 0,
         .visibility = gl.lit ? gl.grids[0].result.visibility : 0,

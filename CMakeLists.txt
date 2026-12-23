@@ -279,6 +279,7 @@ set(GFX_FILES
     src/gfx/volumerender_utils.cpp
     src/gfx/isomesh_utils.cpp
     src/gfx/raytrace.cpp
+    src/gfx/lens_mean.cpp
     src/gfx/profiler.cpp
 
     src/gfx/camera.h
@@ -326,6 +327,7 @@ set(SHADER_FILES
     src/shaders/volume/isomesh_accumulate.frag
     src/shaders/raytrace/raytrace.frag
     src/shaders/raytrace/raytrace_filter.frag
+    src/shaders/lens/lens_mean.frag
     src/shaders/vdw/vdw_surface.vert
     src/shaders/vdw/vdw_surface.frag
     src/shaders/vdw/vdw_shade.frag
