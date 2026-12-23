@@ -14,6 +14,11 @@
 //   PASS_RESOLVE   How much of it takes the place of what screen space gave: the more, the less uncertain it is. Within the wide
 //                  fit, or alone where nothing is filtered.
 //
+//   PASS_CARRY     What was found from the last view, at the surfaces of this one: where they were on screen, if they were. As means
+//                  and the samples they are worth: fewer the more the light has turned with the view, and what was seen at a
+//                  glance has few pixels for what are many now.
+//   PASS_BEGIN     The sums of this view begin with it. Of the many samples to come it is soon a small part.
+//
 //   PASS_LAYERS_*  The same for the translucent, which have no one surface in a pixel: their light as traced and as it is with
 //                  nothing in the way are filtered alike, and it is the one over the other their image is scaled by. That
 //                  changes less from layer to layer than either. What tells pixels apart are the means of the layers' normals
@@ -25,9 +30,13 @@
 #define PASS_MEAN    0
 #define PASS_FIT     1
 #define PASS_RESOLVE 2
-#define PASS_LAYERS_MEAN  3
-#define PASS_LAYERS_FIT   4
-#define PASS_LAYERS_APPLY 5
+#define PASS_CARRY   3
+#define PASS_BEGIN   4
+#define PASS_LAYERS_MEAN  5
+#define PASS_LAYERS_FIT   6
+#define PASS_LAYERS_APPLY 7
+#define PASS_LAYERS_CARRY 8
+#define PASS_LAYERS_BEGIN 9
 
 #if PASS < PASS_LAYERS_MEAN
 
@@ -86,7 +95,7 @@ float same_surface(Surface a, Surface b, float reach, float power) {
 
 // ### ###
 
-#if PASS != PASS_MEAN
+#if PASS == PASS_FIT || PASS == PASS_RESOLVE
 uniform float u_expected;       // The variance screen space has: how far off it is, squared. 0: none of it is kept
 uniform float u_strength;       // The power of the ambient occlusion
 uniform float u_shadows;        // 0: the key light is left as it is
@@ -125,7 +134,7 @@ void main() {
 
     // The spread of single samples around here. None is of the same surface where the frame has none: at an outline, which the
     // jitter of the frames has some of them see and others not
-    float count = n;
+    vec2  count = vec2(n, seen.w);          // The key light has others
     vec4  sum   = vec4(luminance(light.rgb), seen.z, seen.xy);      // Of the luminance, of its square, of the visibilities
     Surface here = surface_at(pixel);
     if (here.there) {
@@ -140,7 +149,7 @@ void main() {
             if (!s.there) continue;
             vec4  v = texelFetch(u_visibility, q, 0);
             float w = same_surface(here, s, reach, 16.0);
-            count += w * l.w;
+            count += w * vec2(l.w, v.w);
             sum   += w * vec4(luminance(l.rgb), v.z, v.xy);
         }
     }
@@ -148,16 +157,17 @@ void main() {
     vec3  mean = light.rgb / n;
     float lum  = luminance(mean);
     float own  = max(seen.z / n - lum * lum, 0.0);
-    float around = max(sum.y / count - (sum.x / count) * (sum.x / count), 0.0);
+    float around = max(sum.y / count.x - (sum.x / count.x) * (sum.x / count.x), 0.0);
 
     // The visibilities are yes or no: the variance follows from the mean, which is never taken for certain
     const float PRIOR = 4.0;        // Samples what is around counts for
     vec2 p_around = (sum.zw + 0.5) / (count + 1.0);
-    vec2 p = (seen.xy + PRIOR * p_around) / (n + PRIOR);
+    vec2 m = vec2(n, max(seen.w, 1.0e-3));
+    vec2 p = (seen.xy + PRIOR * p_around) / (m + PRIOR);
 
-    float fall = 1.0 / (n * pow(n, u_even));
-    out_light      = vec4(mean, (own * n + around * PRIOR) / (n + PRIOR) * fall);
-    out_visibility = vec4(seen.xy / n, p * (1.0 - p) * fall);
+    vec2 fall = 1.0 / (m * pow(m, vec2(u_even)));
+    out_light      = vec4(mean, (own * n + around * PRIOR) / (n + PRIOR) * fall.x);
+    out_visibility = vec4(seen.xy / m, p * (1.0 - p) * fall);
 }
 
 #elif PASS == PASS_FIT
@@ -166,6 +176,7 @@ uniform sampler2D u_guide;
 uniform sampler2D u_guide_variance;
 uniform int   u_guided;
 uniform int   u_radius;
+uniform int   u_sparse;             // 1: beyond the pixels next to this one, only one in four
 uniform vec3  u_guard;          // Standard deviations two pixels may be apart: in the light, in either visibility
 
 // Duff et al., "Building an Orthonormal Basis, Revisited", 2017
@@ -211,6 +222,7 @@ void main() {
     for (int y = -u_radius; y <= u_radius; ++y) for (int x = -u_radius; x <= u_radius; ++x) {
         float d2 = float(x * x + y * y);
         ivec2 q  = pixel + ivec2(x, y);
+        if (u_sparse != 0 && d2 > 2.0 && ((x | y) & 1) != 0) continue;
         if (d2 > r * (r + 0.9) || any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
         vec4 l = texelFetch(u_light, q, 0);
         if (l.w < 0.0) continue;
@@ -247,6 +259,82 @@ void main() {
     variance /= s1 * a;             // Of the mean, and what the slopes add to it
     write(vec4(max((l1 - qx.x * lx - qy.x * ly) / a.x, 0.0), variance.x),
           vec4(clamp((v1 - qx.yz * vx - qy.yz * vy) / a.yz, 0.0, 1.0), variance.yz), here.P.z);
+}
+
+#elif PASS == PASS_CARRY
+
+uniform usampler2D u_last_surface;  // PASS_BEGIN
+uniform mat4  u_to_last;            // View space to that of the last view
+uniform mat4  u_last_proj;          // From there, without the jitter
+uniform mat4  u_proj;               // Of this view, likewise
+uniform vec4  u_last_unproject;     // As u_unproject
+uniform float u_most;               // Samples it may be worth
+uniform vec2  u_keep;               // How much of them is still true: of the light, of the visibility of the key light
+
+vec2 unpack_normal(uint e) { return vec2(e & 0xFFFFu, e >> 16u) / 65535.0; }
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    out_light = vec4(0.0);
+    out_visibility = vec4(0.0);
+    Surface here = surface_at(pixel);
+    if (!here.there) return;
+
+    vec3 P = (u_to_last * vec4(here.P, 1.0)).xyz, N = mat3(u_to_last) * here.N;
+    vec4 to = u_last_proj * vec4(P, 1.0), from = u_proj * vec4(here.P, 1.0);
+    if (to.w <= 0.0) return;
+    // By how the surface moved: where it is in a frame has the jitter in it, and what is there is of the middle of the pixel
+    vec2  at = vec2(pixel) + (to.xy / to.w - from.xy / from.w) * 0.5 * vec2(textureSize(u_light, 0));
+    ivec2 corner = ivec2(floor(at)), last = textureSize(u_light, 0) - 1;
+    vec2  f = at - vec2(corner);
+    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective);
+
+    vec4  light = vec4(0.0), seen = vec4(0.0);
+    float found = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
+        uvec2 surface = texelFetch(u_last_surface, q, 0).xy;
+        float z = uintBitsToFloat(surface.x);
+        if (z == 0.0) continue;
+        vec3  Q = vec3(((vec2(q) + 0.5) * u_last_unproject.xy + u_last_unproject.zw) * mix(1.0, -z, u_perspective), z);
+        if (abs(dot(N, Q - P)) > reach || dot(N, decode_normal(unpack_normal(surface.y))) < 0.8) continue;
+        vec2  a = mix(1.0 - f, f, vec2(o));
+        float w = a.x * a.y;
+        light += w * texelFetch(u_light, q, 0);
+        seen  += w * texelFetch(u_visibility, q, 0);
+        found += w;
+    }
+    if (found < 0.01 || light.w <= 0.0) return;
+
+    float before = abs(dot(N, u_perspective > 0.5 ? normalize(P) : vec3(0.0, 0.0, 1.0)));
+    float now    = abs(dot(here.N, u_perspective > 0.5 ? normalize(here.P) : vec3(0.0, 0.0, 1.0)));
+    float wider  = min(before / max(now, 1.0e-3), 1.0);
+    vec2  n = min(vec2(light.w, seen.w) / found * wider * wider, u_most) * u_keep;
+    out_light      = vec4(light.rgb / light.w, n.x);
+    out_visibility = vec4(seen.x / light.w, seen.y / max(seen.w, 1.0e-6), seen.z / light.w, n.y);
+}
+
+#elif PASS == PASS_BEGIN
+
+layout(location = 2) out uvec2 out_surface;     // For the next view: z of view space, the normal
+
+uniform float u_any;                // 0: there is nothing, all begins anew
+
+// By hand: packUnorm2x16 and its inverse do not give back what they were given, in the OpenGL of macOS
+uint pack_normal(vec2 enc) {
+    uvec2 e = uvec2(clamp(enc, 0.0, 1.0) * 65535.0 + 0.5);
+    return e.x | (e.y << 16u);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    Surface here = surface_at(pixel);
+    bool any  = u_any > 0.5;         // Else what they hold may be anything
+    vec4 light = any ? texelFetch(u_light, pixel, 0) : vec4(0.0), seen = any ? texelFetch(u_visibility, pixel, 0) : vec4(0.0);
+    out_light      = vec4(light.rgb * light.w, light.w);
+    out_visibility = vec4(seen.xyz * vec3(light.w, seen.w, light.w), seen.w);
+    out_surface    = uvec2(floatBitsToUint(here.there ? here.P.z : 0.0), pack_normal(texelFetch(u_normal, pixel, 0).xy));
 }
 
 #elif PASS == PASS_RESOLVE
@@ -325,6 +413,7 @@ layout(location = 0) out vec4 out_ratio;
 uniform sampler2D u_guide;
 uniform int   u_guided;
 uniform int   u_radius;             // 0: the pixel alone
+uniform int   u_sparse;             // As PASS_FIT
 uniform int   u_output;
 uniform float u_expected;           // How far off the image is without, squared. 0: none of it is kept
 
@@ -413,6 +502,7 @@ void main() {
     for (int y = -u_radius; y <= u_radius; ++y) for (int x = -u_radius; x <= u_radius; ++x) {
         float d2 = float(x * x + y * y);
         ivec2 q  = pixel + ivec2(x, y);
+        if (u_sparse != 0 && d2 > 2.0 && ((x | y) & 1) != 0) continue;
         if (d2 > r * (r + 0.9) || any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
         vec4 l = texelFetch(u_light, q, 0);
         if (l.w < 0.0) continue;
@@ -440,13 +530,106 @@ void main() {
     write(fit_light, fit_reference, variance);
 }
 
-#else
+#elif PASS == PASS_LAYERS_APPLY
 
 layout(location = 0) out vec4 out_ratio;
 
 void main() {
     out_ratio = texelFetch(u_light, ivec2(gl_FragCoord.xy), 0);
 }
+
+#else
+
+layout(location = 0) out vec4 out_light;        // As the sums (raytrace.frag): means and samples, then sums
+layout(location = 1) out vec4 out_reference;
+layout(location = 2) out vec4 out_features;
+
+#if PASS == PASS_LAYERS_CARRY
+
+// Of this view, and the last: view space xy of a pixel at depth 1 (xy * p + zw), and where the distances begin, the near plane
+uniform vec4  u_unproject, u_last_unproject;
+uniform float u_near, u_last_near;
+uniform float u_perspective;
+uniform mat4  u_proj;               // Without the jitter, as all here
+uniform mat4  u_to_last;            // View space to that of the last view
+uniform mat4  u_from_last;
+uniform mat4  u_last_proj;
+uniform vec3  u_middle;             // Of all layers, in this view: where they are taken to be until it is known
+uniform float u_most;
+uniform float u_keep;
+
+vec3 point_at(vec2 pixel, vec4 unproject, float near, float t) {
+    vec3 d = vec3((pixel + 0.5) * unproject.xy + unproject.zw, -1.0);
+    return u_perspective > 0.5 ? d * near + normalize(d) * t : vec3(d.xy, -near - t);
+}
+
+vec2 pixel_of(mat4 proj, vec3 P) {
+    vec4 c = proj * vec4(P, 1.0);
+    return (c.xy / c.w * 0.5 + 0.5) * vec2(textureSize(u_light, 0)) - 0.5;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy), last = textureSize(u_light, 0) - 1;
+    out_light = out_reference = out_features = vec4(0.0);
+
+    // Where on screen is what is here now? Known is only where what was there is: from a guess, on by what it is off
+    float middle = -u_middle.z - u_near, middle_last = -(u_to_last * vec4(u_middle, 1.0)).z - u_last_near;
+    vec2  at = pixel_of(u_last_proj, (u_to_last * vec4(point_at(vec2(pixel), u_unproject, u_near, middle), 1.0)).xyz);
+    vec4  there = vec4(0.0);        // The features at it
+    vec3  P;                        // This view
+    float off = 1.0e9;
+    for (int i = 0; i < 4 && off > 0.25; ++i) {
+        ivec2 q = ivec2(round(at));
+        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) return;
+        float n = texelFetch(u_light, q, 0).w;
+        there = n > 0.0 ? texelFetch(u_features, q, 0) / n : vec4(0.0);
+        P = (u_from_last * vec4(point_at(at, u_last_unproject, u_last_near, there.z > 0.0 ? there.z : middle_last), 1.0)).xyz;
+        vec2 miss = vec2(pixel) - pixel_of(u_proj, P);
+        off = length(miss);
+        at += miss;
+    }
+    if (off > 1.0) return;
+
+    ivec2 corner = ivec2(floor(at));
+    vec2  f = at - vec2(corner);
+    vec4  light = vec4(0.0), reference = vec4(0.0), features = vec4(0.0);
+    float found = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
+        vec4  l = texelFetch(u_light, q, 0);
+        if (l.w == 0.0) continue;
+        vec4  g = texelFetch(u_features, q, 0);
+        vec2  a = mix(1.0 - f, f, vec2(o));
+        float w = a.x * a.y * same_layers(there, g / l.w, 1.0);
+        light     += w * l;
+        reference += w * texelFetch(u_reference, q, 0);
+        features  += w * g;
+        found     += w;
+    }
+    if (found < 0.01 || light.w <= 0.0) return;
+    features /= light.w;
+    vec3 N = mat3(u_from_last) * vec3(features.xy, sqrt(max(1.0 - dot(features.xy, features.xy), 0.0)));
+    out_light     = vec4(light.rgb / light.w, min(light.w / found, u_most) * u_keep);
+    out_reference = reference / light.w;
+    out_features  = vec4(N.xy, features.z > 0.0 ? distance(P, point_at(vec2(pixel), u_unproject, u_near, 0.0)) : 0.0, features.w);
+}
+
+#else
+
+uniform float u_any;
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    out_light = out_reference = out_features = vec4(0.0);
+    if (u_any < 0.5) return;        // What they hold may be anything
+    vec4  light = texelFetch(u_light, pixel, 0);
+    out_light     = vec4(light.rgb * light.w, light.w);
+    out_reference = texelFetch(u_reference, pixel, 0) * light.w;
+    out_features  = texelFetch(u_features, pixel, 0) * light.w;
+}
+
+#endif
 
 #endif
 #endif

@@ -10,12 +10,15 @@
 //             prior (0: none of the screen space light)
 //   shadows, ao   0: without the one or the other
 //   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, turned, the middle moved
+//   turn      Degrees the camera turns in each of `steps` frames, to yaw, before n samples are taken there: after `before` samples of
+//             where it began. zoom, pan: likewise closer by so much of the distance, and to the side by so many Å. carry: 0, nothing goes along; mpace: which of RAY_TRACING_PACES_MOVING
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
 //   quick     1: no anti-aliasing or other means over frames, so that it is done with the last sample
 //   time      1: the time of the tracing and filtering of a frame, waited for, is printed
 //   live      1: no image, but how it is in use: as many samples a frame as there is time for, and how long until the scene is
-//             left as it is (lazy rendering), and how many times it is drawn in the second after, which should be none
+//             left as it is (lazy rendering), and how many times it is drawn in the second after, which should be none. With steps:
+//             the time of the frames in which the view turns too, and how long from there on
 //   gui       1: the image with the windows; mx, my: after a click there, to open a menu, and mx2, my2
 // Unlisted ones are as they are without a workspace.
 
@@ -42,6 +45,7 @@ static struct {
     double began = 0.0, settled = 0.0;      // live
     int    drawn = 0, drawn_settled = 0;    // times the scene was
     int    frames = 0;                      // of the application since it began
+    int    turned = 0;                      // frames of the turn, -1: not yet begun
 } measuring;
 
 static const Measurement* measurement() {
@@ -57,6 +61,21 @@ static std::vector<std::string> measure_split(const std::string& s, char at) {
         i = e + 1;
     }
     return parts;
+}
+
+// The camera of one, so many frames before it is where it is to be
+static void measure_view(ApplicationState* state, const Measurement& one, int before) {
+    if (!(one.get("dist", 0) > 0.0) || state->mold.state.num_atoms == 0) return;
+    md_float3_t c = md_float3_set((float)(one.get("cx", 0) - one.get("pan", 0) * before), (float)one.get("cy", 0), (float)one.get("cz", 0));
+    const size_t n = state->mold.state.num_atoms;
+    for (size_t i = 0; i < n; ++i) c = c + state->mold.state.xyz[i] * (1.0f / (float)n);
+    c = md_float4x4_mul_float3(state->mold.unitcell_transform, c, 1.0f);
+    const float dist = (float)(one.get("dist", 0) * pow(1.0 + one.get("zoom", 0), before)), yaw = (float)MD_DEG_TO_RAD(one.get("yaw", 0) - one.get("turn", 0) * before);
+    auto& view = state->view.target;
+    view.orientation = md_quat_t{0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
+    view.distance = dist;
+    view.position = c + view.orientation * md_float3_set(0.0f, 0.0f, dist);
+    state->view.camera = view;
 }
 
 // Between frames: begins the next one when the last is saved
@@ -94,6 +113,19 @@ static void measure_update(ApplicationState* state) {
             if (frame == 8)  ImGui::GetIO().AddMouseButtonEvent(0, true);
             if (frame == 10) ImGui::GetIO().AddMouseButtonEvent(0, false);
         }
+        const int steps = (int)current.get("steps", 0);
+        if (m.turned < steps && (m.turned >= 0 || ray_tracing.traced.samples >= (int)current.get("before", 64))) {
+            m.turned += 1;
+            if (m.turned == 0) m.turned = 1;
+            measure_view(state, current, steps - m.turned);
+            if (current.get("live", 0) != 0.0) {
+                if (m.turned > 1) m.ms.push_back(state->app.timing.delta_s * 1000.0);
+                m.began = ImGui::GetTime();
+                m.drawn = 0;
+            }
+            if (m.turned == steps) state->visuals.ray_tracing.samples = (int)current.get("n", 256);
+            state->render.image_valid = false;
+        }
         if (!md_str_empty(state->screenshot.path_to_file)) return;
         if (m.list[m.next].get("live", 0) != 0.0) {
             const auto& lazy = state->render;
@@ -106,7 +138,8 @@ static void measure_update(ApplicationState* state) {
             }
             if (now - m.settled < 1.0) return;
             printf("MEASURE %s: settled after %.2f s, %d samples, drawn %d times, then %d (%.1f ms a frame, %d samples per frame, in 1 of %d parts)\n", m.list[m.next].name.c_str(), m.settled - m.began,
-                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[ray_tracing.pace].samples, RAY_TRACING_PACES[ray_tracing.pace].parts);
+                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[ray_tracing.pace_still.pace].samples, RAY_TRACING_PACES[ray_tracing.pace_still.pace].parts);
+            if (steps > 0) printf("MEASURE %s: while it turned, at pace %d of %d\n", m.list[m.next].name.c_str(), ray_tracing.pace_moving.pace, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
             fflush(stdout);
         }
         if (!m.ms.empty()) {
@@ -132,7 +165,10 @@ static void measure_update(ApplicationState* state) {
     raytrace::restart();
     auto& v = state->visuals;
     v.ray_tracing.enabled = one.get("rt", 1) != 0.0;
-    v.ray_tracing.samples = (int)one.get("n", 256);
+    const int steps = (int)one.get("steps", 0);
+    m.turned = steps > 0 ? -1 : 0;
+    v.ray_tracing.samples = steps > 0 ? 100000 : (int)one.get("n", 256);
+    v.ray_tracing.carry = one.get("carry", 1) != 0.0;
     v.ray_tracing.bounces = (int)one.get("bounces", 3);
     v.ray_tracing.denoise = one.get("denoise", 1) != 0.0;
     v.shadows.enabled = one.get("shadows", 1) != 0.0;
@@ -144,18 +180,9 @@ static void measure_update(ApplicationState* state) {
     const bool live = one.get("live", 0) != 0.0;
     ray_tracing.fixed_samples = live ? 0 : MD_MAX((int)one.get("spp", 1), 1);
     ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);
+    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 2), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
     ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
-    if (one.get("dist", 0) > 0.0 && state->mold.state.num_atoms > 0) {
-        md_float3_t c = md_float3_set((float)one.get("cx", 0), (float)one.get("cy", 0), (float)one.get("cz", 0));
-        const size_t n = state->mold.state.num_atoms;
-        for (size_t i = 0; i < n; ++i) c = c + state->mold.state.xyz[i] * (1.0f / (float)n);
-        c = md_float4x4_mul_float3(state->mold.unitcell_transform, c, 1.0f);
-        const float dist = (float)one.get("dist", 0), yaw = (float)MD_DEG_TO_RAD(one.get("yaw", 0));
-        auto& view = state->view.target;
-        view.orientation = md_quat_t{0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
-        view.distance = dist;
-        view.position = c + view.orientation * md_float3_set(0.0f, 0.0f, dist);
-    }
+    measure_view(state, one, steps);
     state->view.camera = state->view.target;
     state->render.image_valid = false;
     m.began = ImGui::GetTime();
@@ -189,10 +216,16 @@ static raytrace::Light measure_trace(ApplicationState* state, const IsoMeshSurfa
     const bool timed = one->get("time", 0) != 0.0;
     if (timed) glFinish();
     const md_tick_t t0 = md_tick_now();
-    const raytrace::Light light = trace_light(state, meshes);
+    raytrace::Light light = trace_light(state, meshes);
     if (timed) glFinish();
+    if (measuring.turned < (int)one->get("steps", 0)) {
+        light.done = false;
+        // Those of a frame that turns, all but the first of them
+        if (timed && measuring.turned > 1) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - t0));
+        return light;
+    }
     // Of the frames that trace, but the first, which gives the scene
-    if (timed && light.samples > ray_tracing.fixed_samples && !light.done) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - t0));
+    if (timed && light.samples > ray_tracing.fixed_samples && !light.done && !one->get("steps", 0)) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - t0));
 
     if (light.done && light.light && state->render.settle_frames <= 1) {
         measure_save(state, ".light", light.light);

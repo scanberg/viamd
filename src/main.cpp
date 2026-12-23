@@ -452,21 +452,30 @@ struct IsoMeshSurfaces {
 };
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
 
+// How many samples of a frame (RAY_TRACING_PACES), adapted to the time it takes (ray_tracing_pace)
+struct RayTracingPace {
+    int   pace = 0;
+    int   pace_max = 0;                 // one more made the frames late, not to be tried again for a while (hold frames)
+    int   hold = 0;
+    static constexpr int FRAMES = 5;
+    float frame_ms[FRAMES] = {};        // the last frames
+    int   frames = 0;
+};
+
 // The main view's (trace_light)
 static struct {
     raytrace::Light traced;             // of the frame
     uint64_t scene = 0;                 // what was given to be traced
     uint64_t last_scene = 0, last_seen = 0;
     int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
-    int   pace = 2;                     // samples of a frame (RAY_TRACING_PACES), adapted to the time it takes
-    int   pace_max = 0;                 // one more made the frames late, not to be tried again for a while (pace_hold frames)
-    int   pace_hold = 0;
-    float frame_ms[5] = {};             // the last frames
-    int   frames = 0;
-    float drawn_ms[5] = {};             // the last in which nothing was traced
+    RayTracingPace pace_still  = {.pace = 2};
+    RayTracingPace pace_moving = {.pace = 1};   // of the frames in which the view moves, all of which are filtered
+    bool  moved = false;                // the last frame was one of those
+    float drawn_ms[RayTracingPace::FRAMES] = {};    // the last in which nothing was traced
     int   drawn_frames = 0;
     int   fixed_samples = 0;            // measuring (raytrace_measure.inl): so many instead
     int   fixed_parts = 1;
+    int   fixed_pace_moving = 0;
     bool  no_prior = false;
 } ray_tracing;
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
@@ -724,6 +733,7 @@ int main(int argc, char** argv) {
     app_settings::bind(MD_STR_LIT("ray_tracing_samples"), &state.visuals.ray_tracing.samples);
     app_settings::bind(MD_STR_LIT("ray_tracing_frame_ms"), &state.visuals.ray_tracing.frame_ms);
     app_settings::bind(MD_STR_LIT("ray_tracing_denoise"), &state.visuals.ray_tracing.denoise);
+    app_settings::bind(MD_STR_LIT("ray_tracing_carry"), &state.visuals.ray_tracing.carry);
     app_settings::bind(MD_STR_LIT("anti_aliasing"), &state.visuals.anti_aliasing.enabled);
     app_settings::bind_enum(MD_STR_LIT("anti_aliasing_mode"), &state.visuals.anti_aliasing.mode);
     app_settings::bind(MD_STR_LIT("taa_jitter_samples"), &state.visuals.temporal_aa.jitter_samples);
@@ -2085,7 +2095,8 @@ static void draw_main_menu(ApplicationState* data) {
 
                 auto& rt = data->visuals.ray_tracing;
                 prop::row("ray tracing", "Trace the light through the whole scene while the view stands still: the shadows, the ambient occlusion and the light the\n"
-                                         "surfaces pass on to each other. It starts from what is found on screen and converges over many frames.\n"
+                                         "surfaces pass on to each other. It starts from what is found on screen and converges over many frames,\n"
+                                         "and goes along when the view moves, until something in the scene changes.\n"
                                          "Transparent surfaces and volumes dim the light that passes through them, and are lit by it.\n"
                                          "Not traced: isosurfaces drawn without a mesh, and volumes beyond the third.");
                 machine_dirty |= ImGui::Checkbox("##ray_tracing", &rt.enabled);
@@ -2096,13 +2107,16 @@ static void draw_main_menu(ApplicationState* data) {
                     ImGui::SetItemTooltip("How many surfaces the light may meet on its way. 0: shadows and ambient occlusion alone.");
                     prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
                     machine_dirty |= ImGui::SliderInt("##rt_samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
-                    prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.");
+                    prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nTwo thirds of it while the view moves.");
                     machine_dirty |= ImGui::SliderFloat("##rt_frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
                     prop::row("denoise", "Filter the noise of the traced light, less the more samples there are.");
                     machine_dirty |= ImGui::Checkbox("##rt_denoise", &rt.denoise);
+                    prop::row("keep while moving", "The light found so far goes along with the surfaces when the view moves, and new light is traced for what comes into view.\n"
+                                                   "Off: it starts over once the view stands still.");
+                    machine_dirty |= ImGui::Checkbox("##rt_carry", &rt.carry);
                     prop::row("progress");
                     if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
-                    else ImGui::TextDisabled("waits for the view to stand still");
+                    else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : "waits for the view to stand still");
                     const raytrace::SceneInfo& info = raytrace::scene_info();
                     ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
                                           (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
@@ -7393,38 +7407,42 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
 // How many samples of a frame: for each pixel, or over so many frames, each a part of the image
 static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, {1, 8}, {1, 4}, {1, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {6, 1}, {8, 1}, {12, 1}, {16, 1}};
 
+// And while the view moves, when all frames are filtered: with those of the key light, and what a pixel needs to have (raytrace::Desc)
+static constexpr struct { int parts, key_samples; float needed; } RAY_TRACING_PACES_MOVING[] = {{16, 1, 0.1f}, {8, 1, 0.25f}, {8, 1, 0.5f}, {4, 2, 0.5f}, {2, 3, 0.5f}, {1, 3, 0.5f}};
+
 // As many as there is time for. The time of a frame does not tell how much of it is left, as it is waited out for the display:
 // so more, a step at a time, until the frames are late. Where the drawing alone takes that long it gets half as much again:
-// fewer samples would not make the frames shorter, only more of them
-static void ray_tracing_pace(float ms, float target_ms) {
-    auto& rt = ray_tracing;
-    constexpr int N = (int)MD_COUNTOF(rt.frame_ms);
-    if (rt.pace_hold > 0) rt.pace_hold -= 1;
-    rt.frame_ms[rt.frames % N] = ms;
-    if (++rt.frames < N + 1) return;            // The first after a change is still of what was before
-    rt.frames = 0;
-    std::sort(rt.frame_ms, rt.frame_ms + N);
-    const float median = rt.frame_ms[N / 2];    // That of one that did not filter
-    if (rt.drawn_frames >= N) {
+// fewer samples would not make the frames shorter, only more of them. Not so while the view moves
+static void ray_tracing_pace(RayTracingPace& p, int count, float ms, float target_ms) {
+    const auto& rt = ray_tracing;
+    constexpr int N = RayTracingPace::FRAMES;
+    if (p.hold > 0) p.hold -= 1;
+    p.frame_ms[p.frames % N] = ms;
+    if (++p.frames < N + 1) return;             // The first after a change is still of what was before
+    p.frames = 0;
+    std::sort(p.frame_ms, p.frame_ms + N);
+    const float median = p.frame_ms[N / 2];     // Of a still view: that of one that did not filter
+    if (!rt.moved && rt.drawn_frames >= N) {
         float drawn[N];
         memcpy(drawn, rt.drawn_ms, sizeof(drawn));
         std::sort(drawn, drawn + N);
         target_ms = MD_MAX(target_ms, 1.5f * MD_MIN(drawn[N / 2], median));
     }
 
-    constexpr int PACE_LAST = (int)MD_COUNTOF(RAY_TRACING_PACES) - 1, HOLD_FRAMES = 90;
+    constexpr int HOLD_FRAMES = 90;
     if (median > 1.35f * target_ms) {
         const int steps = MD_MAX(1, (int)log2f(median / target_ms));
-        rt.pace = MD_MAX(rt.pace - steps, 0);
-        rt.pace_max  = rt.pace;
-        rt.pace_hold = HOLD_FRAMES;
-    } else if (median < 1.15f * target_ms && rt.pace < (rt.pace_hold > 0 ? rt.pace_max : PACE_LAST)) {
-        rt.pace += 1;
+        p.pace = MD_MAX(p.pace - steps, 0);
+        p.pace_max = p.pace;
+        p.hold = HOLD_FRAMES;
+    } else if (median < 1.15f * target_ms && p.pace < (p.hold > 0 ? p.pace_max : count - 1)) {
+        p.pace += 1;
     }
 }
 
-// The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. The scene is
-// given again when it changed and has stood still for a moment, as that takes tens of milliseconds
+// The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
+// goes along with the view, for as long as the scene stays as it is. The scene is given again when it changed and has stood
+// still for a moment, as that takes tens of milliseconds
 static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     const raytrace::Settings& settings = state->visuals.ray_tracing;
     auto& rt = ray_tracing;
@@ -7440,7 +7458,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
 
     // The frame before this one, if it drew the scene (as did the one before, so that no waiting is in it) and traced nothing
-    if (rt.traced.samples == 0 && (state->render.history & 6) == 6) {
+    if (!rt.traced.light && (state->render.history & 6) == 6) {
         rt.drawn_ms[rt.drawn_frames % MD_COUNTOF(rt.drawn_ms)] = (float)(state->app.timing.delta_s * 1000.0);
         rt.drawn_frames += 1;
     }
@@ -7450,7 +7468,11 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     rt.still       = seen  == rt.last_seen  ? rt.still + 1 : 0;
     rt.last_scene  = scene;
     rt.last_seen   = seen;
-    if (rt.still < STILL_FRAMES || (scene != rt.scene && rt.scene_still < STILL_FRAMES_SCENE)) return {};
+    // While the view moves the light goes along, once there is some
+    const bool goes_on = settings.carry && scene == rt.scene && rt.traced.light;
+    const bool moving  = goes_on && rt.still == 0;
+    if (rt.still < STILL_FRAMES && !goes_on) return {};
+    if (scene != rt.scene && rt.scene_still < STILL_FRAMES_SCENE) return {};
     if (scene != rt.scene) {
         raytrace::scene_begin();
         capture_scene(state, meshes);
@@ -7458,9 +7480,15 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         rt.scene = scene;
     }
 
-    // (not by the first samples, all of which are filtered)
-    if (rt.fixed_samples == 0 && rt.traced.samples >= 8) ray_tracing_pace((float)(state->app.timing.delta_s * 1000.0), settings.frame_ms);
-    const auto& pace = RAY_TRACING_PACES[rt.pace];
+    // By the frame before this one: of a still view not by the first samples, all of which are filtered
+    if (rt.fixed_samples == 0 && (rt.moved ? moving : rt.traced.samples >= 8)) {
+        const float ms = (float)(state->app.timing.delta_s * 1000.0);
+        if (rt.moved) ray_tracing_pace(rt.pace_moving, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING), ms, settings.frame_ms * (2.0f / 3.0f));
+        else          ray_tracing_pace(rt.pace_still,  (int)MD_COUNTOF(RAY_TRACING_PACES), ms, settings.frame_ms);
+    }
+    rt.moved = moving;
+    const auto& pace = RAY_TRACING_PACES[rt.pace_still.pace];
+    const auto& pace_moving = RAY_TRACING_PACES_MOVING[rt.fixed_samples ? rt.fixed_pace_moving : rt.pace_moving.pace];
 
     return raytrace::trace({
         .gbuffer = &state->gbuffer,
@@ -7471,11 +7499,16 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .occlusion_power = state->visuals.ssao.intensity * 0.2f,     // as ambient occlusion of the screen has it
         .scene_key = scene,
         .bounces = settings.bounces,
-        .samples = rt.fixed_samples ? rt.fixed_samples : pace.samples,
-        .parts = rt.fixed_samples ? rt.fixed_parts : pace.parts,
+        .samples = moving ? 1 : rt.fixed_samples ? rt.fixed_samples : pace.samples,
+        .parts = moving ? pace_moving.parts : rt.fixed_samples ? rt.fixed_parts : pace.parts,
         .samples_max = settings.samples,
         .denoise = settings.denoise,
         .prior = !rt.no_prior,
+        .carry = settings.carry,
+        .carry_most = rt.fixed_samples ? 24 : MD_MIN(24, settings.samples / 8),     // outnumbered by those to come
+        .moving = moving,
+        .needed = pace_moving.needed,
+        .key_samples = pace_moving.key_samples,
     });
 }
 

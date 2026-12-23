@@ -19,6 +19,9 @@ struct ViewParam;
 // how much of it to use, by how certain it is, so that the light found in screen space is where it starts from
 // (md_gl_post_input_t::traced), and its noise is filtered until there is none (raytrace_filter.frag).
 //
+// When the view moves the samples go along with the surfaces they were found at, for as long as they are worth something: the lights
+// turn with the view (Desc::carry, raytrace.cpp).
+//
 // What light passes through (translucent surfaces and what they enclose, volumes through a transfer function) takes part as all
 // else does. It is not in the G-buffer but drawn over it, into its radiance, and what it is lit by is put there once it has been
 // drawn (shade_layers): the image of it is scaled by its light as traced over that with nothing in the way.
@@ -31,6 +34,7 @@ struct Settings {
     int   samples = 512;        // Per pixel, then it is done
     float frame_ms = 30.0f;     // The frames are to take: as many samples in each as fit
     bool  denoise = true;
+    bool  carry = true;         // The samples go along when the view moves
 };
 
 // ### THE SCENE ###
@@ -89,13 +93,19 @@ struct Desc {
     int   samples_max = 1024;
     bool  denoise = true;
     bool  prior = true;             // Screen space until it is certain; else all of it from the start
+    bool  carry = false;            // From another view of the same: with what was found from it, where that is in this one
+    int   carry_most = 24;          // Samples that is worth, at most: they stay among those of this view
+    bool  moving = false;           // Another view is to come: samples for one part of the image and for what was not seen before,
+                                    // and a quicker filter
+    float needed = 0.5f;            // While it moves: the samples a pixel has to have, else it has one whichever part it is in,
+    int   key_samples = 1;          // and those of the key light, of all pixels: little of what was found before is still true
 };
 
 struct Light {
     uint32_t light = 0;             // md_gl_post_input_t::traced
     uint32_t visibility = 0;
     uint32_t layers = 0;            // For shade_layers, 0 without any
-    int      samples = 0;           // Per pixel so far, in all parts of the image
+    int      samples = 0;           // Per pixel so far, in all parts of the image. None while the view moves
     bool     done = false;
 };
 

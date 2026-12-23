@@ -61,6 +61,13 @@ uniform int   u_first_sample;           // Of all of them
 uniform int   u_parts;                  // One tile of so many, others in the next pass
 uniform int   u_part;
 
+// While the view moves: what was carried over from the last one (raytrace_filter.frag, PASS_CARRY). A pixel with fewer samples than
+// are needed has one whichever part it is in, and whether the key light reaches the surface is found in all of them, as it turns
+// with the view. 0: the parts have both, the rest has neither
+uniform sampler2D u_carried_light;
+uniform float u_needed;
+uniform int   u_key_samples;
+
 #if LAYERS
 uniform float u_roughness;
 uniform float u_F0;
@@ -74,12 +81,12 @@ uniform vec3  u_layers_max;
 
 layout(location = 0) out vec4 out_light;        // The radiance as traced (RGB), samples
 layout(location = 1) out vec4 out_reference;    // With nothing in the way, the luminance of the difference squared
-layout(location = 2) out vec4 out_features;     // Summed as they are: the mean of the faces' normals (view space, xy), of how far they are,
-                                                // and what they hide
+layout(location = 2) out vec4 out_features;     // Summed as they are: the mean of the faces' normals (view space, xy), how far the one
+                                                // is that makes the most of the pixel, and what they hide
 #else
 layout(location = 0) out vec4 out_light;        // The light over pi (RGB), samples
-layout(location = 1) out vec4 out_visibility;   // Of the surroundings, of the key light, the luminance of the light squared, the
-                                                // visibility of the key light squared
+layout(location = 1) out vec4 out_visibility;   // Of the surroundings, of the key light, the luminance of the light squared,
+                                                // samples of the key light
 #endif
 
 const float PI       = 3.14159265;
@@ -635,12 +642,18 @@ bool other_part(ivec2 pixel) {
     return (tile.x + 3 * tile.y) % u_parts != u_part;
 }
 
+bool has_path(ivec2 pixel) {
+    return !other_part(pixel) || (u_needed > 0.0 && texelFetch(u_carried_light, pixel, 0).w < u_needed);
+}
+
 #if !LAYERS
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(u_depth, pixel, 0).r;
-    if (depth >= 1.0 || other_part(pixel)) discard;
+    if (depth >= 1.0) discard;
+    bool  paths = has_path(pixel);
+    if (!paths && u_needed <= 0.0) discard;
 
     vec3  P = to_world(gl_FragCoord.xy, depth);
     vec3  N = normalize(u_view_to_world * decode_normal(texelFetch(u_normal, pixel, 0).xy));
@@ -655,8 +668,8 @@ void main() {
 
     vec3  light = vec3(0.0);
     vec2  visible = vec2(0.0);
-    float square = 0.0, square_visible = 0.0;
-    for (int s = 0; s < u_samples; ++s) {
+    float square = 0.0;
+    for (int s = 0; s < u_key_samples; ++s) {
         uint k = uint(u_first_sample + s);
         vec4 u = first_numbers(pixel, k);
         rng = hash(uvec2(pixel) + uvec2(k * 7919u, k * 104729u));
@@ -664,7 +677,7 @@ void main() {
         vec3  l = light_direction(u.zw);
         float key = dot(l, N) > 0.0 ? light_through(o, l) : 0.0, open;
         visible.y += key;
-        square_visible += key * key;
+        if (!paths || s >= u_samples) continue;
 
         vec3 sum = path(o, cosine_direction(N, u.xy), media, offset, open);
         visible.x += open;
@@ -672,8 +685,8 @@ void main() {
         float lum = luminance(sum);
         square += lum * lum;
     }
-    out_light      = vec4(light, float(u_samples));
-    out_visibility = vec4(visible, square, square_visible);
+    out_light      = vec4(light, paths ? float(u_samples) : 0.0);
+    out_visibility = vec4(visible, square, float(u_key_samples));
 }
 
 #else
@@ -765,7 +778,7 @@ vec3 smooth_normal(int solid, vec3 o, vec3 d, out vec3 lift) {
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    if (other_part(pixel)) discard;
+    if (!has_path(pixel)) discard;
 
     // The ray of the camera to the surface in the G-buffer, or as far as there is
     vec3  o = to_world(gl_FragCoord.xy, 0.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
@@ -818,11 +831,16 @@ void main() {
         passes -= stopped;
 
         mat3 world_to_view = transpose(u_view_to_world);
+        float most = 0.0;
         for (int i = 0; i < crossings; ++i) {
             vec3  lift, N = world_to_view * smooth_normal(crossing[i] < 0 ? ~crossing[i] : crossing[i], o, d, lift);
             float w = of_face[i] + of_medium[i];
-            features += w * vec3(N.xy, crossing_t[i]);
-            weights  += w;
+            features.xy += w * N.xy;
+            weights     += w;
+            if (w > most) {
+                most = w;
+                features.z = crossing_t[i];
+            }
         }
     }
     int layers = crossings;     // The paths have others
@@ -836,7 +854,7 @@ void main() {
 #if VOLUMES == 0
     if (weights <= 0.0) discard;
 #endif
-    out_features = vec4(weights > 0.0 ? features / weights : vec3(0.0), 1.0 - passes) * float(u_samples);
+    out_features = vec4(weights > 0.0 ? vec3(features.xy / weights, features.z) : vec3(0.0), 1.0 - passes) * float(u_samples);
 
     // The light of a point all around, where nothing is in the way
     vec3 around = u_light_irradiance / (4.0 * PI) + 0.5 * (u_sky + u_ground);

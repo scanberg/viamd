@@ -52,6 +52,7 @@ struct Layers {
     GLuint result = 0;          // What their image is to be scaled by, less 1 (RGBA16F)
     GLuint fbo = 0;
     GLuint fbo_result = 0;
+    GLuint fbo_carry = 0;       // Three textures of others
 };
 
 static struct {
@@ -61,9 +62,13 @@ static struct {
     GLuint mean = 0;
     GLuint fit = 0;
     GLuint resolve = 0;
+    GLuint carry = 0;
+    GLuint begin = 0;
     GLuint layers_mean = 0;
     GLuint layers_fit = 0;
     GLuint layers_apply = 0;
+    GLuint layers_carry = 0;
+    GLuint layers_begin = 0;
     GLuint fbo = 0;             // Of a target of others
 
     Buffer nodes, children, solids, normals;
@@ -75,9 +80,20 @@ static struct {
     Pair   guide;               // The first RGBA32F, as it has a depth
     Pair   result;
     Layers layers;
+    GLuint surface = 0;         // Of the view the sums are of, for the next one (RG32UI): written with their beginning
+    GLuint fbo_begin = 0;       // The sums and it
 
     uint64_t key = 0;           // Of what the samples are of
-    int    samples = 0;         // Of each pixel
+    uint64_t lit_key = 0;       // The same but for the view
+    struct {
+        md_float4x4_t view, proj, proj_no_jitter;
+        md_float3_t light_dir;  // World space
+        float near;
+    } last;                     // The view
+    int    first = 0;           // Where the samples go on in their sequence, over all views
+    int    turn = 0;            // The part next to have samples while the view moves
+    bool   lit = false;         // There is a result, of this view
+    int    samples = 0;         // Of each pixel, those carried over from other views not among them
     int    part = 0;            // Those of parts [0, part) have more, which are not counted until all have
     int    parts = 1;
     int    part_samples = 1;
@@ -562,10 +578,14 @@ static bool ensure_programs() {
     gl.mean    = program_create(filter, "#define PASS 0\n", "mean");
     gl.fit     = program_create(filter, "#define PASS 1\n", "fit");
     gl.resolve = program_create(filter, "#define PASS 2\n", "resolve");
-    gl.layers_mean  = program_create(filter, "#define PASS 3\n", "mean of the layers");
-    gl.layers_fit   = program_create(filter, "#define PASS 4\n", "fit of the layers");
-    gl.layers_apply = program_create(filter, "#define PASS 5\n", "light of the layers");
-    gl.failed  = !(gl.mean && gl.fit && gl.resolve && gl.layers_mean && gl.layers_fit && gl.layers_apply);
+    gl.carry   = program_create(filter, "#define PASS 3\n", "carry");
+    gl.begin   = program_create(filter, "#define PASS 4\n", "begin");
+    gl.layers_mean  = program_create(filter, "#define PASS 5\n", "mean of the layers");
+    gl.layers_fit   = program_create(filter, "#define PASS 6\n", "fit of the layers");
+    gl.layers_apply = program_create(filter, "#define PASS 7\n", "light of the layers");
+    gl.layers_carry = program_create(filter, "#define PASS 8\n", "carry of the layers");
+    gl.layers_begin = program_create(filter, "#define PASS 9\n", "begin of the layers");
+    gl.failed  = !(gl.mean && gl.fit && gl.resolve && gl.carry && gl.begin && gl.layers_mean && gl.layers_fit && gl.layers_apply && gl.layers_carry && gl.layers_begin);
     return !gl.failed;
 }
 
@@ -589,12 +609,23 @@ static void texture_create(GLuint* tex, GLenum format, int width, int height) {
     glDeleteTextures(1, tex);
     glGenTextures(1, tex);
     glBindTexture(GL_TEXTURE_2D, *tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)format, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
+    const bool integer = format == GL_RG32UI;
+    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)format, width, height, 0, integer ? GL_RGBA_INTEGER : GL_RGBA, integer ? GL_UNSIGNED_INT : GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+static void fbo_create(GLuint* fbo, GLuint a, GLuint b, GLuint c) {
+    static const GLenum buffers[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+    if (!*fbo) glGenFramebuffers(1, fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, *fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[0], GL_TEXTURE_2D, a, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[1], GL_TEXTURE_2D, b, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[2], GL_TEXTURE_2D, c, 0);
+    glDrawBuffers(3, buffers);
 }
 
 static void pair_create(Pair* p, GLenum format, int width, int height, GLenum format_light = 0) {
@@ -613,6 +644,7 @@ static void layers_free() {
     for (GLuint* t : {&l.light, &l.reference, &l.features, &l.result}) glDeleteTextures(1, t);
     glDeleteFramebuffers(1, &l.fbo);
     glDeleteFramebuffers(1, &l.fbo_result);
+    glDeleteFramebuffers(1, &l.fbo_carry);
     l = {};
 }
 
@@ -626,6 +658,8 @@ static void ensure_targets(int width, int height) {
     pair_create(&gl.means, GL_RGBA16F, width, height);
     pair_create(&gl.guide, GL_RGBA16F, width, height, GL_RGBA32F);
     pair_create(&gl.result, GL_RGBA16F, width, height);
+    texture_create(&gl.surface, GL_RG32UI, width, height);
+    fbo_create(&gl.fbo_begin, gl.sum.light, gl.sum.visibility, gl.surface);
     if (gl.layers.fbo) layers_free();
 }
 
@@ -641,17 +675,12 @@ static void ensure_layers() {
     texture_create(&l.reference, GL_RGBA32F, gl.width, gl.height);
     texture_create(&l.features,  GL_RGBA32F, gl.width, gl.height);
     texture_create(&l.result,    GL_RGBA16F, gl.width, gl.height);
-    static const GLenum buffers[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
-    glGenFramebuffers(1, &l.fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.light, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, l.reference, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, l.features, 0);
-    glDrawBuffers(3, buffers);
+    fbo_create(&l.fbo, l.light, l.reference, l.features);
+    fbo_create(&l.fbo_carry, gl.means.light, gl.means.visibility, gl.guide.visibility);
     glGenFramebuffers(1, &l.fbo_result);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_result);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.result, 0);
-    glDrawBuffers(1, buffers);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
     gl.key = 0;
 }
 
@@ -664,7 +693,7 @@ static void pair_free(Pair* p) {
 
 void shutdown() {
     if (!gl.vao && !gl.nodes.buf) return;
-    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.layers_mean, gl.layers_fit, gl.layers_apply}) glDeleteProgram(p);
+    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_carry, gl.layers_begin}) glDeleteProgram(p);
     for (auto& volumes : gl.trace) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
     for (Buffer* b : {&gl.nodes, &gl.children, &gl.solids, &gl.normals}) {
         glDeleteTextures(1, &b->tex);
@@ -673,6 +702,8 @@ void shutdown() {
     for (Pair* p : {&gl.sum, &gl.means, &gl.guide, &gl.result}) pair_free(p);
     glDeleteTextures(VOLUMES_MAX, gl.bounds);
     layers_free();
+    glDeleteTextures(1, &gl.surface);
+    glDeleteFramebuffers(1, &gl.fbo_begin);
     glDeleteFramebuffers(1, &gl.fbo);
     glDeleteVertexArrays(1, &gl.vao);
     gl = {};
@@ -719,6 +750,10 @@ static md_float3_t direction_to_world(const md_float4x4_t& view_to_world, md_flo
     return md_float3_normalize(md_float3_from_float4(md_float4x4_mul_float4(view_to_world, md_float4_from_float3(d, 0.0f))));
 }
 
+static int key_samples(const Desc& desc) {
+    return desc.moving ? desc.key_samples : gl.part_samples;
+}
+
 static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float environment, bool layers) {
     const auto& m = desc.view->matrix.curr;
     const md_float4x4_t view_to_world = md_float4x4_inverse(m.view);
@@ -744,9 +779,12 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_linear_colors", desc.shading.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
     p.set("u_bounces", desc.bounces);
     p.set("u_samples", gl.part_samples);
-    p.set("u_first_sample", gl.samples);
+    p.set("u_first_sample", gl.first + gl.samples);
     p.set("u_parts", gl.parts);
     p.set("u_part", gl.part);
+    p.texture("u_carried_light", GL_TEXTURE_2D, gl.means.light);
+    p.set("u_needed", desc.moving ? MD_MAX(desc.needed, 1.0e-3f) : 0.0f);
+    p.set("u_key_samples", key_samples(desc));
     if (scene.translucent) {
         p.texture("u_normals", GL_TEXTURE_BUFFER, gl.normals.tex);
         glUniform1fv(p.at("u_density"), (GLsizei)scene_densities.size(), scene_densities.data());
@@ -788,25 +826,113 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     units_used = MD_MAX(units_used, p.units);
 }
 
+static bool is_perspective(const md_float4x4_t& P) { return P.elem[2][3] != 0.0f; }
+
+// View space from the pixel and the depth: x = ((2 px / w - 1) + P20) / P00 * -z, of an orthographic view (.. - P30) / P00
+static md_float4_t unproject(const md_float4x4_t& P) {
+    const float ox = is_perspective(P) ? P.elem[2][0] : -P.elem[3][0], oy = is_perspective(P) ? P.elem[2][1] : -P.elem[3][1];
+    return md_float4_set(2.0f / ((float)gl.width * P.elem[0][0]), 2.0f / ((float)gl.height * P.elem[1][1]), (ox - 1.0f) / P.elem[0][0], (oy - 1.0f) / P.elem[1][1]);
+}
+
+// A pair of the light and the visibility, and the surfaces they are at
+static void set_input(Program& p, const Desc& desc, const Pair& from) {
+    const md_float4x4_t& P = desc.view->matrix.curr.proj;
+    p.texture("u_light",      GL_TEXTURE_2D, from.light);
+    p.texture("u_visibility", GL_TEXTURE_2D, from.visibility);
+    p.texture("u_depth",      GL_TEXTURE_2D, desc.gbuffer->depth);
+    p.texture("u_normal",     GL_TEXTURE_2D, desc.gbuffer->normal);
+    // z of view space from that of the device: (P32 - d P33) / (d P23 - P22)
+    p.set("u_linearize", md_float4_set(-P.elem[3][3], P.elem[3][2], P.elem[2][3], -P.elem[2][2]));
+    p.set("u_unproject", unproject(P));
+    p.set("u_perspective", is_perspective(P) ? 1.0f : 0.0f);
+}
+
+// ### FROM VIEW TO VIEW ###
+//
+// The light is at the surfaces, whatever they are seen from: what was found of it is looked up where they were on screen in the last
+// view, and the sums of this one begin with it. But the lights turn with the view. How much of what was found is still true then
+// was measured (a protein of spheres, a key light of 10 degrees): turned by 16 degrees, what lights the surfaces from all around
+// and from each other is off by as much as the mean of 400 samples is. The shadow of the key light is off by as much as that of
+// 35 after 2 degrees, and of 3 after 8.
+
+//
+// What is seen through the translucent is at many distances at once, and only one of them can be followed (PASS_LAYERS_CARRY): it is
+// soon off, by the more the longer it is carried, and has the shortest memory but for the key light.
+
+constexpr float CARRY_LIGHT = 15.0f;            // Degrees the lights turn until a third (1 / e) of them is left
+constexpr float CARRY_LAYERS = 3.0f;
+constexpr float CARRY_KEY = 0.07f;              // The same for the key light, in radii of it
+constexpr float CARRY_KEY_RADIUS_MIN = 1.0e-3f;
+
+struct Turned { float light, key, layers; };    // What is left of the samples of each
+
+static Turned turned(const Desc& desc, md_float3_t light_dir) {
+    const float angle = acosf(MD_CLAMP(md_float3_dot(light_dir, gl.last.light_dir), -1.0f, 1.0f));
+    return {
+        .light  = expf(-angle / (float)MD_DEG_TO_RAD(CARRY_LIGHT)),
+        .key    = expf(-angle / (CARRY_KEY * MD_MAX(desc.light_radius, CARRY_KEY_RADIUS_MIN))),
+        .layers = expf(-angle / (float)MD_DEG_TO_RAD(CARRY_LAYERS)),
+    };
+}
+
+static void begin_surfaces(const Desc& desc, md_float3_t light_dir, bool any) {
+    const auto& m = desc.view->matrix.curr;
+    PUSH_GPU_SECTION("Carry")
+    if (any) {
+        const Turned keep = turned(desc, light_dir);
+        Program p(gl.carry);
+        set_input(p, desc, gl.sum);
+        p.texture("u_last_surface", GL_TEXTURE_2D, gl.surface);
+        p.set("u_to_last", md_float4x4_mul(gl.last.view, md_float4x4_inverse(m.view)));
+        p.set("u_last_proj", gl.last.proj_no_jitter);
+        p.set("u_proj", m.proj_no_jitter);
+        p.set("u_last_unproject", unproject(gl.last.proj));
+        p.set("u_most", (float)desc.carry_most);
+        p.set("u_keep", keep.light, keep.key);
+        draw_into(gl.means);
+    }
+    Program p(gl.begin);
+    set_input(p, desc, gl.means);
+    p.set("u_any", any ? 1.0f : 0.0f);
+    draw_into(gl.fbo_begin);
+    POP_GPU_SECTION()
+}
+
+static void begin_layers(const Desc& desc, md_float3_t light_dir, bool any) {
+    const auto& m = desc.view->matrix.curr;
+    PUSH_GPU_SECTION("Carry layers")
+    if (any) {
+        const md_float4x4_t to_last = md_float4x4_mul(gl.last.view, md_float4x4_inverse(m.view));
+        const md_float3_t middle = md_float3_set(0.5f * (scene_layers.min[0] + scene_layers.max[0]), 0.5f * (scene_layers.min[1] + scene_layers.max[1]), 0.5f * (scene_layers.min[2] + scene_layers.max[2]));
+        Program p(gl.layers_carry);
+        p.texture("u_light",     GL_TEXTURE_2D, gl.layers.light);
+        p.texture("u_reference", GL_TEXTURE_2D, gl.layers.reference);
+        p.texture("u_features",  GL_TEXTURE_2D, gl.layers.features);
+        p.set("u_unproject", unproject(m.proj_no_jitter));
+        p.set("u_last_unproject", unproject(gl.last.proj_no_jitter));
+        p.set("u_near", desc.view->clip_planes.near);
+        p.set("u_last_near", gl.last.near);
+        p.set("u_perspective", is_perspective(m.proj) ? 1.0f : 0.0f);
+        p.set("u_proj", m.proj_no_jitter);
+        p.set("u_to_last", to_last);
+        p.set("u_from_last", md_float4x4_inverse(to_last));
+        p.set("u_last_proj", gl.last.proj_no_jitter);
+        p.set("u_middle", md_float4x4_mul_float3(m.view, middle, 1.0f));
+        p.set("u_most", (float)desc.carry_most);
+        p.set("u_keep", turned(desc, light_dir).layers);
+        draw_into(gl.layers.fbo_carry);
+    }
+    Program p(gl.layers_begin);
+    p.texture("u_light",     GL_TEXTURE_2D, gl.means.light);
+    p.texture("u_reference", GL_TEXTURE_2D, gl.means.visibility);
+    p.texture("u_features",  GL_TEXTURE_2D, gl.guide.visibility);
+    p.set("u_any", any ? 1.0f : 0.0f);
+    draw_into(gl.layers.fbo);
+    POP_GPU_SECTION()
+}
+
 // What the samples come to: their means, the noise taken out, and how much of them to use
 static void resolve(const Desc& desc) {
-    const md_float4x4_t& P = desc.view->matrix.curr.proj;
-    const bool perspective = P.elem[2][3] != 0.0f;
-    // View space from the pixel and the depth: x = ((2 px / w - 1) + P20) / P00 * -z, of an orthographic view (.. - P30) / P00
-    const float ox = perspective ? P.elem[2][0] : -P.elem[3][0], oy = perspective ? P.elem[2][1] : -P.elem[3][1];
-    const md_float4_t unproject = md_float4_set(2.0f / ((float)gl.width * P.elem[0][0]), 2.0f / ((float)gl.height * P.elem[1][1]), (ox - 1.0f) / P.elem[0][0], (oy - 1.0f) / P.elem[1][1]);
-    // z of view space from that of the device: (P32 - d P33) / (d P23 - P22)
-    const md_float4_t linearize = md_float4_set(-P.elem[3][3], P.elem[3][2], P.elem[2][3], -P.elem[2][2]);
-
-    auto set_input = [&](Program& p, const Pair& from) {
-        p.texture("u_light",      GL_TEXTURE_2D, from.light);
-        p.texture("u_visibility", GL_TEXTURE_2D, from.visibility);
-        p.texture("u_depth",      GL_TEXTURE_2D, desc.gbuffer->depth);
-        p.texture("u_normal",     GL_TEXTURE_2D, desc.gbuffer->normal);
-        p.set("u_linearize", linearize);
-        p.set("u_unproject", unproject);
-        p.set("u_perspective", perspective ? 1.0f : 0.0f);
-    };
     // Screen space is off by about a tenth, more where things are thin
     constexpr float SCREEN_SPACE_ERROR = 0.12f;
     auto set_resolve = [&](const Program& p, bool on) {
@@ -818,13 +944,13 @@ static void resolve(const Desc& desc) {
 
     {
         Program p(gl.mean);
-        set_input(p, gl.sum);
+        set_input(p, desc, gl.sum);
         p.set("u_even", 0.2f);
         draw_into(gl.means);
     }
     if (!desc.denoise) {
         Program p(gl.resolve);
-        set_input(p, gl.means);
+        set_input(p, desc, gl.means);
         set_resolve(p, true);
         draw_into(gl.result);
         return;
@@ -833,20 +959,25 @@ static void resolve(const Desc& desc) {
     PUSH_GPU_SECTION("Denoise")
     {
         Program p(gl.fit);
-        set_input(p, gl.means);
+        set_input(p, desc, gl.means);
         set_resolve(p, false);
+        // There is none yet, but something has to be bound
+        p.texture("u_guide",          GL_TEXTURE_2D, gl.means.light);
+        p.texture("u_guide_variance", GL_TEXTURE_2D, gl.means.visibility);
         p.set("u_guided", 0);
         p.set("u_radius", 2);
+        p.set("u_sparse", desc.moving ? 1 : 0);
         draw_into(gl.guide);
     }
     {
         Program p(gl.fit);
-        set_input(p, gl.means);
+        set_input(p, desc, gl.means);
         set_resolve(p, true);
         p.texture("u_guide",          GL_TEXTURE_2D, gl.guide.light);
         p.texture("u_guide_variance", GL_TEXTURE_2D, gl.guide.visibility);
         p.set("u_guided", 1);
         p.set("u_radius", 6);
+        p.set("u_sparse", desc.moving ? 1 : 0);
         p.set("u_guard", md_float3_set(3.0f, 3.0f, 2.0f));
         draw_into(gl.result);
     }
@@ -869,9 +1000,10 @@ static void resolve_layers(const Desc& desc) {
         p.texture("u_light",     GL_TEXTURE_2D, gl.means.light);
         p.texture("u_reference", GL_TEXTURE_2D, gl.means.visibility);
         p.texture("u_features",  GL_TEXTURE_2D, gl.layers.features);
-        p.texture("u_guide",     GL_TEXTURE_2D, gl.guide.light);
+        p.texture("u_guide",     GL_TEXTURE_2D, guided ? gl.guide.light : gl.means.light);
         p.set("u_guided", guided ? 1 : 0);
         p.set("u_radius", radius);
+        p.set("u_sparse", desc.moving ? 1 : 0);
         p.set("u_output", output ? 1 : 0);
         // The image has no shadows at all of its own
         constexpr float UNLIT_ERROR = 0.25f;
@@ -890,6 +1022,8 @@ static void resolve_layers(const Desc& desc) {
 void restart() {
     gl.key = 0;
     gl.resolved = 0;
+    gl.first = gl.turn = 0;
+    gl.samples = gl.part = 0;
 }
 
 Light trace(const Desc& desc) {
@@ -910,13 +1044,14 @@ Light trace(const Desc& desc) {
 
     // What the samples are of
     const auto& m = desc.view->matrix.curr;
-    uint64_t key = md_hash64(&m.view, sizeof(m.view), desc.scene_key);
-    key = md_hash64(&m.proj_no_jitter, sizeof(m.proj_no_jitter), key);
-    key = md_hash64(&light, sizeof(light), key);
+    uint64_t key = md_hash64(&light, sizeof(light), desc.scene_key);
     const float lit[4] = {environment, desc.shading.light, desc.light_radius, (float)desc.bounces};
     key = md_hash64(lit, sizeof(lit), key);
     const float look[5] = {(float)desc.shading.mode, (float)desc.shading.colors, desc.shading.ambient, desc.shading.specular, desc.shadows ? 1.0f : 0.0f};
     key = md_hash64(look, sizeof(look), key);
+    const uint64_t lit_key = key;
+    key = md_hash64(&m.view, sizeof(m.view), key);
+    key = md_hash64(&m.proj_no_jitter, sizeof(m.proj_no_jitter), key);
     key = key ? key : 1;
 
     glBindVertexArray(gl.vao);
@@ -926,48 +1061,64 @@ Light trace(const Desc& desc) {
     glDisable(GL_BLEND);
     glColorMask(1, 1, 1, 1);
 
-    if (key != gl.key) {
-        gl.key = key;
+    const bool other = key != gl.key;                                               // than the last frame's
+    const bool carry = other && desc.carry && gl.key && lit_key == gl.lit_key;      // what is seen, but from elsewhere
+    const md_float3_t light_dir = direction_to_world(md_float4x4_inverse(m.view), light.light_dir);
+    if (other) {
+        gl.first += gl.samples + (gl.part > 0 ? gl.part_samples : 0);
         gl.samples = gl.part = gl.resolved_samples = 0;
-        const float zero[4] = {};
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.sum.fbo);
-        glClearBufferfv(GL_COLOR, 0, zero);
-        glClearBufferfv(GL_COLOR, 1, zero);
-        if (layers) {
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.layers.fbo);
-            for (int i = 0; i < 3; ++i) glClearBufferfv(GL_COLOR, i, zero);
-        }
+        gl.lit = false;
+        begin_surfaces(desc, light_dir, carry);
     }
 
-    if (gl.samples < desc.samples_max) {
-        if (gl.part == 0) {
+    const bool trace = desc.moving || gl.samples < desc.samples_max;
+    if (trace) {
+        if (desc.moving) {
+            gl.parts = MD_MAX(desc.parts, 1);
+            gl.part  = gl.turn++ % gl.parts;
+            gl.part_samples = MD_MAX(desc.samples, 1);
+        } else if (gl.part == 0) {
             gl.parts = MD_MAX(desc.parts, 1);
             gl.part_samples = MD_MAX(desc.samples, 1);
         }
         PUSH_GPU_SECTION("Trace")
         add_samples(desc, light, environment, false);
         POP_GPU_SECTION()
-        if (layers) {
+    }
+    if (layers) {
+        if (other) begin_layers(desc, light_dir, carry);
+        if (trace) {
             PUSH_GPU_SECTION("Trace layers")
             add_samples(desc, light, environment, true);
             POP_GPU_SECTION()
         }
-        if (++gl.part == gl.parts) {
-            gl.part = 0;
-            gl.samples += gl.part_samples;
-        }
+    }
+    if (other) {
+        gl.key     = key;
+        gl.lit_key = lit_key;
+        gl.last    = {m.view, m.proj, m.proj_no_jitter, light_dir, desc.view->clip_planes.near};
+    }
+    if (desc.moving) {
+        // Not all have as many of them: not counted, but those of a view that stands still go on from there
+        gl.first += key_samples(desc);
+        gl.part = 0;
+    } else if (trace && ++gl.part == gl.parts) {
+        gl.part = 0;
+        gl.samples += gl.part_samples;
     }
 
-    // Only between the parts are the sums of as many samples everywhere. The result stays until there are a fifth more samples than it is of, or all of them: filtering takes as long as a few
-    // samples, and what so few add to many is not seen
+    // Only between the parts are the sums of as many samples everywhere, but for what was carried over. The result stays until there
+    // are a fifth more samples than it is of, or all of them: filtering takes as long as a few samples, and what so few add to many
+    // is not seen
     const float how[4] = {desc.denoise ? 1.0f : 0.0f, desc.prior ? 1.0f : 0.0f, desc.shadows ? 1.0f : 0.0f, desc.occlusion_power};
     const uint64_t of = md_hash64(how, sizeof(how), key);
-    const bool done = gl.samples >= desc.samples_max;
-    if (gl.part == 0 && (of != gl.resolved || (gl.samples > gl.resolved_samples && (done || gl.samples * 5 >= gl.resolved_samples * 6)))) {
+    const bool done = gl.samples >= desc.samples_max && !desc.moving;
+    if (carry || (gl.part == 0 && (of != gl.resolved || (gl.samples > gl.resolved_samples && (done || gl.samples * 5 >= gl.resolved_samples * 6))))) {
         resolve(desc);
         if (layers) resolve_layers(desc);
         gl.resolved = of;
         gl.resolved_samples = gl.samples;
+        gl.lit = true;
     }
 
     for (int i = units_used - 1; i >= 0; --i) {
@@ -984,9 +1135,9 @@ Light trace(const Desc& desc) {
     POP_GPU_SECTION()
 
     return {
-        .light      = gl.resolved_samples > 0 ? gl.result.light : 0,
-        .visibility = gl.resolved_samples > 0 ? gl.result.visibility : 0,
-        .layers     = gl.resolved_samples > 0 && layers ? gl.layers.result : 0,
+        .light      = gl.lit ? gl.result.light : 0,
+        .visibility = gl.lit ? gl.result.visibility : 0,
+        .layers     = gl.lit && layers ? gl.layers.result : 0,
         .samples    = gl.samples,
         .done       = done,
     };
