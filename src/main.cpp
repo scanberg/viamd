@@ -463,6 +463,8 @@ static struct {
     int   pace_hold = 0;
     float frame_ms[5] = {};             // the last frames
     int   frames = 0;
+    float drawn_ms[5] = {};             // the last in which nothing was traced
+    int   drawn_frames = 0;
     int   fixed_samples = 0;            // measuring (raytrace_measure.inl): so many instead
     int   fixed_parts = 1;
     bool  no_prior = false;
@@ -470,8 +472,9 @@ static struct {
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 // Makes the images asked for, if any (raytrace_measure.inl)
 static void measure_update(ApplicationState* state);
-// The solids of all that is drawn opaque, for ray tracing
-static void capture_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes, md_gl_capture_fn fn, void* user);
+// All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes);
+static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
 static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
 
@@ -2085,7 +2088,8 @@ static void draw_main_menu(ApplicationState* data) {
                 auto& rt = data->visuals.ray_tracing;
                 prop::row("ray tracing", "Trace the light through the whole scene while the view stands still: the shadows, the ambient occlusion and the light the\n"
                                          "surfaces pass on to each other. It starts from what is found on screen and converges over many frames.\n"
-                                         "Not traced: isosurfaces drawn without a mesh, volumes, and what is transparent.");
+                                         "Transparent surfaces and volumes dim the light that passes through them, and are lit by it.\n"
+                                         "Not traced: isosurfaces drawn without a mesh, and volumes beyond the third.");
                 machine_dirty |= ImGui::Checkbox("##ray_tracing", &rt.enabled);
                 if (rt.enabled) {
                     ImGui::SameLine(0.0f, gap);
@@ -7400,7 +7404,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
 static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, {1, 8}, {1, 4}, {1, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {6, 1}, {8, 1}, {12, 1}, {16, 1}};
 
 // As many as there is time for. The time of a frame does not tell how much of it is left, as it is waited out for the display:
-// so more, a step at a time, until the frames are late
+// so more, a step at a time, until the frames are late. Where the drawing alone takes that long it gets half as much again:
+// fewer samples would not make the frames shorter, only more of them
 static void ray_tracing_pace(float ms, float target_ms) {
     auto& rt = ray_tracing;
     constexpr int N = (int)MD_COUNTOF(rt.frame_ms);
@@ -7410,6 +7415,12 @@ static void ray_tracing_pace(float ms, float target_ms) {
     rt.frames = 0;
     std::sort(rt.frame_ms, rt.frame_ms + N);
     const float median = rt.frame_ms[N / 2];    // That of one that did not filter
+    if (rt.drawn_frames >= N) {
+        float drawn[N];
+        memcpy(drawn, rt.drawn_ms, sizeof(drawn));
+        std::sort(drawn, drawn + N);
+        target_ms = MD_MAX(target_ms, 1.5f * MD_MIN(drawn[N / 2], median));
+    }
 
     constexpr int PACE_LAST = (int)MD_COUNTOF(RAY_TRACING_PACES) - 1, HOLD_FRAMES = 90;
     if (median > 1.35f * target_ms) {
@@ -7434,18 +7445,15 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     }
 
     const ViewParam& view = state->view.param;
-    uint64_t scene = opaque_scene_hash(state);
-    for (size_t i = 0; i < md_array_size(meshes.opaque); ++i) {
-        const isomesh::Surface& s = meshes.opaque[i];
-        const uint64_t mesh[2] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0};
-        scene = md_hash64(mesh, sizeof(mesh), scene);
-        scene = md_hash64(&s.index_offset, sizeof(s.index_offset), scene);
-        scene = md_hash64(&s.index_count, sizeof(s.index_count), scene);
-        scene = md_hash64(&s.model, sizeof(s.model), scene);
-        scene = md_hash64(&s.color, sizeof(s.color), scene);
-    }
+    const uint64_t scene = md_hash64_combine(opaque_scene_hash(state), translucent_scene_hash(state, meshes));
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
+
+    // The frame before this one, if it drew the scene (as did the one before, so that no waiting is in it) and traced nothing
+    if (rt.traced.samples == 0 && (state->render.history & 6) == 6) {
+        rt.drawn_ms[rt.drawn_frames % MD_COUNTOF(rt.drawn_ms)] = (float)(state->app.timing.delta_s * 1000.0);
+        rt.drawn_frames += 1;
+    }
 
     constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4;
     rt.scene_still = scene == rt.last_scene ? rt.scene_still + 1 : 0;
@@ -7455,7 +7463,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     if (rt.still < STILL_FRAMES || (scene != rt.scene && rt.scene_still < STILL_FRAMES_SCENE)) return {};
     if (scene != rt.scene) {
         raytrace::scene_begin();
-        capture_opaque(state, meshes, raytrace::scene_add, nullptr);
+        capture_scene(state, meshes);
         raytrace::scene_end();
         rt.scene = scene;
     }
@@ -7508,6 +7516,7 @@ static void render_scene(ApplicationState* state) {
 
     // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance
     const bool radiance_written = draw_representations_transparent(state, iso_meshes);
+    if (radiance_written) raytrace::shade_layers(ray_tracing.traced, state->gbuffer.radiance);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderTransparent, viamd::EventPayloadType_ApplicationState, state);
 
     PUSH_GPU_SECTION("Overlay")
@@ -8250,18 +8259,67 @@ static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfac
     }
 }
 
-static void capture_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes, md_gl_capture_fn fn, void* user) {
+// Whether a representation is drawn as a volume, by direct volume rendering
+static bool drawn_as_volume(const ApplicationState* state, const Representation& rep) {
+    const ElectronicStructureRepresentation& es = rep.electronic_structure;
+    return rep.type == RepresentationType::ElectronicStructure && representation_shown(*state, rep) && rep.type_is_valid &&
+           es.display == ElectronicStructureDisplay::Volume && es.has_box && es.density_vol.tex_id;
+}
+
+static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    uint64_t h = meshes.colors_hash;
+    for (const isomesh::Surface* surfaces : {meshes.opaque, meshes.translucent}) {
+        for (size_t i = 0; i < md_array_size(surfaces); ++i) {
+            const isomesh::Surface& s = surfaces[i];
+            const uint64_t mesh[4] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0, s.index_offset, s.index_count};
+            const float    look[4] = {s.optical_density, s.field_range_beg, s.field_range_end, (float)s.coloring};
+            h = md_hash64(mesh, sizeof(mesh), h);
+            h = md_hash64(look, sizeof(look), h);
+            h = md_hash64(&s.model, sizeof(s.model), h);
+            h = md_hash64(&s.color, sizeof(s.color), h);
+        }
+    }
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        const Representation& rep = state->representation.reps[i];
+        if (!drawn_as_volume(state, rep)) continue;
+        // (its transfer function and its cuts are in opaque_scene_hash)
+        const ElectronicStructureRepresentation& es = rep.electronic_structure;
+        const uint64_t volume[2] = {es.density_vol.tex_id, volume::data_version(es.density_vol.tex_id)};
+        h = md_hash64(volume, sizeof(volume), h);
+        h = md_hash64(&es.box_to_world, sizeof(es.box_to_world), h);
+    }
+    return h;
+}
+
+// Not: the isosurfaces raycast through their volume, and fields drawn on planes
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     // The splines as finely as they are drawn close by
     constexpr float PIXELS_PER_ANGSTROM = 12.0f;
-    md_gl_capture_begin(PIXELS_PER_ANGSTROM, fn, user);
+    md_gl_capture_begin(PIXELS_PER_ANGSTROM, raytrace::scene_add, nullptr);
     draw_representations_opaque(state);         // which adds to the list what it did for the image
     draw_list(state, &state->gfx.world);
     md_gl_capture_end();
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
-        const Representation& rep = state->representation.reps[i];
-        if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) vdw_surface_capture(rep.vdw, fn, user);
+        Representation& rep = state->representation.reps[i];
+        if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) {
+            vdw_surface_capture(rep.vdw, raytrace::scene_add, nullptr);
+        }
+        if (drawn_as_volume(state, rep)) {
+            ElectronicStructureRepresentation& es = rep.electronic_structure;
+            raytrace::Volume volume = {
+                .values    = es.density_vol.tex_id,
+                .transfer  = es_volume_transfer_function(&es),
+                .range_beg = es.volume.tf.range_beg,
+                .range_end = es.volume.tf.range_end,
+                .texture_to_world = es.box_to_world,
+            };
+            static_assert(ES_MAX_PLANES <= MD_COUNTOF(volume.planes));
+            volume.plane_count = es_volume_clip_planes(volume.planes, es);
+            raytrace::scene_add_volume(volume);
+        }
     }
-    isomesh::capture(meshes.opaque, md_array_size(meshes.opaque), fn, user);
+    isomesh::capture(meshes.opaque,      md_array_size(meshes.opaque),      raytrace::scene_add_mesh);
+    isomesh::capture(meshes.translucent, md_array_size(meshes.translucent), raytrace::scene_add_mesh);
 }
 
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same

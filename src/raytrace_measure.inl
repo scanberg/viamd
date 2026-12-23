@@ -3,9 +3,12 @@
 //   VIAMD_RT_MEASURE="outdir;name:key=value,key=value;name2:..."
 //
 // For each name an image (name.png), and what the light was at its pixels (name.light, name.visibility: rgba32f, as
-// md_gl_post_input_t::traced has them) with the size and the matrices in name.view, once it has its samples. Keys:
+// md_gl_post_input_t::traced has them; name.layers: what the image of the translucent is scaled by, less 1) with the
+// size and the matrices in name.view, once it has its samples. Keys:
 //   rt        1: ray traced (default), 0: not
-//   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, denoise, prior (0: none of the screen space light)
+//   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, denoise,
+//             prior (0: none of the screen space light)
+//   shadows, ao   0: without the one or the other
 //   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, turned, the middle moved
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   quick     1: no anti-aliasing or other means over frames, so that it is done with the last sample
@@ -131,6 +134,8 @@ static void measure_update(ApplicationState* state) {
     v.ray_tracing.samples = (int)one.get("n", 256);
     v.ray_tracing.bounces = (int)one.get("bounces", 3);
     v.ray_tracing.denoise = one.get("denoise", 1) != 0.0;
+    v.shadows.enabled = one.get("shadows", 1) != 0.0;
+    v.ssao.enabled = one.get("ao", 1) != 0.0;
     const bool quick = one.get("quick", 0) != 0.0;
     v.anti_aliasing.enabled = !quick;
     v.occlusion_temporal    = !quick;
@@ -191,6 +196,7 @@ static raytrace::Light measure_trace(ApplicationState* state, const IsoMeshSurfa
     if (light.done && light.light && state->render.settle_frames <= 1) {
         measure_save(state, ".light", light.light);
         measure_save(state, ".visibility", light.visibility);
+        if (light.layers) measure_save(state, ".layers", light.layers);
         if (one->get("surface", 0) != 0.0) {
             measure_save(state, ".normal", state->gbuffer.normal);
             measure_save(state, ".depth", state->gbuffer.depth, GL_DEPTH_COMPONENT);

@@ -44,21 +44,37 @@ struct Pair {
     GLuint fbo = 0;
 };
 
+// Of the light of the translucent
+struct Layers {
+    GLuint light = 0;           // The sums (RGBA32F)
+    GLuint reference = 0;
+    GLuint features = 0;        // Of the last frame (RGBA16F)
+    GLuint result = 0;          // What their image is to be scaled by, less 1 (RGBA16F)
+    GLuint fbo = 0;
+    GLuint fbo_result = 0;
+};
+
 static struct {
     bool   failed = false;
     GLuint vao = 0;
-    GLuint trace = 0;
+    GLuint trace[2][VOLUMES_MAX + 1][2] = {};       // With translucent faces, so many volumes, of the layers: made when first used
     GLuint mean = 0;
     GLuint fit = 0;
     GLuint resolve = 0;
+    GLuint layers_mean = 0;
+    GLuint layers_fit = 0;
+    GLuint layers_apply = 0;
+    GLuint fbo = 0;             // Of a target of others
 
-    Buffer nodes, children, solids;
+    Buffer nodes, children, solids, normals;
+    GLuint bounds[VOLUMES_MAX] = {};        // Of the volumes
 
     int    width = 0, height = 0;
     Pair   sum;                 // Of the samples (RGBA32F)
     Pair   means;               // (RGBA16F, as the rest)
     Pair   guide;               // The first RGBA32F, as it has a depth
     Pair   result;
+    Layers layers;
 
     uint64_t key = 0;           // Of what the samples are of
     int    samples = 0;         // Of each pixel
@@ -102,6 +118,7 @@ static constexpr uint32_t LEAF_SIZE = 2;
 static constexpr uint32_t LEAF_SIZE_MAX = 8;            // What the code of a leaf holds
 static constexpr uint32_t THREAD_ITEMS = 20000;         // Half of a node with more is built on another thread
 static constexpr int      THREAD_DEPTH = 4;
+static constexpr int      STACK_SIZE = 48;              // As raytrace.frag
 
 static int leaf_code(uint32_t first, uint32_t count) {
     return ~(int)(first << 3 | (count - 1));
@@ -190,10 +207,52 @@ static int build(std::vector<Node>& nodes, Item* items, uint32_t first, uint32_t
     return (int)self;
 }
 
+// As the shader has it: twice as wide, so that a ray takes half the steps
+struct WideNode {
+    Box box[4];
+    int child[4] = {NOTHING, NOTHING, NOTHING, NOTHING};
+
+    static constexpr int NOTHING = INT32_MAX;
+};
+
+// Appends the node and those below it, each with its children and, for the largest of them, theirs in its place. Returns how
+// deep it is
+static int widen(std::vector<WideNode>& wide, const std::vector<Node>& nodes, int node) {
+    WideNode w;
+    int count = 0;
+    const auto add = [&](int at, const Node& n, int c) {
+        w.box[at]   = n.box[c];
+        w.child[at] = n.child[c];
+    };
+    add(count++, nodes[(size_t)node], 0);
+    add(count++, nodes[(size_t)node], 1);
+    while (count < 4) {
+        int largest = -1;
+        for (int i = 0; i < count; ++i) {
+            if (w.child[i] >= 0 && (largest < 0 || w.box[i].half_area() > w.box[largest].half_area())) largest = i;
+        }
+        if (largest < 0) break;
+        const Node& n = nodes[(size_t)w.child[largest]];
+        add(largest, n, 0);
+        add(count++, n, 1);
+    }
+    const size_t self = wide.size();
+    wide.push_back(w);
+    int depth = 0;
+    for (int i = 0; i < count; ++i) {
+        if (w.child[i] < 0) continue;
+        wide[self].child[i] = (int)wide.size();
+        const int below = widen(wide, nodes, w.child[i]);       // (not within MD_MAX, which would do it twice)
+        depth = MD_MAX(depth, below);
+    }
+    return depth + 1;
+}
+
 // Whether every way through it ends: each node below its parent, each leaf within the solids. A shader in a loop hangs the GPU
-static bool valid(const std::vector<Node>& nodes, size_t solid_count) {
+static bool valid(const std::vector<WideNode>& nodes, size_t solid_count) {
     for (size_t i = 0; i < nodes.size(); ++i) {
         for (int c : nodes[i].child) {
+            if (c == WideNode::NOTHING) continue;
             if (c >= 0) {
                 if ((size_t)c <= i || (size_t)c >= nodes.size()) return false;
             } else {
@@ -206,7 +265,17 @@ static bool valid(const std::vector<Node>& nodes, size_t solid_count) {
 
 // ### THE SCENE ###
 
+// What a triangle has beside its solid where it is of a mesh
+struct Face {
+    uint32_t normals[3];        // Octahedral, two times 16 bits
+    uint32_t code;              // 0: opaque, else the opacity, of 255, and the medium << 8
+};
+
 static std::vector<md_gl_solid_t> scene_solids;
+static std::vector<Face>  scene_faces;          // Of the first so many of the solids
+static std::vector<float> scene_densities;      // Of the media
+static std::vector<Volume> scene_volumes;
+static Box  scene_layers;                       // Around all light passes through
 static SceneInfo scene;
 static md_tick_t scene_time;
 static bool scene_ready = false;
@@ -218,12 +287,194 @@ const SceneInfo& scene_info() {
 void scene_begin() {
     scene_time = md_tick_now();
     scene_solids.clear();
+    scene_faces.clear();
+    scene_densities.assign(1, 0.0f);
+    scene_volumes.clear();
+    scene_layers = {};
     scene = {};
     scene_ready = false;
 }
 
 void scene_add(void*, const md_gl_solid_t* solids, size_t count) {
     scene_solids.insert(scene_solids.end(), solids, solids + count);
+}
+
+static uint32_t encode_octahedral(const float* n) {
+    const float sum = fabsf(n[0]) + fabsf(n[1]) + fabsf(n[2]), inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    float x = n[0] * inv, y = n[1] * inv;
+    if (n[2] < 0.0f) {
+        const float fx = (1.0f - fabsf(y)) * (x >= 0.0f ? 1.0f : -1.0f);
+        y = (1.0f - fabsf(x)) * (y >= 0.0f ? 1.0f : -1.0f);
+        x = fx;
+    }
+    const auto bits = [](float v) { return (uint32_t)MD_CLAMP((v * 0.5f + 0.5f) * 65535.0f + 0.5f, 0.0f, 65535.0f); };
+    return bits(x) | bits(y) << 16;
+}
+
+static constexpr float TRANSLUCENT_CELL = 0.2f;     // Å
+
+// The vertex each is to be taken for: of all in a cell of this size, the one nearest their middle, so that it is on the surface.
+// Triangles with a corner less for it go. What was closed stays so: as often as a ray comes in it goes out
+static std::vector<uint32_t> merge_vertices(const Mesh& mesh, float cell) {
+    struct Cell {
+        uint64_t key = UINT64_MAX;
+        uint32_t count = 0, vertex = 0;
+        float    sum[3] = {}, distance = FLT_MAX;
+    };
+    size_t size = 16;
+    while (size < mesh.vertex_count * 2) size *= 2;
+    std::vector<Cell> cells(size);
+    std::vector<uint32_t> to(mesh.vertex_count);
+    for (size_t v = 0; v < mesh.vertex_count; ++v) {
+        const float* p = mesh.positions + 3 * v;
+        uint64_t key = 0;
+        for (int k = 0; k < 3; ++k) key = key << 21 | ((uint64_t)((int64_t)floorf(p[k] / cell) + (1 << 20)) & 0x1FFFFF);
+        size_t at = (size_t)(key * 0x9E3779B97F4A7C15ull >> 20) & (size - 1);
+        while (cells[at].key != key && cells[at].key != UINT64_MAX) at = (at + 1) & (size - 1);
+        cells[at].key = key;
+        cells[at].count += 1;
+        for (int k = 0; k < 3; ++k) cells[at].sum[k] += p[k];
+        to[v] = (uint32_t)at;
+    }
+    for (size_t v = 0; v < mesh.vertex_count; ++v) {
+        Cell& c = cells[to[v]];
+        float d2 = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            const float d = mesh.positions[3 * v + k] - c.sum[k] / (float)c.count;
+            d2 += d * d;
+        }
+        if (d2 < c.distance) {
+            c.distance = d2;
+            c.vertex   = (uint32_t)v;
+        }
+    }
+    for (uint32_t& t : to) t = cells[t].vertex;
+    return to;
+}
+
+void scene_add_mesh(const Mesh& mesh) {
+    // The media are few, told apart by their density
+    constexpr size_t MEDIA_MAX = 32;
+    uint32_t medium = 0;
+    if (mesh.density > 0.0f) {
+        while (medium < scene_densities.size() && scene_densities[medium] != mesh.density) ++medium;
+        if (medium == scene_densities.size()) {
+            if (medium < MEDIA_MAX) scene_densities.push_back(mesh.density); else --medium;
+        }
+    }
+    // The surfaces of the G-buffer are where the opaque are, and light would be in the way of itself were they moved. The others
+    // are seen as they are here
+    std::vector<uint32_t> to;
+    bool all_opaque = mesh.density <= 0.0f;
+    for (size_t i = 0; i < mesh.triangle_count && all_opaque; ++i) all_opaque = mesh.colors[i] >> 24 == 255;
+    if (!all_opaque) to = merge_vertices(mesh, TRANSLUCENT_CELL);
+
+    scene_solids.reserve(scene_solids.size() + mesh.triangle_count);
+    scene_faces.resize(scene_solids.size());
+    for (size_t i = 0; i < mesh.triangle_count; ++i) {
+        uint32_t v[3] = {mesh.indices[3 * i], mesh.indices[3 * i + 1], mesh.indices[3 * i + 2]};
+        if (!all_opaque) {
+            for (uint32_t& k : v) k = to[k];
+            if (v[0] == v[1] || v[1] == v[2] || v[2] == v[0]) continue;
+        }
+        const uint32_t color = mesh.colors[i], opacity = color >> 24;
+        scene_solids.emplace_back();
+        scene_faces.emplace_back();
+        md_gl_solid_t& solid = scene_solids.back();
+        Face& face = scene_faces.back();
+        solid = {.color0 = color, .color1 = color};
+        float* const corner[3] = {solid.p0, solid.p1, solid.p2};
+        const bool translucent = opacity < 255;
+        // A code of 0 is an opaque one: nor would light notice a face with neither an opacity nor a medium
+        face.code = !translucent ? 0 : opacity == 0 && medium == 0 ? 1 : (opacity | medium << 8);
+        for (int k = 0; k < 3; ++k) {
+            memcpy(corner[k], mesh.positions + 3 * (size_t)v[k], sizeof(float) * 3);
+            face.normals[k] = encode_octahedral(mesh.normals + 3 * (size_t)v[k]);
+            for (int c = 0; c < 3 && translucent; ++c) {
+                scene_layers.min[c] = MD_MIN(scene_layers.min[c], corner[k][c]);
+                scene_layers.max[c] = MD_MAX(scene_layers.max[c], corner[k][c]);
+            }
+        }
+        scene.translucent += translucent;
+    }
+}
+
+static std::vector<float> texture_read(GLenum target, GLuint tex, GLenum format, int channels, int dim[3]) {
+    dim[2] = 1;
+    glBindTexture(target, tex);
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH,  &dim[0]);
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &dim[1]);
+    if (target == GL_TEXTURE_3D) glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH, &dim[2]);
+    std::vector<float> data((size_t)dim[0] * (size_t)dim[1] * (size_t)dim[2] * (size_t)channels);
+    glGetTexImage(target, 0, format, GL_FLOAT, data.data());
+    glBindTexture(target, 0);
+    return data;
+}
+
+// How much of the light is stopped at most in each block of a volume, per length of the volume (raytrace.frag, track)
+static void bounds_create(GLuint* tex, const Volume& volume) {
+    constexpr int   BLOCK = 8;          // As raytrace.frag, and
+    constexpr float SLABS = 150.0f;
+    int dim[3], width[3];
+    const std::vector<float> values   = texture_read(GL_TEXTURE_3D, volume.values, GL_RED, 1, dim);
+    const std::vector<float> transfer = texture_read(GL_TEXTURE_2D, volume.transfer, GL_RGBA, 4, width);
+    const int   blocks[3] = {MD_DIV_UP(dim[0], BLOCK), MD_DIV_UP(dim[1], BLOCK), MD_DIV_UP(dim[2], BLOCK)};
+    const float extent = volume.range_end - volume.range_beg;
+    std::vector<float> bounds((size_t)blocks[0] * (size_t)blocks[1] * (size_t)blocks[2]);
+
+    auto layer = [&](int z) {
+        for (int y = 0; y < blocks[1]; ++y) for (int x = 0; x < blocks[0]; ++x) {
+            // With the voxels beside it, which those in it are blended with
+            const int b[3] = {x, y, z};
+            int from[3], to[3];
+            for (int k = 0; k < 3; ++k) {
+                from[k] = MD_MAX(b[k] * BLOCK - 1, 0);
+                to[k]   = MD_MIN(b[k] * BLOCK + BLOCK, dim[k] - 1);
+            }
+            float least = FLT_MAX, most = -FLT_MAX;
+            for (int k = from[2]; k <= to[2]; ++k) for (int j = from[1]; j <= to[1]; ++j) {
+                const float* row = &values[(size_t)dim[0] * ((size_t)j + (size_t)dim[1] * (size_t)k)];
+                for (int i = from[0]; i <= to[0]; ++i) {
+                    least = MD_MIN(least, row[i]);
+                    most  = MD_MAX(most,  row[i]);
+                }
+            }
+            const auto entry = [&](float v) { return MD_CLAMP(extent != 0.0f ? (v - volume.range_beg) / extent : 0.0f, 0.0f, 1.0f) * (float)width[0] - 0.5f; };
+            const float e0 = entry(least), e1 = entry(most);
+            float opacity = 0.0f;
+            for (int i = MD_MAX((int)floorf(MD_MIN(e0, e1)), 0); i <= MD_MIN((int)floorf(MD_MAX(e0, e1)) + 1, width[0] - 1); ++i) opacity = MD_MAX(opacity, transfer[(size_t)i * 4 + 3]);
+            bounds[(size_t)x + (size_t)blocks[0] * ((size_t)y + (size_t)blocks[1] * (size_t)z)] = -logf(MD_MAX(1.0f - opacity, 1.0e-6f)) * SLABS;
+        }
+    };
+    std::vector<std::future<void>> threads;
+    constexpr int THREADS = 8;
+    for (int i = 0; i < THREADS; ++i) threads.push_back(std::async(std::launch::async, [&, i] { for (int z = i; z < blocks[2]; z += THREADS) layer(z); }));
+    for (auto& t : threads) t.get();
+
+    glDeleteTextures(1, tex);
+    glGenTextures(1, tex);
+    glBindTexture(GL_TEXTURE_3D, *tex);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_R32F, blocks[0], blocks[1], blocks[2], 0, GL_RED, GL_FLOAT, bounds.data());
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_3D, 0);
+}
+
+void scene_add_volume(const Volume& volume) {
+    if (!volume.values || !volume.transfer) return;
+    if (scene_volumes.size() == VOLUMES_MAX) {
+        MD_LOG_DEBUG("Ray tracing: more than %i volumes, the rest is left out", VOLUMES_MAX);
+        return;
+    }
+    bounds_create(&gl.bounds[scene_volumes.size()], volume);
+    scene_volumes.push_back(volume);
+    for (int i = 0; i < 8; ++i) {
+        const md_float4_t p = md_float4x4_mul_float4(volume.texture_to_world, md_float4_set((float)(i & 1), (float)(i >> 1 & 1), (float)(i >> 2), 1.0f));
+        for (int c = 0; c < 3; ++c) {
+            scene_layers.min[c] = MD_MIN(scene_layers.min[c], p.elem[c]);
+            scene_layers.max[c] = MD_MAX(scene_layers.max[c], p.elem[c]);
+        }
+    }
 }
 
 static size_t upload(Buffer* buffer, GLenum format, const void* data, size_t size) {
@@ -246,9 +497,10 @@ void scene_end() {
         scene_solids.push_back({.p0 = {1.0e8f, 1.0e8f, 1.0e8f}, .radius = 1.0f, .p1 = {1.0e8f, 1.0e8f, 1.0e8f}, .p2 = {1.0e8f, 1.0e8f, 1.0e8f}});
     }
     const size_t count = scene_solids.size();
+    scene_faces.resize(count);
     GLint texels_max = 0;
     glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels_max);
-    if (count * 4 > (size_t)texels_max || count >= (1u << 28)) {
+    if (count * 6 > (size_t)texels_max || count >= (1u << 28)) {
         MD_LOG_ERROR("Ray tracing: the scene has more than fits (%zu solids)", count);
         return;
     }
@@ -271,14 +523,21 @@ void scene_end() {
         (s.radius > 0.0f ? scene.spheres : s.radius < 0.0f ? scene.capsules : scene.triangles) += 1;
     }
 
-    std::vector<Node> nodes;
-    nodes.reserve(count);
-    const int root = build(nodes, items.data(), 0, (uint32_t)count, all, 0);
-    if (root < 0) {
-        Node node;
-        node.box[0]   = all;        // The second stays empty: no ray enters it
-        node.child[0] = node.child[1] = root;
-        nodes.push_back(node);
+    std::vector<WideNode> nodes;
+    {
+        std::vector<Node> narrow;
+        narrow.reserve(count);
+        const int root = build(narrow, items.data(), 0, (uint32_t)count, all, 0);
+        if (root >= 0) {
+            nodes.reserve(narrow.size() / 2 + 1);
+            const int depth = widen(nodes, narrow, root);
+            // At most three are put aside at each. Too deep a scene is missing things, and does not break
+            if (depth * 3 > STACK_SIZE) MD_LOG_DEBUG("Ray tracing: %i levels, a stack of %i", depth, STACK_SIZE);
+        } else {
+            nodes.emplace_back();
+            nodes[0].box[0]   = all;
+            nodes[0].child[0] = root;
+        }
     }
     if (!valid(nodes, count)) {
         MD_LOG_ERROR("Ray tracing: the hierarchy is broken");
@@ -286,35 +545,45 @@ void scene_end() {
         return;
     }
 
-    std::vector<float> texels(nodes.size() * 16);
-    std::vector<int>   children(nodes.size() * 2);
+    // The least of the four along each axis, then the most
+    std::vector<float> texels(nodes.size() * 24);
+    std::vector<int>   children(nodes.size() * 4);
     for (size_t i = 0; i < nodes.size(); ++i) {
-        for (int c = 0; c < 2; ++c) {
-            memcpy(&texels[i * 16 + c * 8 + 0], nodes[i].box[c].min, sizeof(float) * 3);
-            memcpy(&texels[i * 16 + c * 8 + 4], nodes[i].box[c].max, sizeof(float) * 3);
-            children[i * 2 + c] = nodes[i].child[c];
+        for (size_t c = 0; c < 4; ++c) {
+            for (size_t k = 0; k < 3; ++k) {
+                texels[i * 24 + k * 8 + c]     = nodes[i].box[c].min[k];
+                texels[i * 24 + k * 8 + c + 4] = nodes[i].box[c].max[k];
+            }
+            children[i * 4 + c] = nodes[i].child[c];
         }
     }
     scene.bytes  = upload(&gl.nodes, GL_RGBA32F, texels.data(), texels.size() * sizeof(float));
-    scene.bytes += upload(&gl.children, GL_RG32I, children.data(), children.size() * sizeof(int));
+    scene.bytes += upload(&gl.children, GL_RGBA32I, children.data(), children.size() * sizeof(int));
 
     // In the order of the leaves. The colors as numbers: their bits as a float may be none, which need not come through
     texels.resize(count * 12);
     for (size_t i = 0; i < count; ++i) {
         const md_gl_solid_t& s = scene_solids[items[i].solid];
+        const uint32_t last = s.radius == 0.0f ? scene_faces[items[i].solid].code : s.color1 & 0xFFFFFF;
         const float t[12] = {s.p0[0], s.p0[1], s.p0[2], s.radius,
                              s.p1[0], s.p1[1], s.p1[2], (float)(s.color0 & 0xFFFFFF),
-                             s.p2[0], s.p2[1], s.p2[2], (float)(s.color1 & 0xFFFFFF)};
+                             s.p2[0], s.p2[1], s.p2[2], (float)last};
         memcpy(&texels[i * 12], t, sizeof(t));
     }
     scene.bytes += upload(&gl.solids, GL_RGBA32F, texels.data(), texels.size() * sizeof(float));
+    if (scene.translucent) {
+        std::vector<Face> faces(count);
+        for (size_t i = 0; i < count; ++i) faces[i] = scene_faces[items[i].solid];
+        scene.bytes += upload(&gl.normals, GL_RGBA32UI, faces.data(), faces.size() * sizeof(Face));
+    }
+    scene.volumes = scene_volumes.size();
 
     scene.build_ms = (float)md_tick_to_milliseconds(md_tick_now() - scene_time);
-    scene_solids.clear();
-    scene_solids.shrink_to_fit();
-    scene_ready = true;
-    MD_LOG_DEBUG("Ray tracing: %zu spheres, %zu capsules, %zu triangles in %zu nodes (%.1f MB), %.1f ms", scene.spheres, scene.capsules, scene.triangles,
-                 nodes.size(), (double)scene.bytes / (1024.0 * 1024.0), scene.build_ms);
+    scene_solids = {};
+    scene_faces  = {};
+    scene_ready  = true;
+    MD_LOG_DEBUG("Ray tracing: %zu spheres, %zu capsules, %zu triangles (%zu translucent), %zu volumes in %zu nodes (%.1f MB), %.1f ms", scene.spheres,
+                 scene.capsules, scene.triangles, scene.translucent, scene.volumes, nodes.size(), (double)scene.bytes / (1024.0 * 1024.0), scene.build_ms);
 }
 
 // ### PROGRAMS AND TARGETS ###
@@ -339,16 +608,33 @@ static GLuint program_create(md_str_t frag, const char* defines, const char* nam
 
 static bool ensure_programs() {
     if (gl.failed) return false;
-    if (gl.trace) return true;
+    if (gl.mean) return true;
     glGenVertexArrays(1, &gl.vao);
-    const md_str_t trace  = {(const char*)raytrace_frag, raytrace_frag_size};
     const md_str_t filter = {(const char*)raytrace_filter_frag, raytrace_filter_frag_size};
-    gl.trace   = program_create(trace, "", "trace");
     gl.mean    = program_create(filter, "#define PASS 0\n", "mean");
     gl.fit     = program_create(filter, "#define PASS 1\n", "fit");
     gl.resolve = program_create(filter, "#define PASS 2\n", "resolve");
-    gl.failed  = !(gl.trace && gl.mean && gl.fit && gl.resolve);
+    gl.layers_mean  = program_create(filter, "#define PASS 3\n", "mean of the layers");
+    gl.layers_fit   = program_create(filter, "#define PASS 4\n", "fit of the layers");
+    gl.layers_apply = program_create(filter, "#define PASS 5\n", "light of the layers");
+    gl.failed  = !(gl.mean && gl.fit && gl.resolve && gl.layers_mean && gl.layers_fit && gl.layers_apply);
     return !gl.failed;
+}
+
+// That for the scene there is, 0 if it failed
+static GLuint trace_program(bool layers) {
+    GLuint& program = gl.trace[scene.translucent > 0][scene.volumes][layers];
+    if (!program && !gl.failed) {
+        char defines[128];
+        snprintf(defines, sizeof(defines), "#define TRANSLUCENT %i\n#define VOLUMES %i\n#define LAYERS %i\n", scene.translucent > 0, (int)scene.volumes, layers);
+        program = program_create({(const char*)raytrace_frag, raytrace_frag_size}, defines, "trace");
+        gl.failed = !program;
+    }
+    return program;
+}
+
+static bool scene_has_layers() {
+    return scene.translucent > 0 || scene.volumes > 0;
 }
 
 static void texture_create(GLuint* tex, GLenum format, int width, int height) {
@@ -374,6 +660,14 @@ static void pair_create(Pair* p, GLenum format, int width, int height, GLenum fo
     glDrawBuffers(2, buffers);
 }
 
+static void layers_free() {
+    Layers& l = gl.layers;
+    for (GLuint* t : {&l.light, &l.reference, &l.features, &l.result}) glDeleteTextures(1, t);
+    glDeleteFramebuffers(1, &l.fbo);
+    glDeleteFramebuffers(1, &l.fbo_result);
+    l = {};
+}
+
 static void ensure_targets(int width, int height) {
     if (gl.width == width && gl.height == height) return;
     gl.width  = width;
@@ -384,6 +678,33 @@ static void ensure_targets(int width, int height) {
     pair_create(&gl.means, GL_RGBA16F, width, height);
     pair_create(&gl.guide, GL_RGBA16F, width, height, GL_RGBA32F);
     pair_create(&gl.result, GL_RGBA16F, width, height);
+    if (gl.layers.fbo) layers_free();
+}
+
+// Of the size of the others, while there are any
+static void ensure_layers() {
+    Layers& l = gl.layers;
+    if (!scene_has_layers()) {
+        if (l.fbo) layers_free();
+        return;
+    }
+    if (l.fbo) return;
+    texture_create(&l.light,     GL_RGBA32F, gl.width, gl.height);
+    texture_create(&l.reference, GL_RGBA32F, gl.width, gl.height);
+    texture_create(&l.features,  GL_RGBA16F, gl.width, gl.height);
+    texture_create(&l.result,    GL_RGBA16F, gl.width, gl.height);
+    static const GLenum buffers[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+    glGenFramebuffers(1, &l.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.light, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, l.reference, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, l.features, 0);
+    glDrawBuffers(3, buffers);
+    glGenFramebuffers(1, &l.fbo_result);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_result);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.result, 0);
+    glDrawBuffers(1, buffers);
+    gl.key = 0;
 }
 
 static void pair_free(Pair* p) {
@@ -395,12 +716,16 @@ static void pair_free(Pair* p) {
 
 void shutdown() {
     if (!gl.vao && !gl.nodes.buf) return;
-    for (GLuint p : {gl.trace, gl.mean, gl.fit, gl.resolve}) glDeleteProgram(p);
-    for (Buffer* b : {&gl.nodes, &gl.children, &gl.solids}) {
+    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.layers_mean, gl.layers_fit, gl.layers_apply}) glDeleteProgram(p);
+    for (auto& volumes : gl.trace) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
+    for (Buffer* b : {&gl.nodes, &gl.children, &gl.solids, &gl.normals}) {
         glDeleteTextures(1, &b->tex);
         glDeleteBuffers(1, &b->buf);
     }
     for (Pair* p : {&gl.sum, &gl.means, &gl.guide, &gl.result}) pair_free(p);
+    glDeleteTextures(VOLUMES_MAX, gl.bounds);
+    layers_free();
+    glDeleteFramebuffers(1, &gl.fbo);
     glDeleteVertexArrays(1, &gl.vao);
     gl = {};
     scene_ready = false;
@@ -429,20 +754,30 @@ struct Program {
     }
 };
 
-static void draw_into(const Pair& target) {
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+static void draw_into(GLuint fbo) {
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
+
+static void draw_into(const Pair& target) {
+    draw_into(target.fbo);
+}
+
+constexpr float LAYERS_ROUGHNESS = 0.3f;
+constexpr float LAYERS_F0 = 0.04f;
+static int units_used = 6;              // Of the textures
 
 static md_float3_t direction_to_world(const md_float4x4_t& view_to_world, md_float3_t d) {
     return md_float3_normalize(md_float3_from_float4(md_float4x4_mul_float4(view_to_world, md_float4_from_float3(d, 0.0f))));
 }
 
-static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float environment) {
+static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float environment, bool layers) {
     const auto& m = desc.view->matrix.curr;
     const md_float4x4_t view_to_world = md_float4x4_inverse(m.view);
 
-    Program p(gl.trace);
+    const GLuint program = trace_program(layers);
+    if (!program) return;
+    Program p(program);
     p.texture("u_depth",    GL_TEXTURE_2D, desc.gbuffer->depth);
     p.texture("u_normal",   GL_TEXTURE_2D, desc.gbuffer->normal);
     p.texture("u_nodes",    GL_TEXTURE_BUFFER, gl.nodes.tex);
@@ -464,12 +799,46 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_first_sample", gl.samples);
     p.set("u_parts", gl.parts);
     p.set("u_part", gl.part);
+    if (scene.translucent) {
+        p.texture("u_normals", GL_TEXTURE_BUFFER, gl.normals.tex);
+        glUniform1fv(p.at("u_density"), (GLsizei)scene_densities.size(), scene_densities.data());
+    }
+    for (size_t i = 0; i < scene_volumes.size(); ++i) {
+        const Volume& v = scene_volumes[i];
+        const auto at = [](const char* name, size_t k) {
+            static char text[64];
+            snprintf(text, sizeof(text), "%s[%zu]", name, k);
+            return (const char*)text;
+        };
+        p.texture(at("u_volume", i),   GL_TEXTURE_3D, v.values);
+        p.texture(at("u_transfer", i), GL_TEXTURE_2D, v.transfer);
+        p.texture(at("u_bounds", i),   GL_TEXTURE_3D, gl.bounds[i]);
+        p.set(at("u_world_to_volume", i), md_float4x4_inverse(v.texture_to_world));
+        const float extent = v.range_end - v.range_beg;
+        p.set(at("u_transfer_range", i), v.range_beg, extent != 0.0f ? 1.0f / extent : 0.0f);
+        p.set(at("u_volume_plane_count", i), v.plane_count);
+        for (int k = 0; k < v.plane_count; ++k) p.set(at("u_volume_planes", i * 8 + (size_t)k), v.planes[k]);
+    }
+    if (layers) {
+        // As what they are drawn with (isosurface_desc, draw_iso_meshes_transparent in main.cpp)
+        p.set("u_roughness", LAYERS_ROUGHNESS);
+        p.set("u_F0", LAYERS_F0);
+        p.set("u_basic", desc.shading.mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
+        p.set("u_basic_ambient",  MD_CLAMP(desc.shading.ambient, 0.0f, 1.0f));
+        p.set("u_basic_specular", MD_MAX(desc.shading.specular, 0.0f));
+        p.set("u_light_strength", MD_MAX(desc.shading.light, 0.0f));
+        p.set("u_shadows", desc.shadows ? 1.0f : 0.0f);
+        p.set("u_layers_min", md_float3_set(scene_layers.min[0], scene_layers.min[1], scene_layers.min[2]));
+        p.set("u_layers_max", md_float3_set(scene_layers.max[0], scene_layers.max[1], scene_layers.max[2]));
+    }
 
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFunc(GL_ONE, GL_ONE);
-    draw_into(gl.sum);
+    if (layers) glDisablei(GL_BLEND, 2);
+    draw_into(layers ? gl.layers.fbo : gl.sum.fbo);
     glDisable(GL_BLEND);
+    units_used = MD_MAX(units_used, p.units);
 }
 
 // What the samples come to: their means, the noise taken out, and how much of them to use
@@ -537,6 +906,40 @@ static void resolve(const Desc& desc) {
     POP_GPU_SECTION()
 }
 
+// What the image of the translucent is to be scaled by, from the samples of them. The means and the guide are done with by then
+static void resolve_layers(const Desc& desc) {
+    PUSH_GPU_SECTION("Layers")
+    {
+        Program p(gl.layers_mean);
+        p.texture("u_light",     GL_TEXTURE_2D, gl.layers.light);
+        p.texture("u_reference", GL_TEXTURE_2D, gl.layers.reference);
+        p.texture("u_features",  GL_TEXTURE_2D, gl.layers.features);
+        p.set("u_even", 0.2f);
+        draw_into(gl.means);
+    }
+    auto fit = [&](GLuint fbo, bool guided, int radius, bool output) {
+        Program p(gl.layers_fit);
+        p.texture("u_light",     GL_TEXTURE_2D, gl.means.light);
+        p.texture("u_reference", GL_TEXTURE_2D, gl.means.visibility);
+        p.texture("u_features",  GL_TEXTURE_2D, gl.layers.features);
+        p.texture("u_guide",     GL_TEXTURE_2D, gl.guide.light);
+        p.set("u_guided", guided ? 1 : 0);
+        p.set("u_radius", radius);
+        p.set("u_output", output ? 1 : 0);
+        // The image has no shadows at all of its own
+        constexpr float UNLIT_ERROR = 0.25f;
+        p.set("u_expected", desc.prior ? UNLIT_ERROR * UNLIT_ERROR : 0.0f);
+        draw_into(fbo);
+    };
+    if (desc.denoise) {
+        fit(gl.guide.fbo, false, 2, false);
+        fit(gl.layers.fbo_result, true, 6, true);
+    } else {
+        fit(gl.layers.fbo_result, false, 0, true);
+    }
+    POP_GPU_SECTION()
+}
+
 void restart() {
     gl.key = 0;
     gl.resolved = 0;
@@ -552,6 +955,8 @@ Light trace(const Desc& desc) {
     glGetIntegerv(GL_VIEWPORT, viewport);
     PUSH_GPU_SECTION("Ray tracing")
     ensure_targets(width, height);
+    ensure_layers();
+    const bool layers = scene_has_layers();
 
     const md_gl_lighting_t light = md_gl_lighting(desc.shading.mode);
     const float environment = MD_MAX(desc.shading.environment, 0.0f);
@@ -563,6 +968,8 @@ Light trace(const Desc& desc) {
     key = md_hash64(&light, sizeof(light), key);
     const float lit[4] = {environment, desc.shading.light, desc.light_radius, (float)desc.bounces};
     key = md_hash64(lit, sizeof(lit), key);
+    const float look[5] = {(float)desc.shading.mode, (float)desc.shading.colors, desc.shading.ambient, desc.shading.specular, desc.shadows ? 1.0f : 0.0f};
+    key = md_hash64(look, sizeof(look), key);
     key = key ? key : 1;
 
     glBindVertexArray(gl.vao);
@@ -579,6 +986,10 @@ Light trace(const Desc& desc) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.sum.fbo);
         glClearBufferfv(GL_COLOR, 0, zero);
         glClearBufferfv(GL_COLOR, 1, zero);
+        if (layers) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.layers.fbo);
+            for (int i = 0; i < 3; ++i) glClearBufferfv(GL_COLOR, i, zero);
+        }
     }
 
     if (gl.samples < desc.samples_max) {
@@ -587,8 +998,13 @@ Light trace(const Desc& desc) {
             gl.part_samples = MD_MAX(desc.samples, 1);
         }
         PUSH_GPU_SECTION("Trace")
-        add_samples(desc, light, environment);
+        add_samples(desc, light, environment, false);
         POP_GPU_SECTION()
+        if (layers) {
+            PUSH_GPU_SECTION("Trace layers")
+            add_samples(desc, light, environment, true);
+            POP_GPU_SECTION()
+        }
         if (++gl.part == gl.parts) {
             gl.part = 0;
             gl.samples += gl.part_samples;
@@ -602,13 +1018,15 @@ Light trace(const Desc& desc) {
     const bool done = gl.samples >= desc.samples_max;
     if (gl.part == 0 && (of != gl.resolved || (gl.samples > gl.resolved_samples && (done || gl.samples * 5 >= gl.resolved_samples * 6)))) {
         resolve(desc);
+        if (layers) resolve_layers(desc);
         gl.resolved = of;
         gl.resolved_samples = gl.samples;
     }
 
-    for (int i = 5; i >= 0; --i) {
+    for (int i = units_used - 1; i >= 0; --i) {
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(GL_TEXTURE_2D, 0);
+        glBindTexture(GL_TEXTURE_3D, 0);
         glBindTexture(GL_TEXTURE_BUFFER, 0);
     }
     glUseProgram(0);
@@ -621,9 +1039,44 @@ Light trace(const Desc& desc) {
     return {
         .light      = gl.resolved_samples > 0 ? gl.result.light : 0,
         .visibility = gl.resolved_samples > 0 ? gl.result.visibility : 0,
+        .layers     = gl.resolved_samples > 0 && layers ? gl.layers.result : 0,
         .samples    = gl.samples,
         .done       = done,
     };
+}
+
+void shade_layers(const Light& light, uint32_t radiance) {
+    if (!light.layers || !radiance) return;
+    GLint fbo = 0, viewport[4] = {};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    PUSH_GPU_SECTION("Light layers")
+    if (!gl.fbo) glGenFramebuffers(1, &gl.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, radiance, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glBindVertexArray(gl.vao);
+    glViewport(0, 0, gl.width, gl.height);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    // What is there and as much of it as the texture says, which may be less than nothing. The coverage stays
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE);
+    {
+        Program p(gl.layers_apply);
+        p.texture("u_light", GL_TEXTURE_2D, light.layers);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fbo);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    POP_GPU_SECTION()
 }
 
 }  // namespace raytrace

@@ -39,6 +39,7 @@
 
 struct ViewParam;
 struct md_gl_gbuffer_t;
+namespace raytrace { struct Mesh; }
 
 namespace isomesh {
 
@@ -177,8 +178,8 @@ bool render(Target* target, const RenderDesc& desc, bool* converged = nullptr);
 // it or behind it as their depth has it. Before render, whose surfaces are over what the G-buffer holds.
 void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer);
 
-// Their triangles in the world, for ray tracing (md_gl_capture_begin): flat, as fine as the mesh is, each surface in its color
-// whatever it is coloured by. Read back from the GPU: not for every frame
-void capture(const Surface* surfaces, size_t num_surfaces, md_gl_capture_fn fn, void* user);
+// The triangles of the surfaces in world space, the opaque and the translucent, each with the color at its middle and what it
+// encloses, for ray tracing (raytrace::scene_add_mesh). Read back from the GPU
+void capture(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh));
 
 }  // namespace isomesh

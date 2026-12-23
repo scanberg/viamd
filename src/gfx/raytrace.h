@@ -18,6 +18,10 @@ struct ViewParam;
 // It goes on from frame to frame: samples are added to those there are for as long as nothing changes. What it gives comes with
 // how much of it to use, by how certain it is, so that the light found in screen space is where it starts from
 // (md_gl_post_input_t::traced), and its noise is filtered until there is none (raytrace_filter.frag).
+//
+// What light passes through (translucent surfaces and what they enclose, volumes through a transfer function) takes part as all
+// else does. It is not in the G-buffer but drawn over it, into its radiance, and what it is lit by is put there once it has been
+// drawn (shade_layers): the image of it is scaled by its light as traced over that with nothing in the way.
 
 namespace raytrace {
 
@@ -34,10 +38,36 @@ struct Settings {
 // The solids of all that is drawn (md_gl_capture_begin), given again whenever any of it changes. The end builds the hierarchy
 void scene_begin();
 void scene_add(void* unused, const md_gl_solid_t* solids, size_t count);    // md_gl_capture_fn
+// Triangles in world space, counter-clockwise seen from outside
+struct Mesh {
+    const float*    positions = nullptr;    // xyz
+    const float*    normals   = nullptr;    // xyz, of length 1
+    const uint32_t* indices   = nullptr;
+    const uint32_t* colors    = nullptr;    // Of each triangle, alpha: its opacity. Less than all: light passes
+    size_t vertex_count   = 0;
+    size_t triangle_count = 0;
+    float  density = 0.0f;                  // Of what they enclose: how much of the light is stopped per Å, by the color of the triangles
+};
+void scene_add_mesh(const Mesh& mesh);
+
+// A volume seen through a transfer function (volume::render_dvr): a medium that stops light by its opacity, and scatters it in all
+// directions by its color. Its textures are read whenever something is traced, and here
+struct Volume {
+    uint32_t values   = 0;                  // 3D
+    uint32_t transfer = 0;                  // 2D, N x 1: a color and an opacity
+    float    range_beg = 0.0f, range_end = 1.0f;
+    md_float4x4_t texture_to_world = {};
+    md_float4_t planes[8] = {};             // Texture space: what is behind any is cut off
+    int      plane_count = 0;
+};
+constexpr int VOLUMES_MAX = 3;              // More are left out
+void scene_add_volume(const Volume& volume);
 void scene_end();
 
 struct SceneInfo {
     size_t spheres = 0, capsules = 0, triangles = 0;
+    size_t translucent = 0;     // Of the triangles
+    size_t volumes = 0;
     size_t bytes = 0;           // On the GPU
     float  build_ms = 0;        // From the begin to the end
 };
@@ -64,12 +94,16 @@ struct Desc {
 struct Light {
     uint32_t light = 0;             // md_gl_post_input_t::traced
     uint32_t visibility = 0;
+    uint32_t layers = 0;            // For shade_layers, 0 without any
     int      samples = 0;           // Per pixel so far, in all parts of the image
     bool     done = false;
 };
 
 // Adds samples for the surfaces of the G-buffer. There is no light until all parts of the image have some. Leaves the framebuffer and the viewport as they were
 Light trace(const Desc& desc);
+
+// Lights what was drawn of the translucent into the radiance of the G-buffer
+void shade_layers(const Light& light, uint32_t radiance);
 
 // Forgets the samples there are
 void restart();

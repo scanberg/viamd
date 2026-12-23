@@ -18,9 +18,12 @@
 #include <float.h>
 #include <string.h>
 
+#include <vector>
+
 #include <shaders.inl>
 
 #include <gfx/profiler.h>
+#include <gfx/raytrace.h>
 
 namespace isomesh {
 
@@ -695,40 +698,128 @@ static bool drawable(const Surface& s) {
     return s.mesh && s.mesh->vao && s.index_count > 0 && s.index_offset + s.index_count <= s.mesh->index_count;
 }
 
-void capture(const Surface* surfaces, size_t num_surfaces, md_gl_capture_fn fn, void* user) {
-    md_allocator_i* alloc = md_get_heap_allocator();
+// A texture of colors or of values, read back
+struct Texels {
+    std::vector<float> data;
+    int dim[3] = {1, 1, 1};
+    int channels = 0;
+
+    void read(GLenum target, GLuint tex, int channel_count) {
+        channels = channel_count;
+        glBindTexture(target, tex);
+        glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH,  &dim[0]);
+        glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &dim[1]);
+        if (target == GL_TEXTURE_3D) glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH, &dim[2]);
+        data.resize((size_t)dim[0] * (size_t)dim[1] * (size_t)dim[2] * (size_t)channels);
+        glGetTexImage(target, 0, channels == 1 ? GL_RED : GL_RGBA, GL_FLOAT, data.data());
+        glBindTexture(target, 0);
+    }
+
+    // Linear between the texels, that of the edge past it
+    md_float4_t sample(float x, float y, float z) const {
+        const float p[3] = {x, y, z};
+        int   lo[3], hi[3];
+        float f[3];
+        for (int k = 0; k < 3; ++k) {
+            const float t = MD_CLAMP(p[k] * (float)dim[k] - 0.5f, 0.0f, (float)(dim[k] - 1));
+            lo[k] = (int)t;
+            hi[k] = MD_MIN(lo[k] + 1, dim[k] - 1);
+            f[k]  = t - (float)lo[k];
+        }
+        md_float4_t sum = {};
+        for (int i = 0; i < 8; ++i) {
+            const size_t at = (size_t)((i & 1) ? hi[0] : lo[0]) + (size_t)dim[0] * ((size_t)((i & 2) ? hi[1] : lo[1]) + (size_t)dim[1] * (size_t)((i & 4) ? hi[2] : lo[2]));
+            const float w = ((i & 1) ? f[0] : 1.0f - f[0]) * ((i & 2) ? f[1] : 1.0f - f[1]) * ((i & 4) ? f[2] : 1.0f - f[2]);
+            for (int c = 0; c < channels; ++c) sum.elem[c] += w * data[at * (size_t)channels + (size_t)c];
+        }
+        return sum;
+    }
+};
+
+void capture(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh)) {
+    std::vector<float>    vertices, values, positions, normals;
+    std::vector<uint32_t> indices, colors;
+    // The surfaces of a representation share what they are colored by
+    Texels volume, colormap;
+    GLuint volume_of = 0, colormap_of = 0;
+
     for (size_t i = 0; i < num_surfaces; ++i) {
         const Surface& s = surfaces[i];
         if (!drawable(s)) continue;
-        md_array(float)    vertices  = 0;
-        md_array(uint32_t) indices   = 0;
-        md_array(md_gl_solid_t) solids = 0;
-        md_array_resize(vertices, (size_t)s.mesh->vertex_count * 6, alloc);
-        md_array_resize(indices,  s.index_count, alloc);
-        md_array_resize(solids,   s.index_count / 3, alloc);
+        const size_t vertex_count = s.mesh->vertex_count, triangle_count = s.index_count / 3;
+        vertices.resize(vertex_count * 6);
+        indices.resize(triangle_count * 3);
         glBindBuffer(GL_COPY_READ_BUFFER, s.mesh->vbo);
-        glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)md_array_bytes(vertices), vertices);
+        glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)(vertices.size() * sizeof(float)), vertices.data());
         glBindBuffer(GL_COPY_READ_BUFFER, s.mesh->ibo);
-        glGetBufferSubData(GL_COPY_READ_BUFFER, (GLintptr)(sizeof(uint32_t) * s.index_offset), (GLsizeiptr)md_array_bytes(indices), indices);
-        glBindBuffer(GL_COPY_READ_BUFFER, 0);
+        glGetBufferSubData(GL_COPY_READ_BUFFER, (GLintptr)(sizeof(uint32_t) * s.index_offset), (GLsizeiptr)(indices.size() * sizeof(uint32_t)), indices.data());
 
-        const uint32_t color = convert_color(s.color);
-        for (size_t t = 0; t < md_array_size(solids); ++t) {
-            md_gl_solid_t& out = solids[t];
-            out = {.color0 = color, .color1 = color};
-            float* const corner[3] = {out.p0, out.p1, out.p2};
-            for (int k = 0; k < 3; ++k) {
-                const float* v = vertices + 6 * (size_t)indices[3 * t + k];
-                const md_float4_t p = md_float4x4_mul_float4(s.model, md_float4_set(v[0], v[1], v[2], 1.0f));
-                corner[k][0] = p.x;
-                corner[k][1] = p.y;
-                corner[k][2] = p.z;
+        const bool by_volume = s.coloring == Coloring_ColorVolume && s.color_volume;
+        const bool by_vertex = s.coloring == Coloring_VertexField && s.mesh->vbo_value && s.field_colormap;
+        if (by_volume && volume_of != s.color_volume) {
+            volume.read(GL_TEXTURE_3D, s.color_volume, 4);
+            volume_of = s.color_volume;
+        }
+        if (by_vertex) {
+            // A value and its gradient to each
+            values.resize(vertex_count * 4);
+            glBindBuffer(GL_COPY_READ_BUFFER, s.mesh->vbo_value);
+            glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)(values.size() * sizeof(float)), values.data());
+            if (colormap_of != s.field_colormap) {
+                colormap.read(GL_TEXTURE_2D, s.field_colormap, 4);
+                colormap_of = s.field_colormap;
             }
         }
-        fn(user, solids, md_array_size(solids));
-        md_array_free(vertices, alloc);
-        md_array_free(indices, alloc);
-        md_array_free(solids, alloc);
+        glBindBuffer(GL_COPY_READ_BUFFER, 0);
+
+        positions.resize(vertex_count * 3);
+        normals.resize(vertex_count * 3);
+        const md_float4x4_t normal_to_world = md_float4x4_transpose(md_float4x4_inverse(s.model));
+        for (size_t v = 0; v < vertex_count; ++v) {
+            const float* in = &vertices[v * 6];
+            const md_float4_t p = md_float4x4_mul_float4(s.model, md_float4_set(in[0], in[1], in[2], 1.0f));
+            const md_float3_t n = md_float3_normalize(md_float3_from_float4(md_float4x4_mul_float4(normal_to_world, md_float4_set(in[3], in[4], in[5], 0.0f))));
+            memcpy(&positions[v * 3], p.elem, sizeof(float) * 3);
+            memcpy(&normals[v * 3],   n.elem, sizeof(float) * 3);
+        }
+
+        const bool  opaque = s.color.w >= 0.999f;
+        const float extent = s.field_range_end - s.field_range_beg;
+        colors.assign(triangle_count, convert_color(s.color));
+        if (by_volume || by_vertex) {
+            size_t kept = 0;
+            for (size_t t = 0; t < triangle_count; ++t) {
+                const uint32_t* v = &indices[t * 3];
+                md_float4_t c;
+                if (by_volume) {
+                    const float* p[3] = {&positions[v[0] * 3], &positions[v[1] * 3], &positions[v[2] * 3]};
+                    const md_float4_t q = md_float4x4_mul_float4(s.world_to_volume, md_float4_set((p[0][0] + p[1][0] + p[2][0]) / 3.0f, (p[0][1] + p[1][1] + p[2][1]) / 3.0f,
+                                                                                                 (p[0][2] + p[1][2] + p[2][2]) / 3.0f, 1.0f));
+                    c = volume.sample(q.x, q.y, q.z);
+                    if (opaque) {
+                        if (c.w < 0.5f) continue;       // Cut out (isomesh.frag)
+                        c.w = 1.0f;
+                    }
+                } else {
+                    const float f = (values[v[0] * 4] + values[v[1] * 4] + values[v[2] * 4]) / 3.0f;
+                    c = colormap.sample(extent != 0.0f ? MD_CLAMP((f - s.field_range_beg) / extent, 0.0f, 1.0f) : 0.0f, 0.5f, 0.5f);
+                    c.w = 1.0f;
+                }
+                colors[kept] = convert_color(md_float4_set(c.x * s.color.x, c.y * s.color.y, c.z * s.color.z, c.w * s.color.w));
+                memmove(&indices[kept * 3], v, sizeof(uint32_t) * 3);
+                kept += 1;
+            }
+            colors.resize(kept);
+        }
+        fn({
+            .positions = positions.data(),
+            .normals   = normals.data(),
+            .indices   = indices.data(),
+            .colors    = colors.data(),
+            .vertex_count   = vertex_count,
+            .triangle_count = colors.size(),
+            .density = opaque ? 0.0f : MD_MAX(s.optical_density, 0.0f) * OPTICAL_SCALE,
+        });
     }
 }
 

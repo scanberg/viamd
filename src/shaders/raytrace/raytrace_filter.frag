@@ -14,12 +14,22 @@
 //   PASS_RESOLVE   How much of it takes the place of what screen space gave: the more, the less uncertain it is. Within the wide
 //                  fit, or alone where nothing is filtered.
 //
+//   PASS_LAYERS_*  The same for the translucent, which have no one surface in a pixel: their light as traced and as it is with
+//                  nothing in the way are filtered alike, and it is the one over the other their image is scaled by. That
+//                  changes less from layer to layer than either. What tells pixels apart are the means of the layers' normals
+//                  and distances, and what they hide (raytrace.frag, out_features).
+//
 // As the samples add up the uncertainty goes to zero, and with it both what is taken from other pixels and what is left of screen
 // space: it converges to the traced light itself.
 
 #define PASS_MEAN    0
 #define PASS_FIT     1
 #define PASS_RESOLVE 2
+#define PASS_LAYERS_MEAN  3
+#define PASS_LAYERS_FIT   4
+#define PASS_LAYERS_APPLY 5
+
+#if PASS < PASS_LAYERS_MEAN
 
 // Of either: the light (RGB), the variance of its luminance, negative without a sample; the visibility of the surroundings, that
 // of the key light, the variance of each. After PASS_RESOLVE md_gl_post_input_t::traced
@@ -246,4 +256,164 @@ void main() {
     write(texelFetch(u_light, pixel, 0), texelFetch(u_visibility, pixel, 0), 0.0);
 }
 
+#endif
+
+#else
+
+uniform sampler2D u_light;
+uniform sampler2D u_reference;
+uniform sampler2D u_features;
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+// How alike two pixels are in what is seen there
+float same_layers(vec4 a, vec4 b, float sharpness) {
+    vec2  n = a.xy - b.xy;
+    float z = (a.z - b.z) / (0.02 * max(a.z, 1.0e-3)), c = a.w - b.w;
+    return exp(-sharpness * (4.0 * dot(n, n) + z * z + 8.0 * c * c));
+}
+
+const float DARK = 1.0e-4;          // Of the radiance, against none
+
+#if PASS == PASS_LAYERS_MEAN
+
+// The mean as traced, and the variance of the luminance of the one over the other, negative without a sample; the mean with
+// nothing in the way
+layout(location = 0) out vec4 out_light;
+layout(location = 1) out vec4 out_reference;
+
+uniform float u_even;
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    vec4  light = texelFetch(u_light, pixel, 0), reference = texelFetch(u_reference, pixel, 0);
+    float n = light.w;
+    out_light = vec4(0.0, 0.0, 0.0, -1.0);
+    out_reference = vec4(0.0);
+    if (n == 0.0) return;
+
+    // That of what is added for what is in the way: of its own samples and those around
+    vec4  here = texelFetch(u_features, pixel, 0);
+    vec4  around = vec4(0.0);       // Of the difference, of its square, of the reference, how many
+    ivec2 last = textureSize(u_light, 0) - 1;
+    for (int y = -2; y <= 2; ++y) for (int x = -2; x <= 2; ++x) {
+        ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), last);
+        vec4  l = texelFetch(u_light, q, 0);
+        if (l.w == 0.0) continue;
+        vec4  r = texelFetch(u_reference, q, 0);
+        float w = same_layers(here, texelFetch(u_features, q, 0), 4.0);
+        float plain = luminance(r.rgb);
+        around += w * vec4(luminance(l.rgb) - plain, r.w, plain, l.w);
+    }
+    const float PRIOR = 4.0;
+    float difference = luminance(light.rgb - reference.rgb) / n;
+    float own  = max(reference.w / n - difference * difference, 0.0);
+    around    /= max(around.w, 1.0e-6);
+    float near = max(around.y - around.x * around.x, 0.0);
+    float mean = max(around.z, DARK);
+    float variance = (own * n + near * PRIOR) / (n + PRIOR) / (n * pow(n, u_even)) / (mean * mean);
+    out_light     = vec4(light.rgb / n, min(variance, 100.0));      // What a half float holds
+    out_reference = vec4(reference.rgb / n, 0.0);
+}
+
+#elif PASS == PASS_LAYERS_FIT
+
+// u_output 0, for a guide: the luminance of the one over the other and its variance. 1: the one over the other less 1, by how
+// much of it to use
+layout(location = 0) out vec4 out_ratio;
+
+uniform sampler2D u_guide;
+uniform int   u_guided;
+uniform int   u_radius;             // 0: the pixel alone
+uniform int   u_output;
+uniform float u_expected;           // How far off the image is without, squared. 0: none of it is kept
+
+void write(vec3 light, vec3 reference, float variance) {
+    if (u_output == 0) {
+        out_ratio = vec4(luminance(light) / max(luminance(reference), DARK), variance, 0.0, 0.0);
+    } else {
+        float share = u_expected > 0.0 ? u_expected / (u_expected + variance) : 1.0;
+        // A channel with nothing in it has nothing to be scaled either
+        vec3  ratio = max(light, 0.0) / max(reference, vec3(DARK));
+        out_ratio = vec4((min(ratio, 8.0) - 1.0) * share * smoothstep(vec3(0.0), vec3(4.0 * DARK), reference), 0.0);
+    }
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    vec4  light = texelFetch(u_light, pixel, 0), reference = texelFetch(u_reference, pixel, 0);
+    ivec2 last = textureSize(u_light, 0) - 1;
+    if (light.w < 0.0) {
+        // Nothing was met, but something may be drawn: the edge of a surface, which is coarser for the rays. As beside it then
+        vec4 sum = vec4(0.0, 0.0, 0.0, -1.0);
+        for (int y = -2; y <= 2 && u_output != 0; ++y) for (int x = -2; x <= 2; ++x) {
+            ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), last);
+            vec4  l = texelFetch(u_light, q, 0);
+            if (l.w < 0.0) continue;
+            float w = exp(-float(x * x + y * y));
+            sum.rgb   += w * l.rgb;
+            sum.w      = max(sum.w, l.w);
+            reference += w * texelFetch(u_reference, q, 0);
+        }
+        if (sum.w >= 0.0) write(sum.rgb, reference.rgb, sum.w);
+        else              out_ratio = u_output == 0 ? vec4(1.0, -1.0, 0.0, 0.0) : vec4(0.0);
+        return;
+    }
+    if (u_radius == 0) {
+        write(light.rgb, reference.rgb, light.w);
+        return;
+    }
+
+    vec4  here  = texelFetch(u_features, pixel, 0);
+    vec2  guide = u_guided != 0 ? texelFetch(u_guide, pixel, 0).xy : vec2(0.0, -1.0);
+    bool  guided = guide.y >= 0.0;
+    float noise = 2.0 * guide.y, guard = 1.0 / (9.0 * noise + 2.5e-5);
+
+    // As PASS_FIT: a + b x + c y, x and y the change of the mean normal
+    float s1 = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0, variance = 0.0;
+    vec3  l1 = vec3(0.0), lx = vec3(0.0), ly = vec3(0.0), r1 = vec3(0.0), rx = vec3(0.0), ry = vec3(0.0);
+    float r = float(u_radius), spread = 1.0 / (0.72 * r * r);
+    for (int y = -u_radius; y <= u_radius; ++y) for (int x = -u_radius; x <= u_radius; ++x) {
+        float d2 = float(x * x + y * y);
+        ivec2 q  = pixel + ivec2(x, y);
+        if (d2 > r * (r + 0.9) || any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
+        vec4 l = texelFetch(u_light, q, 0);
+        if (l.w < 0.0) continue;
+        vec4  f = texelFetch(u_features, q, 0);
+        float w = exp(-d2 * spread) * same_layers(here, f, 1.0);
+        if (guided) {
+            float d = texelFetch(u_guide, q, 0).x - guide.x;
+            w *= exp(-max(d * d - 2.0 * noise, 0.0) * guard);
+        }
+        vec3 p = texelFetch(u_reference, q, 0).rgb;
+        vec2 n = f.xy - here.xy, wn = w * n;
+        s1 += w;  sx += wn.x;  sy += wn.y;
+        sxx += wn.x * n.x;  sxy += wn.x * n.y;  syy += wn.y * n.y;
+        l1 += w * l.rgb;  lx += wn.x * l.rgb;  ly += wn.y * l.rgb;
+        r1 += w * p;      rx += wn.x * p;      ry += wn.y * p;
+        variance += w * w * l.w;
+    }
+    sxx += 1.0e-3 * s1 + 1.0e-7;
+    syy += 1.0e-3 * s1 + 1.0e-7;
+    float det = sxx * syy - sxy * sxy, qx = (syy * sx - sxy * sy) / det, qy = (sxx * sy - sxy * sx) / det;
+    float a = max(s1 - qx * sx - qy * sy, 1.0e-3 * s1);
+    vec3  fit_light = (l1 - qx * lx - qy * ly) / a, fit_reference = (r1 - qx * rx - qy * ry) / a;
+    // The slopes may take either below what there is at all, where there is little to tell them by
+    if (any(lessThan(fit_reference, 0.25 * r1 / s1)) || any(lessThan(fit_light, vec3(0.0)))) {
+        fit_light     = l1 / s1;
+        fit_reference = r1 / s1;
+        a = s1;
+    }
+    write(fit_light, fit_reference, variance / (s1 * a));
+}
+
+#else
+
+layout(location = 0) out vec4 out_ratio;
+
+void main() {
+    out_ratio = texelFetch(u_light, ivec2(gl_FragCoord.xy), 0);
+}
+
+#endif
 #endif
