@@ -931,3 +931,96 @@ UTEST(flow, others_fold_per_parent_and_mirrored) {
     flow_cut_free(&cut);
     md_arena_allocator_destroy(alloc);
 }
+
+// Opening a node is a closer look at it and at nothing else: every other row stays where it is and as tall as it is,
+// and the rows of what was opened tile exactly the place it had. Whatever the order that ranks by weight or as listed.
+UTEST(flow, opening_a_node_moves_nothing_else) {
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    test_graph_t t = {0};
+    build(&t, alloc);
+
+    const flow_order_t orders[] = { FLOW_ORDER_WEIGHT, FLOW_ORDER_GRAPH };
+    const uint32_t toggled[] = { t.A, t.B, t.C, t.D };
+    for (size_t o = 0; o < 2; ++o) {
+        for (size_t k = 0; k < 4; ++k) {
+            flow_cut_t cut = {0};
+            flow_cut_init(&cut, alloc);
+            flow_cut_set_expanded(&cut, t.B, true);     // something else is open already, where it is not B
+            flow_cut_set_expanded(&cut, toggled[k], false);
+            flow_cut_resolve(&cut, &t.graph);
+
+            flow_layout_params_t params = flow_layout_params_default();
+            params.order = orders[o];
+            flow_layout_t closed = {0}, open = {0};
+            flow_layout_init(&closed, alloc);
+            flow_layout_init(&open, alloc);
+            flow_layout_compute(&closed, &t.graph, &cut, &params);
+            flow_cut_set_expanded(&cut, toggled[k], true);
+            flow_cut_resolve(&cut, &t.graph);
+            flow_layout_compute(&open, &t.graph, &cut, &params);
+
+            float beg = 0, end = 0, child_beg = 1.0e30f, child_end = -1.0e30f, child_sum = 0;
+            size_t same = 0;
+            for (size_t i = 0; i < md_array_size(closed.nodes); ++i) {
+                const flow_layout_node_t* a = closed.nodes + i;
+                if (a->cut_idx == toggled[k]) { beg = a->min.y; end = a->max.y; continue; }
+                for (size_t j = 0; j < md_array_size(open.nodes); ++j) {
+                    const flow_layout_node_t* b = open.nodes + j;
+                    if (b->cut_idx != a->cut_idx) continue;
+                    EXPECT_NEAR(a->min.y, b->min.y, EPS);
+                    EXPECT_NEAR(a->max.y, b->max.y, EPS);
+                    EXPECT_NEAR(a->min.x, b->min.x, EPS);
+                    ++same;
+                }
+            }
+            EXPECT_EQ(md_array_size(closed.nodes) - 1, same);
+            for (size_t j = 0; j < md_array_size(open.nodes); ++j) {
+                const flow_layout_node_t* b = open.nodes + j;
+                if (t.graph.nodes[b->cut_idx].parent != toggled[k]) continue;
+                child_beg = MD_MIN(child_beg, b->min.y);
+                child_end = MD_MAX(child_end, b->max.y);
+                child_sum += b->max.y - b->min.y;
+            }
+            EXPECT_NEAR(beg, child_beg, EPS);
+            EXPECT_NEAR(end, child_end, EPS);
+            EXPECT_NEAR(end - beg, child_sum, EPS);
+
+            flow_layout_free(&closed);
+            flow_layout_free(&open);
+            flow_cut_free(&cut);
+        }
+    }
+    md_arena_allocator_destroy(alloc);
+}
+
+// With a row budget, opening one node by hand would have others close to make room. Frozen, only the hand counts.
+UTEST(flow, frozen_cut_opens_only_what_is_pinned) {
+    md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(4));
+    test_graph_t t = {0};
+    build(&t, alloc);
+
+    flow_cut_t cut = {0};
+    flow_cut_init(&cut, alloc);
+    cut.max_rows = 3;       // room for one of column 0's two groups
+    flow_cut_resolve(&cut, &t.graph);
+    const bool a_open = flow_cut_is_open(&cut, t.A), c_open = flow_cut_is_open(&cut, t.C), d_open = flow_cut_is_open(&cut, t.D);
+    ASSERT_NE(a_open, flow_cut_is_open(&cut, t.B));
+    const uint32_t shut = a_open ? t.B : t.A, was_open = a_open ? t.A : t.B;
+
+    flow_cut_freeze(&cut);
+    flow_cut_pin(&cut, &t.graph, shut, true);
+    flow_cut_resolve(&cut, &t.graph);
+    EXPECT_TRUE(flow_cut_is_open(&cut, shut));
+    EXPECT_TRUE(flow_cut_is_open(&cut, was_open));
+    EXPECT_EQ(c_open, flow_cut_is_open(&cut, t.C));
+    EXPECT_EQ(d_open, flow_cut_is_open(&cut, t.D));
+
+    flow_cut_pin(&cut, &t.graph, shut, false);
+    flow_cut_resolve(&cut, &t.graph);
+    EXPECT_FALSE(flow_cut_is_open(&cut, shut));
+    EXPECT_TRUE(flow_cut_is_open(&cut, was_open));
+    EXPECT_EQ(c_open, flow_cut_is_open(&cut, t.C));
+
+    flow_cut_free(&cut);
+    md_arena_allocator_destroy(alloc);
+}

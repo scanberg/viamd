@@ -15,7 +15,8 @@
 struct vg_scene_t;
 
 // Graph space -> screen. Pan and zoom live here rather than in the layout, so changing the view
-// never triggers a relayout.
+// never triggers a relayout. The area is where the graph's unit square is at no pan and a zoom of one:
+// flow_view_frame has it such that the diagram, with its labels, fills a canvas.
 struct FlowView {
     ImVec2 area_min = {0, 0};
     ImVec2 area_max = {0, 0};
@@ -42,6 +43,9 @@ struct FlowDrawStyle {
     int   ribbon_segments  = 24;
     float ribbon_curvature = 1.0f;   // 0 = straight, 1 = fully S-shaped
     float node_rounding    = 2.0f;
+    // Rows of one family tile their ancestor's place (flow_layout_params_t.node_gap): this many pixels, of what they
+    // have, are left clear between two when drawn, and between two ribbons
+    float row_gap_px       = 2.0f;
 
     // Below this on-screen thickness a ribbon carries no readable quantity and only adds hair to
     // the picture. Purely a draw-time filter - the model still holds the flow, and the tooltip
@@ -64,8 +68,6 @@ struct FlowDrawStyle {
     float level_gap         = 0.25f;
     float band_fill_tint    = 0.12f;  // of the side's colour over white: paler than the bars
     bool  show_band_labels  = true;
-    // A collapsed group's row says what it holds after its share: "98% \u00b7 4 fragments"
-    const char* member_noun[2] = { "fragment", "fragments" };
 
     // A node's interior is this much of its colour over white, its border its colour darkened.
     float node_fill_tint    = 0.22f;
@@ -89,12 +91,13 @@ struct FlowDrawStyle {
 struct FlowAnnotations {
     const char* caption[3]    = {};       // over the first column, a middle one, the last
     const char* subtitle      = nullptr;  // centred between the outer columns, on the captions' line
+    const char* subtitle_short = nullptr; // in its place where that does not fit
     const char* legend_ribbon = nullptr;  // legend: what a ribbon is
     const char* legend_local  = nullptr;  // legend: what the solid part of a node is
 };
 
 // Room, in pixels outside the box of the nodes, that the labels, bands and annotations take: what a fit
-// of the view leaves free.
+// of the view leaves free. For any node of the graph, shown or not, so that it does not depend on what is open.
 struct FlowMargins {
     float left = 0, right = 0, top = 0, bottom = 0;
 };
@@ -125,6 +128,7 @@ struct FlowHit {
     int32_t stripe = -1;    // the stripe of that link under the cursor (FlowStripes), -1 for none
     bool subtitle = false;  // the cursor is over the annotations' subtitle
     int32_t toggle = -1;    // the group (graph node) whose open/close arrow is under the cursor, -1 for none
+    bool has_arrow = false; // 'node' has such an arrow, under the cursor or not
 };
 
 // What a ribbon is made of, drawn as stripes along it: for cut link l, the shares frac[offset[l] ..
@@ -140,16 +144,19 @@ struct FlowStripes {
 
 ImVec2 flow_view_to_screen(const FlowView& view, md_float2_t graph_point);
 
+// The view's area such that the nodes and bands of a layout, with 'margins' pixels around them, fill the canvas
+// [min, max]. Across and down on their own: a graph unit is a share of a column down and of the way between two
+// across, so there is no shape to keep, and the diagram takes the room it is given.
+void flow_view_frame(FlowView* view, const flow_layout_t* layout, const FlowMargins& margins, ImVec2 min, ImVec2 max);
+
 // The hierarchy as x: moves every row of the outer columns out to the x of its level - its depth in the graph's
-// tree, counted against the deepest row shown on that side - and every band (an open group) to the x of its own,
+// tree, counted against the deepest there is on that side, shown or not, so that a level's x does not depend on what
+// is open - and every band (an open group) to the x of its own,
 // one bar's width plus 'gap' of it per level. The rows of one level then stand in one line whatever is opened
 // around them, and a collapsed group stands where it stands open, as its band. The ribbons' ends go with their
 // rows. In graph space, so it scales with the zoom like the bars; call it after flow_layout_compute, before
 // anything reads the layout (drawing, fitting, picking).
 void flow_layout_indent(flow_layout_t* layout, const flow_graph_t* graph, const flow_cut_t* cut, float gap);
-
-// Whether a node opens into rows that open in turn (a molecule of fragments): what has an arrow to open it by
-bool flow_node_is_container(const flow_graph_t* graph, const flow_cut_t* cut, uint32_t cut_idx);
 
 // Draws the diagram and returns what the mouse is over.
 FlowHit flow_draw_imgui(ImDrawList* draw_list, const FlowView& view, const flow_graph_t* graph,

@@ -284,6 +284,12 @@ void flow_cut_pin(flow_cut_t* cut, const flow_graph_t* graph, uint32_t node_idx,
     }
 }
 
+void flow_cut_freeze(flow_cut_t* cut) {
+    MD_ASSERT(cut);
+    md_bitmask_or(&cut->expanded, md_bitmask_view(&cut->open));
+    cut->max_rows = 0;
+}
+
 void flow_cut_clear_pins(flow_cut_t* cut) {
     MD_ASSERT(cut);
     md_bitmask_clear(&cut->expanded);
@@ -633,14 +639,18 @@ void flow_cut_resolve(flow_cut_t* cut, const flow_graph_t* graph) {
         md_array_push(cut->visible, (uint32_t)i, cut->alloc);
     }
     for (size_t g = 0; g < md_array_size(groups); ++g) {
-        // after the last visible node of the same column and parent, else after the last of the column's
-        // nodes under that parent's ancestors, else at the end
+        // after the last visible node of the column under the same parent, at any depth: after the rows of an open
+        // sibling, as after the sibling closed. Else after the last of the column's nodes under that parent's
+        // ancestors, else at the end
         size_t pos = md_array_size(cut->visible);
         bool found = false;
         for (size_t v = md_array_size(cut->visible); v-- > 0;) {
             const uint32_t idx = cut->visible[v];
             const flow_node_t* n = flow_cut_node(cut, graph, idx);
-            if (n && n->column == groups[g].column && n->parent == groups[g].parent) { pos = v + 1; found = true; break; }
+            if (!n || n->column != groups[g].column) continue;
+            uint32_t p = n->parent;
+            while (p != groups[g].parent && p != FLOW_INVALID_INDEX) p = graph->nodes[p].parent;
+            if (p == groups[g].parent) { pos = v + 1; found = true; break; }
         }
         if (!found) {
             // every sibling folded: where the first of them was, before the next visible node of the column
@@ -958,28 +968,58 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
     // largest readability win over a fixed order.
     const size_t num_cut_links = md_array_size(cut->links);
 
-    // Rank by contribution: heaviest first, hierarchy respected. The ancestor's own weight ranks
-    // the families and a node's weight ranks it inside its family, so a column reads as a ranking
-    // at every level of expansion rather than only at the top one.
+    // Rank by contribution: heaviest first at every level of the hierarchy, each node's rows in the node's place. A
+    // position for every node of the graph, whatever is open, so that opening one moves no other.
     if (p.order == FLOW_ORDER_WEIGHT) {
-        float*    scratch_score = md_temp_alloc_array(temp, float,    cut_space);
-        uint32_t* scratch_root  = md_temp_alloc_array(temp, uint32_t, cut_space);
+        const uint32_t N = (uint32_t)md_array_size(graph->nodes);
+        typedef struct sibling_t { uint32_t parent, node; float weight; } sibling_t;
+        sibling_t* sib      = md_temp_alloc_array(temp, sibling_t, N ? N : 1);
+        uint32_t*  first    = md_temp_alloc_array(temp, uint32_t, N + 1);          // into sib, of a node's children; [N] the roots'
+        uint32_t*  position = md_temp_alloc_zero_array(temp, uint32_t, N + 1);     // pre-order, siblings heaviest first
+        uint32_t*  last     = md_temp_alloc_zero_array(temp, uint32_t, N + 1);     // the last position under a node
+        uint32_t*  stack    = md_temp_alloc_array(temp, uint32_t, N + 1);
+        for (uint32_t i = 0; i < N; ++i) {
+            const uint32_t parent = graph->nodes[i].parent;
+            sib[i] = sibling_t{ parent == FLOW_INVALID_INDEX ? N : parent, i, graph->nodes[i].weight };
+        }
+        qsort(sib, N, sizeof(sibling_t), [](const void* a, const void* b) -> int {
+            const sibling_t* u = (const sibling_t*)a;
+            const sibling_t* v = (const sibling_t*)b;
+            if (u->parent != v->parent) return u->parent < v->parent ? -1 : 1;
+            if (u->weight != v->weight) return u->weight > v->weight ? -1 : 1;
+            return u->node < v->node ? -1 : (u->node > v->node ? 1 : 0);
+        });
+        for (uint32_t i = 0; i <= N; ++i) first[i] = FLOW_INVALID_INDEX;
+        for (uint32_t i = N; i-- > 0;) first[sib[i].parent] = i;
+
+        // stack holds, per level, the next sibling to visit
+        uint32_t counter = 0, depth = 0;
+        if (first[N] != FLOW_INVALID_INDEX) stack[depth++] = first[N];
+        while (depth > 0) {
+            const uint32_t at = stack[depth - 1];
+            const uint32_t n = sib[at].node;
+            if (position[n] == 0) {
+                position[n] = ++counter;
+                if (first[n] != FLOW_INVALID_INDEX) { stack[depth++] = first[n]; continue; }
+            }
+            last[n] = counter;
+            if (at + 1 < N && sib[at + 1].parent == sib[at].parent) stack[depth - 1] = at + 1;
+            else --depth;
+        }
+        last[N] = counter;
 
         for (uint32_t c = 0; c < num_columns; ++c) {
             if (col_count[c] < 2) continue;
             for (uint32_t i = 0; i < col_count[c]; ++i) {
                 const uint32_t n = col_nodes[c][i];
-                const uint32_t r = root_of[n];
-                // A family's score is the ancestor's own weight when it has one, and the node's
-                // own weight when the node is its own root.
-                fam_key[n] = (r != n && r < (uint32_t)md_array_size(graph->nodes))
-                           ? graph->nodes[r].weight
-                           : flow_cut_node(cut, graph, n)->weight;
-                // Negated, because the sort is ascending and the heaviest belongs at the top.
-                mem_key[n] = -flow_cut_node(cut, graph, n)->weight;
+                if (n < N) {
+                    key[n] = (float)position[n];
+                } else {
+                    // an "Others" after everything under its parent
+                    const uint32_t parent = flow_cut_node(cut, graph, n)->parent;
+                    key[n] = (float)last[parent == FLOW_INVALID_INDEX ? N : parent] + 0.5f;
+                }
             }
-            flow_column_keys(key, col_nodes[c], col_count[c], root_of, fam_key, mem_key,
-                             scratch_score, scratch_root);
             flow_sort_by_key(col_nodes[c], key, col_count[c]);
             for (uint32_t i = 0; i < col_count[c]; ++i) {
                 row[col_nodes[c][i]] = (float)i;
@@ -1048,13 +1088,22 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
     }
 
     // One weight scale shared by every column, so a ribbon has the same thickness at both ends.
-    // The gap budget is set by the busiest column; shorter columns are centred in the area.
+    // The gap budget is set by the column of most families; the others are centred in the area. By families and not
+    // by rows, so that the scale does not depend on what is open.
+    uint32_t* col_gaps = md_temp_alloc_zero_array(temp, uint32_t, num_columns);
+    uint32_t max_gaps = 0;
+    for (uint32_t c = 0; c < num_columns; ++c) {
+        for (uint32_t i = 1; i < col_count[c]; ++i) {
+            if (root_of[col_nodes[c][i]] != root_of[col_nodes[c][i - 1]]) col_gaps[c]++;
+        }
+        max_gaps = MD_MAX(max_gaps, col_gaps[c]);
+    }
     float gap = p.node_gap;
-    float usable = 1.0f - gap * (float)(max_col_count > 0 ? max_col_count - 1 : 0);
+    float usable = 1.0f - gap * (float)max_gaps;
     if (usable < 0.1f) {
-        // Too many nodes for the requested gap - shrink the gap rather than invert the layout.
+        // Too many families for the requested gap - shrink the gap rather than invert the layout.
         usable = 0.1f;
-        gap = (max_col_count > 1) ? (1.0f - usable) / (float)(max_col_count - 1) : 0.0f;
+        gap = (max_gaps > 0) ? (1.0f - usable) / (float)max_gaps : 0.0f;
     }
 
     const float thickness = MD_CLAMP(p.node_thickness, 0.0f, 1.0f);
@@ -1083,7 +1132,7 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
         }
 
         // Compressed or not, a column fills the same band - only the split between its rows moves.
-        const float height = usable + gap * (float)(col_count[c] - 1);
+        const float height = usable + gap * (float)col_gaps[c];
         float y = (1.0f - height) * 0.5f;
 
         const float x0 = (num_columns > 1) ? (float)c * span : (1.0f - thickness) * 0.5f;
@@ -1092,6 +1141,7 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
         for (uint32_t i = 0; i < col_count[c]; ++i) {
             const uint32_t n = col_nodes[c][i];
             const float h = draw_share[n] * usable;
+            if (i > 0 && root_of[n] != root_of[col_nodes[c][i - 1]]) y += gap;
 
             y_min[n] = y;
             y_max[n] = y + h;
@@ -1106,7 +1156,7 @@ void flow_layout_compute(flow_layout_t* layout, const flow_graph_t* graph, const
             md_array_push(layout->nodes, ln, layout->alloc);
             md_array_push(layout->order, n, layout->alloc);
 
-            y += h + gap;
+            y += h;
         }
     }
 

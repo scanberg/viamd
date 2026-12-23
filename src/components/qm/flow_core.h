@@ -173,6 +173,11 @@ void flow_cut_set_expanded(flow_cut_t* cut, uint32_t node_idx, bool expanded);
 void flow_cut_pin(flow_cut_t* cut, const flow_graph_t* graph, uint32_t node_idx, bool open);
 void flow_cut_clear_pins(flow_cut_t* cut);
 
+// From here on only pins open and close: what is open as resolved is pinned open, and the row budget is dropped
+// (max_rows 0). For before a user's first pin: with the budget left on, opening one node would take rows from others,
+// which would close, somewhere else in the diagram.
+void flow_cut_freeze(flow_cut_t* cut);
+
 // Open after flow_cut_resolve, whichever way it came to be
 bool flow_cut_is_open(const flow_cut_t* cut, uint32_t node_idx);
 
@@ -222,7 +227,10 @@ typedef enum flow_order_t {
 
 typedef struct flow_layout_params_t {
     float node_thickness;       // node bar thickness along the flow axis, graph units
-    float node_gap;             // gap between adjacent nodes in a column, as a share of the column
+    // Gap between adjacent families (the rows of one root node) in a column, as a share of the column. None between
+    // the rows of one family: they tile exactly the place their ancestor has when closed, so that opening or closing
+    // a node changes nothing outside of it. Backends may draw them apart.
+    float node_gap;
     flow_order_t order;
     uint32_t barycentre_sweeps; // only for FLOW_ORDER_BARYCENTRE; 2 is plenty
 

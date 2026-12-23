@@ -57,6 +57,7 @@
 #include <vector>
 #include <atomic>
 #include <app/IconsFontAwesome6.h>
+#include <density_map.h>
 
 #define BLK_DIM 8
 #define ROTATORY_STRENGTH_IN_CGS 471.443648175
@@ -1596,7 +1597,6 @@ struct QuantumChemistry : viamd::EventHandler {
         bool   show = false;
         bool   below = false;           // the row under the diagram, not over it
         float  height_frac = 0.5f;      // of the window's canvas, the row; half makes a square window four quarters
-        bool   laid_out = false;        // the row was there last frame: the diagram is refitted when it comes or goes
         double iso_val = 0.05;          // orbitals at +-iso_val, densities at iso_val^2, as the transition analysis
         int    cache_entries = 24;      // states and orbital pairs kept
         bool   initialized = false;
@@ -1643,8 +1643,44 @@ struct QuantumChemistry : viamd::EventHandler {
         PickingSurface picking_surface = {};
         Camera camera = {};
         ViewTransform target = {};
+        bool     framed = true;         // the camera frames the molecule in the views, whatever their size, until it is moved
+        ImVec2   framed_size = {0, 0};  // the size it was last framed for
         md_gl_buffer_t gl_color = {};   // Of the atoms, by their element
     } ctv;
+
+    // The default view's orientation, from where the molecule and the densities around it fill a view of this size
+    ViewTransform ctv_framed_view(const md_system_t& sys, ImVec2 size) const {
+        ViewTransform view = default_view;
+        QmAtoms qm = {};
+        if (!es_qm_atoms(&qm, sys) || qm.count == 0 || !qm.coordinate || size.x < 1.0f || size.y < 1.0f) return view;
+
+        const float reach = 1.8f;       // of a density about an atom, Angstrom
+        const float ty = tanf(ctv.camera.fov_y * 0.5f) * 0.94f;
+        const float tx = ty * size.x / size.y;
+        const md_quat_t inv = md_quat_conj(view.orientation);
+        md_float3_t lo = { FLT_MAX, FLT_MAX, FLT_MAX }, hi = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        auto in_view = [&](size_t i) {
+            const md_double3_t& c = qm.coordinate[i];
+            return inv * md_float3_t{ (float)c.x, (float)c.y, (float)c.z };
+        };
+        for (size_t i = 0; i < qm.count; ++i) {
+            const md_float3_t p = in_view(i);
+            for (int k = 0; k < 3; ++k) {
+                lo.elem[k] = MD_MIN(lo.elem[k], p.elem[k]);
+                hi.elem[k] = MD_MAX(hi.elem[k], p.elem[k]);
+            }
+        }
+        const md_float3_t mid = { (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f };
+        float dist = 4.0f;
+        for (size_t i = 0; i < qm.count; ++i) {
+            const md_float3_t p = in_view(i);
+            dist = MD_MAX(dist, p.z - mid.z + (fabsf(p.x - mid.x) + reach) / tx);
+            dist = MD_MAX(dist, p.z - mid.z + (fabsf(p.y - mid.y) + reach) / ty);
+        }
+        view.distance = dist;
+        view.position = view.orientation * md_float3_t{ mid.x, mid.y, mid.z + dist };
+        return view;
+    }
 
     void ctv_entry_free(CtViews::Entry* e) {
         if (e->meshes) {
@@ -1680,14 +1716,12 @@ struct QuantumChemistry : viamd::EventHandler {
         const bool   show = ctv.show;           // preferences, not data
         const bool   below = ctv.below;
         const float  height_frac = ctv.height_frac;
-        const bool   laid_out = ctv.laid_out;
         const double iso_val = ctv.iso_val;
         const int    cache_entries = ctv.cache_entries;
         ctv = CtViews{};
         ctv.show          = show;
         ctv.below         = below;
         ctv.height_frac   = height_frac;
-        ctv.laid_out      = laid_out;
         ctv.iso_val       = iso_val;
         ctv.cache_entries = cache_entries;
     }
@@ -1703,9 +1737,18 @@ struct QuantumChemistry : viamd::EventHandler {
         flow_mode_t mode = FLOW_MODE_FRAGMENTS;
 
         flow_graph_t  graph  = {};
-        flow_cut_t    cut    = {};
+        // Most atoms contribute almost nothing to a given transition, so the diagram opens with a threshold rather
+        // than with a hundred hairline ribbons. "Others" is uncapped on purpose: a cap halts the folding early and
+        // leaves the LARGEST rows below the threshold on screen, with nothing to tell the reader why.
+        flow_cut_t    cut    = { .threshold = 0.01f, .other_max = 1.0f };
         flow_layout_t layout = {};
-        flow_layout_params_t params = {};
+        flow_layout_params_t params = default_params();
+        // The same fragments in the same order on both sides: a straight band is local, a slanted one is transfer.
+        static flow_layout_params_t default_params() {
+            flow_layout_params_t p = flow_layout_params_default();
+            p.order = FLOW_ORDER_GRAPH;
+            return p;
+        }
 
         // Node labels are borrowed by the graph rather than owned, so they have to outlive it.
         // Group labels already live in nto.group.label; these two are ours.
@@ -1723,10 +1766,6 @@ struct QuantumChemistry : viamd::EventHandler {
         size_t num_atom_labels = 0;
         char*  mo_labels = nullptr;
         size_t num_mo_labels = 0;
-
-        // Most atoms contribute almost nothing to a given transition, so the diagram opens with a
-        // threshold rather than with a hundred hairline ribbons. The slider is in the toolbar.
-        float initial_threshold = 0.01f;
 
         // How hard to flatten the ORBITAL columns' heights. 0 = strictly proportional, 1 = nearly
         // uniform. Applied only to orbital columns: an atom column's proportions ARE the charge
@@ -1746,6 +1785,11 @@ struct QuantumChemistry : viamd::EventHandler {
 
         // Rows per column up to which the diagram opens fragments on its own (flow_cut_t.max_rows)
         int max_rows = 12;
+        // What is open is what the user opened, from the first time they opened or closed anything: the row budget is
+        // out of it (flow_cut_freeze) until asked for again. By key, for when the orbital route has been there between.
+        bool by_hand = false;
+        md_array(uint64_t) open_keys = nullptr;
+        flow_mode_t built_mode = FLOW_MODE_FRAGMENTS;   // of the graph there is
 
         // The system's fragments (sys->fragment, md_fragment.h) as a tree to show (fragment_tree.h), and the
         // two atom index spaces: QM atoms (what the basis, the NTOs and the groups are over) and system atoms
@@ -1771,7 +1815,9 @@ struct QuantumChemistry : viamd::EventHandler {
         double*   atom_xyz = nullptr;      // [N*3] the QM atoms, Angstrom
         bool      show_strip = true;
         bool      show_legend = true;
-        float     bar_width = 0.03f;    // the layout's node thickness, graph units: thin bars, labels outside
+        // Of the bars, in pixels at the default font size whatever the canvas's: wide enough for a name along
+        // them, and the width between belongs to the ribbons (flow_layout_framed)
+        float     bar_width = 18.0f;
 
         // The orbital pairs (block NTOs) of every visible ribbon, as shares of it: see FlowStripes
         md_array(uint32_t) stripe_offset = nullptr;
@@ -1780,17 +1826,17 @@ struct QuantumChemistry : viamd::EventHandler {
 
         FlowDrawStyle style = {};
 
-        // View transform, in graph units. Kept here rather than in the layout so that panning and
-        // zooming never trigger a relayout.
-        md_float2_t pan  = {0, 0};
+        // The user's pan and zoom, on top of the diagram framed in the canvas (flow_view_frame): none is the whole
+        // diagram, whatever the canvas's size and what is open. Kept here rather than in the layout so that panning
+        // and zooming never trigger a relayout.
+        ImVec2 pan  = {0, 0};
         float  zoom = 1.0f;
+        float  unit_width = 0.0f;   // of a graph unit across, in pixels, as last framed
+
+        int32_t context_node = -1;  // what the context menu was opened on, cut index, -1 for empty space
 
         // Last frame's hit, so the dimming does not flicker while the cursor crosses a seam.
         FlowHit hover = {};
-
-        // Deferred because fitting needs a laid-out graph and a canvas size, neither of which the
-        // rebuild has. Consumed on the next draw.
-        bool fit_requested = true;
 
         // Rubber-band region select. The button is captured at press time rather than read live,
         // so a drag started with the left button stays an ADD even if the right one gets pressed
@@ -2610,7 +2656,21 @@ struct QuantumChemistry : viamd::EventHandler {
         orb = QuantumChemistry::Orb{};
         nto = QuantumChemistry::Nto{};
         // The arena reset above already released everything these held.
-        flow = QuantumChemistry::Flow{};
+        {
+            // How the diagram is drawn and what it shows is the user's, not the system's
+            QuantumChemistry::Flow f = {};
+            f.mode           = flow.mode;
+            f.params         = flow.params;
+            f.style          = flow.style;
+            f.cut.threshold  = flow.cut.threshold;
+            f.cut.other_max  = flow.cut.other_max;
+            f.max_rows       = flow.max_rows;
+            f.size_normalize = flow.size_normalize;
+            f.bar_width      = flow.bar_width;
+            f.show_strip     = flow.show_strip;
+            f.show_legend    = flow.show_legend;
+            flow = f;
+        }
         rsp = QuantumChemistry::Rsp{};
         // The rixs arena outlives the VLX object, so carry it across the value-initialization.
         // Rewinding it first drops the cached arrays that the zeroed struct would otherwise orphan.
@@ -9859,8 +9919,9 @@ struct QuantumChemistry : viamd::EventHandler {
         viamd::write_flt(s, f("OthersCap"), flow.cut.other_max);
         viamd::write_bool(s, f("SizeNormalize"), flow.size_normalize);
         viamd::write_int(s, f("OthersExpanded"), (int)flow.cut.other_expanded);
-        viamd::write_flt(s, f("BarWidth"), flow.params.node_thickness);
+        viamd::write_flt(s, f("BarWidthPx"), flow.bar_width);
         viamd::write_flt(s, f("NodeGap"), flow.params.node_gap);
+        viamd::write_flt(s, f("RowGapPx"), flow.style.row_gap_px);
         viamd::write_flt(s, f("RibbonOpacity"), flow.style.ribbon_alpha);
         viamd::write_flt(s, f("RibbonCurvature"), flow.style.ribbon_curvature);
         viamd::write_enum(s, f("Order"), (int)flow.params.order, viamd::enum_names(flow_order_names));
@@ -9891,8 +9952,9 @@ struct QuantumChemistry : viamd::EventHandler {
         viamd::get(e, f("SizeNormalize"), flow.size_normalize);
         int expanded = 0;
         if (viamd::get(e, f("OthersExpanded"), expanded)) flow.cut.other_expanded = (uint32_t)MD_MAX(0, expanded);
-        if (viamd::get(e, f("BarWidth"), flow.params.node_thickness)) flow.bar_width = flow.params.node_thickness;
+        if (viamd::get(e, f("BarWidthPx"), flow.bar_width)) flow.bar_width = MD_CLAMP(flow.bar_width, 4.0f, 60.0f);
         viamd::get(e, f("NodeGap"), flow.params.node_gap);
+        viamd::get(e, f("RowGapPx"), flow.style.row_gap_px);
         viamd::get(e, f("RibbonOpacity"), flow.style.ribbon_alpha);
         viamd::get(e, f("RibbonCurvature"), flow.style.ribbon_curvature);
         viamd::get_enum(e, f("Order"), flow.params.order, viamd::enum_names(flow_order_names));
@@ -9910,6 +9972,7 @@ struct QuantumChemistry : viamd::EventHandler {
         viamd::get_value(e, MD_STR_LIT("FlowRibbonAlpha"));
         viamd::get_value(e, MD_STR_LIT("FlowNodeFillTint"));
         viamd::get_value(e, MD_STR_LIT("FlowBorderWidth"));
+        viamd::get_value(e, f("BarWidth"));     // a share of the diagram's width, before it was in pixels
     }
 
     void serialize_workspace(viamd::serialization_state_t& ser) {
@@ -10702,6 +10765,12 @@ struct QuantumChemistry : viamd::EventHandler {
             if (md_bitmask_test_bit(&flow.cut.collapsed,  (uint32_t)i)) md_array_push(pinned_closed, key, talloc);
             if (md_bitmask_test_bit(&flow.cut.other_open, (uint32_t)i)) md_array_push(others_open,   key, talloc);
         }
+        if (flow.built_mode == FLOW_MODE_FRAGMENTS && md_array_size(flow.graph.nodes) > 0) {
+            md_array_shrink(flow.open_keys, 0);
+            md_array_push_array(flow.open_keys, pinned_open, md_array_size(pinned_open), arena);
+        } else if (flow.mode == FLOW_MODE_FRAGMENTS && flow.by_hand) {
+            md_array_push_array(pinned_open, flow.open_keys, md_array_size(flow.open_keys), talloc);
+        }
         md_array(uint64_t) lists[4] = { pinned_open, pinned_closed, others_open, known_keys };
         for (int l = 0; l < 4; ++l) {
             if (lists[l]) qsort(lists[l], md_array_size(lists[l]), sizeof(uint64_t), flow_key_cmp);
@@ -10731,7 +10800,7 @@ struct QuantumChemistry : viamd::EventHandler {
         // Orbitals has no hierarchy; everything new opens.
         const bool fragments = flow.mode == FLOW_MODE_FRAGMENTS;
         flow.cut.mirror   = fragments;
-        flow.cut.max_rows = fragments ? (uint32_t)MD_MAX(flow.max_rows, 0) : 0u;
+        flow.cut.max_rows = fragments && !flow.by_hand ? (uint32_t)MD_MAX(flow.max_rows, 0) : 0u;
         flow_cut_clear_pins(&flow.cut);
         md_bitmask_clear(&flow.cut.other_open);
         for (size_t i = 0; i < md_array_size(flow.graph.nodes); ++i) {
@@ -10742,27 +10811,50 @@ struct QuantumChemistry : viamd::EventHandler {
         }
 
         flow.built = true;
-        flow.fit_requested = true;
+        // Another state is the same diagram with other numbers: what the user zoomed in on stays there
+        if (flow.built_mode != flow.mode) {
+            flow.built_mode = flow.mode;
+            flow.pan = {0, 0};
+            flow.zoom = 1.0f;
+        }
         flow_cut_resolve(&flow.cut, &flow.graph);
     }
 
-    // Frame the diagram with room to breathe.
-    //
-    // Resetting to pan=0, zoom=1 makes the unit square exactly fill the canvas, which sounds right
-    // and looks wrong: the layout's unit square bounds the NODES, while bands hang off the sides
-    // and captions sit above the top row. Those are sized in pixels by the drawing backend, so the
-    // fit has to reserve pixels for them and only then convert to a zoom.
+    // The excited states' energies (eV) and oscillator strengths, 0 where the file has none
+    struct StateNumbers {
+        const double *ene = nullptr, *osc = nullptr;
+        size_t num_ene = 0, num_osc = 0;
+        double ev(int32_t s) const { return s >= 0 && (size_t)s < num_ene ? ene[s] * HARTREE_TO_EV : 0.0; }
+        double f(int32_t s)  const { return s >= 0 && (size_t)s < num_osc ? osc[s] : 0.0; }
+    };
+    static StateNumbers es_state_numbers(const md_system_t& sys) {
+        StateNumbers n = {};
+        n.ene = attribute_view<double>(sys, MD_STR_LIT("vlx/rsp/frequency")).get(&n.num_ene);
+        n.osc = attribute_view<double>(sys, MD_STR_LIT("vlx/rsp/oscillator_strength")).get(&n.num_osc);
+        return n;
+    }
+
+    // The words of a FlowAnnotations
+    struct FlowNotesText {
+        char subtitle[96] = "";
+        char subtitle_short[48] = "";
+    };
+
     // What the diagram's columns mean, for the backend to draw: captions, the state with its split into
     // charge transfer and local excitation at the level open now, and a legend.
-    void flow_annotations(FlowAnnotations* notes, char* subtitle, size_t cap) const {
+    void flow_annotations(FlowAnnotations* notes, FlowNotesText* text, const md_system_t& sys) const {
         *notes = {};
+        char numbers[48] = "";
+        const StateNumbers states = es_state_numbers(sys);
+        if (states.num_ene) snprintf(numbers, sizeof(numbers), " \xC2\xB7 %.2f eV \xC2\xB7 f %.3f", states.ev(rsp.selected), states.f(rsp.selected));
+        notes->subtitle = text->subtitle;
+        notes->subtitle_short = text->subtitle_short;
         if (flow.mode == FLOW_MODE_ORBITALS) {
             notes->caption[0] = "Occupied";
             notes->caption[1] = "NTO pairs";
             notes->caption[2] = "Virtual";
-            snprintf(subtitle, cap, "S%d", rsp.selected + 1);
-            notes->subtitle = subtitle;
-            notes->legend_ribbon = "Ribbon = hole to particle through an orbital pair";
+            snprintf(text->subtitle, sizeof(text->subtitle), "S%d%s", rsp.selected + 1, numbers);
+            snprintf(text->subtitle_short, sizeof(text->subtitle_short), "S%d", rsp.selected + 1);
             return;
         }
         notes->caption[0] = "Hole";
@@ -10776,70 +10868,41 @@ struct QuantumChemistry : viamd::EventHandler {
             total += l->weight;
         }
         if (total > 0.0f) {
-            snprintf(subtitle, cap, "S%d \xC2\xB7 CT %.0f%% \xC2\xB7 LE %.0f%%", rsp.selected + 1,
-                     100.0f * (1.0f - local / total), 100.0f * local / total);
+            const float ct = 100.0f * (1.0f - local / total);
+            snprintf(text->subtitle, sizeof(text->subtitle), "S%d%s \xC2\xB7 CT %.0f%%", rsp.selected + 1, numbers, ct);
+            snprintf(text->subtitle_short, sizeof(text->subtitle_short), "S%d \xC2\xB7 CT %.0f%%", rsp.selected + 1, ct);
         } else {
-            snprintf(subtitle, cap, "S%d", rsp.selected + 1);
+            snprintf(text->subtitle, sizeof(text->subtitle), "S%d%s", rsp.selected + 1, numbers);
+            snprintf(text->subtitle_short, sizeof(text->subtitle_short), "S%d", rsp.selected + 1);
         }
-        notes->subtitle = subtitle;
         if (flow.show_legend) {
-            notes->legend_ribbon = "Ribbon = transfer between fragments";
-            notes->legend_local  = "Solid = local excitation";
+            notes->legend_ribbon = "charge transfer";
+            notes->legend_local  = "local excitation";
         }
     }
 
-    // Pan and zoom that put the nodes' box, with the room its labels and annotations take, inside a
-    // canvas of 'canvas_size' pixels.
-    void flow_fit(md_float2_t* pan, float* zoom, const flow_layout_t& layout, ImVec2 canvas_size, const FlowMargins& m) const {
-        *pan = { 0, 0 };
-        *zoom = 1.0f;
-        if (md_array_size(layout.nodes) == 0) return;
-
-        md_float2_t bb_min = { 1.0e30f,  1.0e30f };
-        md_float2_t bb_max = {-1.0e30f, -1.0e30f };
-        for (size_t i = 0; i < md_array_size(layout.nodes); ++i) {
-            const flow_layout_node_t* n = layout.nodes + i;
-            bb_min.x = MD_MIN(bb_min.x, n->min.x);  bb_min.y = MD_MIN(bb_min.y, n->min.y);
-            bb_max.x = MD_MAX(bb_max.x, n->max.x);  bb_max.y = MD_MAX(bb_max.y, n->max.y);
+    // The diagram laid out for a canvas [min, max] and the view that has it fill it (no pan, no zoom). The bars are a
+    // set number of pixels wide, which in graph units depends on how wide the diagram turns out, which depends on the
+    // bars: 'unit_width' is what it was last time, and one pass is enough while it changes little. 0: from nothing.
+    void flow_layout_framed(flow_layout_t* layout, FlowView* view, float* unit_width, const FlowAnnotations& notes, ImVec2 min, ImVec2 max, bool vg) {
+        // Per-column exponent. Orbital columns get it; fragment columns stay proportional, because their
+        // proportions ARE the charge transfer.
+        const float e = 1.0f - flow.size_normalize * 0.85f;   // 1.0 .. 0.15
+        for (uint32_t c = 0; c < FLOW_MAX_COLUMNS; ++c) {
+            flow.params.weight_exponent[c] = (flow.mode == FLOW_MODE_ORBITALS) ? e : 1.0f;
         }
-        // the bands too: an open group's level can be the outermost
-        for (size_t i = 0; i < md_array_size(layout.bands); ++i) {
-            bb_min.x = MD_MIN(bb_min.x, layout.bands[i].min.x);
-            bb_max.x = MD_MAX(bb_max.x, layout.bands[i].max.x);
+        const float bar_px = flow.bar_width * (vg ? 1.0f : ImGui::GetFontSize() / 18.0f);
+        const int passes = *unit_width > 0.0f ? 1 : 3;
+        if (*unit_width <= 0.0f) *unit_width = MD_MAX((max.x - min.x) * 0.7f, 64.0f);
+        for (int i = 0; i < passes; ++i) {
+            flow.params.node_thickness = MD_CLAMP(bar_px / *unit_width, 0.002f, 0.2f);
+            flow_layout_compute(layout, &flow.graph, &flow.cut, &flow.params);
+            flow_layout_indent(layout, &flow.graph, &flow.cut, flow.style.level_gap);
+            const FlowMargins m = vg ? flow_measure_margins_vg(&flow.graph, &flow.cut, layout, flow.style, &notes)
+                                     : flow_measure_margins(&flow.graph, &flow.cut, layout, flow.style, &notes);
+            flow_view_frame(view, layout, m, min, max);
+            *unit_width = view->area_max.x - view->area_min.x;
         }
-        const float bb_w = MD_MAX(bb_max.x - bb_min.x, 1.0e-4f);
-        const float bb_h = MD_MAX(bb_max.y - bb_min.y, 1.0e-4f);
-
-        // a plain margin as well, so the diagram is not welded to the window edge
-        const float margin = 12.0f;
-        const float pad_l = margin + m.left,  pad_r = margin + m.right;
-        const float pad_t = margin + m.top,   pad_b = margin + m.bottom;
-        const float avail_w = MD_MAX(canvas_size.x - pad_l - pad_r, 16.0f);
-        const float avail_h = MD_MAX(canvas_size.y - pad_t - pad_b, 16.0f);
-
-        // Graph units are fractions of the canvas, so a graph-space extent of bb_w occupies
-        // bb_w * zoom * canvas_size.x pixels.
-        *zoom = MD_CLAMP(MD_MIN(avail_w / (bb_w * canvas_size.x), avail_h / (bb_h * canvas_size.y)), 0.1f, 12.0f);
-
-        // Centred in what the pads leave
-        const md_float2_t bb_center = { (bb_min.x + bb_max.x) * 0.5f, (bb_min.y + bb_max.y) * 0.5f };
-        const float target_x = 0.5f + (pad_l - pad_r) * 0.5f / canvas_size.x;
-        const float target_y = 0.5f + (pad_t - pad_b) * 0.5f / canvas_size.y;
-        pan->x = target_x - bb_center.x * *zoom;
-        pan->y = target_y - bb_center.y * *zoom;
-    }
-
-    void flow_fit_view(ImVec2 canvas_size) {
-        if (!flow.built) {
-            flow.pan = {0, 0};
-            flow.zoom = 1.0f;
-            return;
-        }
-        FlowAnnotations notes = {};
-        char subtitle[96];
-        flow_annotations(&notes, subtitle, sizeof(subtitle));
-        const FlowMargins m = flow_measure_margins(&flow.graph, &flow.cut, &flow.layout, flow.style, &notes);
-        flow_fit(&flow.pan, &flow.zoom, flow.layout, canvas_size, m);
     }
 
     // Visible nodes whose on-screen rect overlaps a region, in cut index space.
@@ -10967,16 +11030,25 @@ struct QuantumChemistry : viamd::EventHandler {
         return result;
     }
 
-    // The part of a visible node's weight that flows to the same entity on the other side: local
-    // excitation, in the fragment route.
-    float flow_node_self_weight(uint32_t cut_idx) const {
+    // The part of a node's weight that flows to the same entity on the other side: local excitation, in the fragment
+    // route. Open or closed alike, from the graph's own links: an open group's are drawn between its parts.
+    float flow_node_self_weight(uint32_t node_idx) const {
+        const size_t N = md_array_size(flow.graph.nodes);
+        if (node_idx >= N || flow.graph.nodes[node_idx].entity == 0) return 0.0f;
+        const uint64_t entity = flow.graph.nodes[node_idx].entity;
+
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+        bool* inside = md_temp_alloc_array(temp, bool, N);      // of the entity, on either side, or a part of it
+        for (size_t i = 0; i < N; ++i) {
+            uint32_t n = (uint32_t)i;
+            while (n != FLOW_INVALID_INDEX && flow.graph.nodes[n].entity != entity) n = flow.graph.nodes[n].parent;
+            inside[i] = n != FLOW_INVALID_INDEX;
+        }
         float sum = 0.0f;
-        for (size_t i = 0; i < md_array_size(flow.cut.links); ++i) {
-            const flow_link_t* l = flow.cut.links + i;
-            if (l->src != cut_idx && l->dst != cut_idx) continue;
-            const flow_node_t* a = flow_cut_node(&flow.cut, &flow.graph, l->src);
-            const flow_node_t* b = flow_cut_node(&flow.cut, &flow.graph, l->dst);
-            if (a && b && a->entity != 0 && a->entity == b->entity) sum += l->weight;
+        for (size_t i = 0; i < md_array_size(flow.graph.links); ++i) {
+            const flow_link_t* l = flow.graph.links + i;
+            if (inside[l->src] && inside[l->dst]) sum += l->weight;
         }
         return sum;
     }
@@ -11132,68 +11204,145 @@ struct QuantumChemistry : viamd::EventHandler {
         if (!strip_job) flow.strip[next].done = true;   // nothing to compute it from: not to be retried
     }
 
-    // Every excited state at a glance, above the diagram: bar height the oscillator strength, colour the
-    // charge transfer between units (grey-blue local, orange transfer), hollow while not yet computed.
-    // Click to select a state.
+    void flow_set_open(uint32_t cut_idx, bool open) {
+        flow.by_hand = true;
+        flow_cut_freeze(&flow.cut);
+        flow_cut_pin(&flow.cut, &flow.graph, cut_idx, open);
+        flow_cut_resolve(&flow.cut, &flow.graph);
+    }
+    void flow_open_all() {
+        flow.by_hand = true;
+        flow_cut_freeze(&flow.cut);
+        flow_cut_expand_all(&flow.cut, &flow.graph);
+        md_bitmask_clear(&flow.cut.collapsed);
+        flow_cut_resolve(&flow.cut, &flow.graph);
+    }
+    void flow_close_all() {
+        flow.by_hand = true;
+        flow_cut_freeze(&flow.cut);
+        md_bitmask_clear(&flow.cut.expanded);
+        for (size_t i = 0; i < md_array_size(flow.graph.nodes); ++i) {
+            if (!flow_node_is_leaf(&flow.graph, (uint32_t)i)) md_bitmask_set_bit(&flow.cut.collapsed, (uint32_t)i);
+        }
+        flow_cut_resolve(&flow.cut, &flow.graph);
+    }
+    // Forgets what was opened and closed by hand: the row budget decides again
+    void flow_open_auto() {
+        flow.by_hand = false;
+        flow.cut.max_rows = flow.mode == FLOW_MODE_FRAGMENTS ? (uint32_t)MD_MAX(flow.max_rows, 0) : 0u;
+        flow_cut_clear_pins(&flow.cut);
+        md_bitmask_clear(&flow.cut.other_open);
+        flow.cut.other_expanded = 0;
+        flow_cut_resolve(&flow.cut, &flow.graph);
+    }
+
+    void flow_select_state(int32_t s) {
+        rsp.selected = MD_CLAMP(s, 0, (int32_t)num_excited - 1);
+    }
+
+    // Every excited state at a glance, above the diagram, a column each: a bar as high as the oscillator strength,
+    // under it a gauge of its charge transfer between units (empty while not yet computed), its number, and its
+    // energy where there is room. Click or drag along it to select a state, or turn the wheel over it.
     void draw_flow_strip(ApplicationState& state) {
         const size_t S = md_array_size(flow.strip);
         if (S == 0) return;
-        size_t num_f = 0, num_e = 0;
-        const double* osc = attribute_view<double>(state.mold.sys, MD_STR_LIT("vlx/rsp/oscillator_strength")).get(&num_f);
-        const double* ene = attribute_view<double>(state.mold.sys, MD_STR_LIT("vlx/rsp/frequency")).get(&num_e);
+        const StateNumbers states = es_state_numbers(state.mold.sys);
         double f_max = 0.0;
-        for (size_t s = 0; s < MD_MIN(S, num_f); ++s) f_max = MD_MAX(f_max, osc[s]);
+        for (size_t s = 0; s < S; ++s) f_max = MD_MAX(f_max, states.f((int32_t)s));
 
-        const float h = 46.0f;
+        ImFont* font = ImGui::GetFont();
+        const float em    = ImGui::GetFontSize();
+        const float small = em * flow.style.small_text_scale;
+        const float pad = floorf(em * 0.3f), max_h = floorf(em * 1.5f), gauge_h = floorf(em * 0.3f);
+        const float base_y = pad + max_h, gauge_y = base_y + pad * 0.6f, label_y = gauge_y + gauge_h + 1.0f;
+        const float h = ceilf(label_y + small * 1.15f + 1.0f);
+
         const ImVec2 p0 = ImGui::GetCursorScreenPos();
         const float w = MD_MAX(ImGui::GetContentRegionAvail().x, 64.0f);
         ImGui::InvisibleButton("##state_strip", ImVec2(w, h));
         const bool hovered = ImGui::IsItemHovered();
+        const bool active  = ImGui::IsItemActive();
+        ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p0, p0 + ImVec2(w, h), IM_COL32(250, 250, 250, 255));
+        dl->PushClipRect(p0, p0 + ImVec2(w, h), true);
+        dl->AddRectFilled(p0, p0 + ImVec2(w, h), IM_COL32(255, 255, 255, 255));
 
-        const float slot = w / (float)S;
-        const float bar_w = MD_CLAMP(slot * 0.6f, 2.0f, 14.0f);
-        const float base_y = p0.y + h - 12.0f;
-        const float max_h = h - 16.0f;
-        const md_float4_t local_col = { 0.55f, 0.60f, 0.70f, 1.0f };
-        const md_float4_t ct_col    = { 0.88f, 0.42f, 0.12f, 1.0f };
-        const ImVec2 mouse = ImGui::GetMousePos();
-        int32_t hover = -1;
+        auto text_w = [&](const char* s) { return font->CalcTextSizeA(small, FLT_MAX, 0.0f, s).x; };
+        const ImU32 dim = flow.style.text_secondary;
+        const ImU32 ct_col   = ImGui::ColorConvertFloat4ToU32(vec_cast(flow.style.ribbon_color));
+        const ImU32 ct_track = IM_COL32(0, 0, 0, 22);
 
-        for (size_t s = 0; s < S; ++s) {
-            const float cx = p0.x + slot * ((float)s + 0.5f);
-            const double f = (s < num_f && f_max > 0.0) ? osc[s] / f_max : 0.0;
-            // square root: a dark state is still a visible stub, a bright one does not flatten the rest
-            const float bh = MD_MAX(3.0f, (float)sqrt(MD_MAX(f, 0.0)) * max_h);
-            const ImVec2 b0 = { cx - bar_w * 0.5f, base_y - bh };
-            const ImVec2 b1 = { cx + bar_w * 0.5f, base_y };
-            const QuantumChemistry::Flow::StripEntry& e = flow.strip[s];
-            if (e.done && e.ok) {
-                const md_float4_t c = md_float4_lerp(local_col, ct_col, MD_CLAMP(e.ct, 0.0f, 1.0f));
-                dl->AddRectFilled(b0, b1, ImGui::ColorConvertFloat4ToU32(vec_cast(c)), 1.5f);
-            } else {
-                dl->AddRect(b0, b1, IM_COL32(150, 150, 150, 255), 1.5f);
-            }
-            if ((int32_t)s == rsp.selected) {
-                dl->AddTriangleFilled({ cx, base_y + 2.0f }, { cx - 4.0f, base_y + 9.0f }, { cx + 4.0f, base_y + 9.0f }, IM_COL32(30, 30, 30, 255));
-            }
-            if (hovered && mouse.x >= p0.x + slot * (float)s && mouse.x < p0.x + slot * (float)(s + 1)) hover = (int32_t)s;
+        // The rows' names in a gutter to the left
+        const float gutter = w > em * 20.0f ? text_w("CT") + em * 0.9f : 0.0f;
+        if (gutter > 0.0f) {
+            dl->AddText(font, small, p0 + ImVec2(em * 0.45f, base_y - small), dim, "f");
+            dl->AddText(font, small, p0 + ImVec2(em * 0.45f, gauge_y + gauge_h * 0.5f - small * 0.5f + 1.0f), dim, "CT");
         }
+        const float x0 = p0.x + gutter;
+        const float slot = (w - gutter) / (float)S;
+        const float bar_w = MD_CLAMP(slot * 0.55f, 2.0f, em * 0.8f);
+
+        // The longest label that fits every state, else every k-th state's number
+        char label[48];
+        snprintf(label, sizeof(label), "S%zu 0.00 eV", S);
+        const bool with_energy = slot > text_w(label) + em * 0.5f;
+        snprintf(label, sizeof(label), "S%zu", S);
+        const size_t every = with_energy ? 1 : (size_t)MD_MAX(1.0f, ceilf((text_w(label) + 5.0f) / slot));
+
+        int32_t hover = -1;
+        const ImVec2 mouse = ImGui::GetMousePos();
+        if (hovered || active) hover = MD_CLAMP((int32_t)floorf((mouse.x - x0) / slot), 0, (int32_t)S - 1);
+
+        const float sel_x = x0 + slot * ((float)rsp.selected + 0.5f);
+        for (size_t s = 0; s < S; ++s) {
+            const float cx = x0 + slot * ((float)s + 0.5f);
+            const bool selected = (int32_t)s == rsp.selected;
+            const double f = states.f((int32_t)s);
+            if (selected || (int32_t)s == hover) {
+                const float half = MD_MAX(slot * 0.5f, 5.0f);
+                dl->AddRectFilled({ cx - half, p0.y }, { cx + half, p0.y + h }, selected ? IM_COL32(60, 130, 220, 40) : IM_COL32(0, 0, 0, 14));
+            }
+            // square root: a dark state is still a visible stub, a bright one does not flatten the rest
+            const float bh = MD_MAX(2.0f, (float)sqrt(f_max > 0.0 ? MD_MAX(f / f_max, 0.0) : 0.0) * max_h);
+            dl->AddRectFilled({ cx - bar_w * 0.5f, p0.y + base_y - bh }, { cx + bar_w * 0.5f, p0.y + base_y }, selected ? IM_COL32(50, 60, 78, 255) : IM_COL32(136, 146, 164, 255));
+
+            const QuantumChemistry::Flow::StripEntry& e = flow.strip[s];
+            const float gw = MD_MIN(slot * 0.72f, em * 3.0f);
+            const ImVec2 g0 = { cx - gw * 0.5f, p0.y + gauge_y }, g1 = { cx + gw * 0.5f, p0.y + gauge_y + gauge_h };
+            dl->AddRectFilled(g0, g1, ct_track);
+            if (e.done && e.ok) {
+                const float ct = MD_CLAMP(e.ct, 0.0f, 1.0f);
+                if (gw >= 8.0f) dl->AddRectFilled(g0, { g0.x + gw * ct, g1.y }, ct_col);
+                else dl->AddRectFilled(g0, g1, ImGui::GetColorU32(ct_col, ct));     // too narrow for a length: a shade
+            }
+
+            if (with_energy) snprintf(label, sizeof(label), "S%zu %.2f eV", s + 1, states.ev((int32_t)s));
+            else snprintf(label, sizeof(label), "S%zu", s + 1);
+            const float tw = text_w(label);
+            const bool clear = selected || s % every == 0;
+            // the selected state's is always there, and those it would run into are not
+            const bool under = !selected && every > 1 && fabsf(cx - sel_x) < tw + 5.0f;
+            if (clear && !under) {
+                const float tx = MD_CLAMP(cx - tw * 0.5f, p0.x + gutter, p0.x + w - tw - 1.0f);
+                dl->AddText(font, small, { tx, p0.y + label_y }, selected ? flow.style.text_color : dim, label);
+            }
+        }
+        dl->AddRect(p0, p0 + ImVec2(w, h), IM_COL32(0, 0, 0, 22));
+        dl->PopClipRect();
 
         if (hover >= 0) {
+            if (active) flow_select_state(hover);
+            else if (ImGui::GetIO().MouseWheel != 0.0f) flow_select_state(rsp.selected + (ImGui::GetIO().MouseWheel < 0.0f ? 1 : -1));
+
             const QuantumChemistry::Flow::StripEntry& e = flow.strip[hover];
-            char details[160] = "computing...";
+            char details[160] = "Charge transfer not computed yet";
             if (e.done && e.ok) {
-                snprintf(details, sizeof(details), "Charge transfer %.0f%% (between units)\nHole to particle %.2f \xc3\x85\nNTO pairs %.1f",
+                snprintf(details, sizeof(details), "Charge transfer   %.0f%%\nHole to particle  %.2f \xc3\x85\nOrbital pairs     %.1f",
                          100.0f * e.ct, e.distance, e.pr);
             } else if (e.done) {
-                snprintf(details, sizeof(details), "no NTO pairs");
+                snprintf(details, sizeof(details), "No orbital pairs in the file");
             }
-            const double ev = (size_t)hover < num_e ? ene[hover] * HARTREE_TO_EV : 0.0;
-            const double fo = (size_t)hover < num_f ? osc[hover] : 0.0;
-            ImGui::SetTooltip("S%d   %.3f eV   f = %.4f\n%s\n\nClick to select", hover + 1, ev, fo, details);
-            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) rsp.selected = hover;
+            ImGui::SetTooltip("S%d   %.3f eV   f = %.4f\n%s", hover + 1, states.ev(hover), states.f(hover), details);
         }
     }
 
@@ -11486,8 +11635,11 @@ struct QuantumChemistry : viamd::EventHandler {
             const flow_node_t* node = flow_cut_node(&flow.cut, &flow.graph, end[side]);
             snprintf(info[side], 64, "%.*s", node ? (int)node->label.len : 0, node && node->label.ptr ? node->label.ptr : "");
         }
-        if (n > 1) {
-            snprintf(sub, sub_cap, "pair %zu of %zu, %.0f%% of the ribbon (%.1f%%)", j + 1, n, sum > 0.0 ? 100.0 * w[j] / sum : 0.0, 100.0 * l->weight);
+        // of the pairs that carry any of it: most of the rest are round off
+        size_t carry = 0;
+        while (carry < n && w[carry] >= 0.005 * sum) ++carry;
+        if (carry > 1) {
+            snprintf(sub, sub_cap, "pair %zu of %zu, %.0f%% of the ribbon (%.1f%%)", j + 1, MD_MAX(carry, j + 1), sum > 0.0 ? 100.0 * w[j] / sum : 0.0, 100.0 * l->weight);
         } else {
             snprintf(sub, sub_cap, "the ribbon's one pair (%.1f%%)", 100.0 * l->weight);
         }
@@ -11585,6 +11737,12 @@ struct QuantumChemistry : viamd::EventHandler {
         const ImVec2 sz = r[0].GetSize();
         if (sz.x < 16.0f || sz.y < 16.0f || !ctv.initialized) return;
 
+        if (ctv.framed && (sz.x != ctv.framed_size.x || sz.y != ctv.framed_size.y)) {
+            // with the views' size, at once: only what the user does moves
+            ctv.framed_size = sz;
+            ctv.target = ctv_framed_view(state.mold.sys, sz);
+            ctv.camera = ctv.target;
+        }
         camera_animate(&ctv.camera, ctv.target, state.app.timing.delta_s);
 
         // What to show: the selected state once it has meshes, the last state shown until then
@@ -11649,8 +11807,14 @@ struct QuantumChemistry : viamd::EventHandler {
                 .camera = ctv.camera,
                 .trackball_param = state.view.trackball_param,
             };
+            const ViewTransform before = ctv.target;
             InteractionSurfaceViewTransformResult view_result = interaction_surface_view_transform_apply(&ctv.target, surface, view_args);
-            if (view_result.reset_requested) ctv.target = default_view;
+            if (memcmp(&before, &ctv.target, sizeof(before)) != 0) ctv.framed = false;
+            if (view_result.reset_requested) {
+                ctv.framed = true;
+                ctv.framed_size = sz;
+                ctv.target = ctv_framed_view(state.mold.sys, sz);
+            }
             if (surface.hovered) {
                 InteractionSurfaceHitArgs hit_args = {
                     .picking_surface = &ctv.picking_surface,
@@ -11774,6 +11938,231 @@ struct QuantumChemistry : viamd::EventHandler {
         }
     }
 
+    void draw_flow_settings() {
+        ImGui::PushItemWidth(ImGui::GetFontSize() * 9.0f);
+        ImGui::SeparatorText("Diagram");
+        ImGui::Checkbox("State strip", &flow.show_strip);
+        ImGui::SetItemTooltip("Every excited state above the diagram: a bar for its oscillator strength, and under it\n"
+                              "how much of it is charge transfer between the fragments.");
+        ImGui::Checkbox("Legend", &flow.show_legend);
+        ImGui::Checkbox("Colour by side", &flow.style.color_by_side);
+        ImGui::SetItemTooltip("Hole nodes in one colour, particle nodes in another, ribbons in a third.\n"
+                              "Off: every node in its own colour, ribbons blending between them.");
+        ImGui::BeginDisabled(flow.style.color_by_side);
+        ImGui::Checkbox("Colour the labels", &flow.style.color_labels);
+        ImGui::EndDisabled();
+        ImGui::SliderFloat("Bar width", &flow.bar_width, 6.0f, 40.0f, "%.0f px");
+        ImGui::SliderFloat("Row gap", &flow.style.row_gap_px, 0.0f, 6.0f, "%.1f px");
+        ImGui::SetItemTooltip("Between the rows of a group, and between ribbons.");
+        ImGui::SliderFloat("Fill", &flow.style.node_fill_tint, 0.0f, 0.6f, "%.2f");
+        ImGui::SetItemTooltip("How much of a bar's colour fills it. 0 is white.");
+        ImGui::SliderFloat("Local fill", &flow.style.self_alpha, 0.0f, 1.0f, "%.2f");
+        ImGui::SetItemTooltip("How strongly the local excitation inside a bar is filled in.");
+
+        ImGui::SeparatorText("Ribbons");
+        ImGui::Checkbox("Labels", &flow.style.show_ribbon_labels);
+        ImGui::SetItemTooltip("The share of every ribbon thick enough to carry it.");
+        ImGui::SliderFloat("Opacity", &flow.style.ribbon_alpha, 0.05f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Curvature", &flow.style.ribbon_curvature, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Hide under", &flow.style.ribbon_min_px, 0.0f, 6.0f, "%.1f px");
+        ImGui::SetItemTooltip("A ribbon thinner than this is not drawn - it reads as noise rather\n"
+                              "than as a quantity. The flow is still in the model and still counted.");
+
+        ImGui::SeparatorText("3D views");
+        ImGui::Checkbox("Show", &ctv.show);
+        ImGui::BeginDisabled(!ctv.show);
+        ImGui::SameLine();
+        ImGui::Checkbox("Below the diagram", &ctv.below);
+        float iso = (float)ctv.iso_val;
+        if (ImGui::SliderFloat("Iso value", &iso, 0.005f, 0.2f, "%.3f", ImGuiSliderFlags_Logarithmic)) ctv.iso_val = iso;
+        ImGui::SetItemTooltip("Orbitals are drawn at plus and minus it, densities at its square, as the\n"
+                              "transition analysis draws them.");
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        if (ImGui::BeginMenu("Advanced")) {
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 9.0f);
+            ImGui::SliderFloat("Border width", &flow.style.border_width, 0.5f, 4.0f, "%.1f px");
+            ImGui::SliderFloat("Group gap", &flow.params.node_gap, 0.0f, 0.1f, "%.3f");
+            ImGui::SetItemTooltip("Between the outermost groups of a column, as a share of its height.");
+            ImGui::SliderInt("Ribbon segments", &flow.style.ribbon_segments, 4, 64);
+            ImGui::BeginDisabled(flow.params.order != FLOW_ORDER_BARYCENTRE);
+            int sweeps = (int)flow.params.barycentre_sweeps;
+            if (ImGui::SliderInt("Crossing sweeps", &sweeps, 0, 4)) {
+                flow.params.barycentre_sweeps = (uint32_t)MD_MAX(0, sweeps);
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Only used by the 'Fewest crossings' row order.");
+            float other_pct = flow.cut.other_max * 100.0f;
+            if (ImGui::SliderFloat("Others cap", &other_pct, 1.0f, 100.0f, "%.0f%%")) {
+                flow.cut.other_max = other_pct * 0.01f;
+                flow_cut_resolve(&flow.cut, &flow.graph);
+            }
+            ImGui::SetItemTooltip("The most a single 'Others' may hold. Below 100%% folding stops early,\n"
+                                  "which means rows under 'Fold below' STAY on screen. Leave it at 100%%\n"
+                                  "unless you want that.");
+            ImGui::SliderInt("3D cache", &ctv.cache_entries, 4, 128, "%d entries");
+            ImGui::SetItemTooltip("States' densities and orbital pairs kept as meshes, so that switching between them\n"
+                                  "shows them at once. The selected state's neighbours are prepared ahead.");
+            ImGui::PopItemWidth();
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Reset the look")) {
+            const QuantumChemistry::Flow def = {};
+            flow.style          = def.style;
+            flow.bar_width      = def.bar_width;
+            flow.params.node_gap = def.params.node_gap;
+            flow.show_strip     = def.show_strip;
+            flow.show_legend    = def.show_legend;
+        }
+        ImGui::SetItemTooltip("The strip, the legend, the bars and the ribbons as they come. What is open,\n"
+                              "the rows and the 3D views stay as they are.");
+        ImGui::PopItemWidth();
+    }
+
+    // What there is to choose over and over: the state, what the diagram is of, how much of it, and the 3D views.
+    // The rest is in the menus. One row in the window's first size; narrower, what does not fit goes to the next.
+    void draw_flow_toolbar(ApplicationState& state) {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const bool fragments = flow.mode == FLOW_MODE_FRAGMENTS;
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        const float group_gap = style.ItemSpacing.x * 2.0f;
+        auto button_w = [&](const char* label) { return ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f; };
+        auto next = [&](float width) {
+            if (ImGui::GetItemRectMax().x + group_gap + width <= right) ImGui::SameLine(0.0f, group_gap);
+        };
+
+        // The state: one back, all of them, one on
+        {
+            const StateNumbers states = es_state_numbers(state.mold.sys);
+            char label[96];
+            auto describe = [&](int32_t s) {
+                if (states.num_ene) snprintf(label, sizeof(label), "S%d  %.2f eV", s + 1, states.ev(s));
+                else snprintf(label, sizeof(label), "S%d", s + 1);
+            };
+            const float h = ImGui::GetFrameHeight();
+            ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+            ImGui::BeginDisabled(rsp.selected <= 0);
+            if (ImGui::ArrowButtonEx("##state_prev", ImGuiDir_Left, ImVec2(h, h))) flow_select_state(rsp.selected - 1);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("The state before (left arrow)");
+            ImGui::PopItemFlag();
+
+            ImGui::SameLine(0.0f, 1.0f);
+            ImGui::SetNextItemWidth(ImGui::CalcTextSize("S00  00.00 eV").x + style.FramePadding.x * 2.0f + h);
+            describe(rsp.selected);
+            if (ImGui::BeginCombo("##state", rsp.selected >= 0 ? label : "No state", ImGuiComboFlags_HeightLarge)) {
+                for (int32_t s = 0; s < (int32_t)num_excited; ++s) {
+                    describe(s);
+                    size_t len = strlen(label);
+                    if (states.num_osc) len += snprintf(label + len, sizeof(label) - len, "   f %.3f", states.f(s));
+                    if ((size_t)s < md_array_size(flow.strip) && flow.strip[s].done && flow.strip[s].ok) {
+                        snprintf(label + len, sizeof(label) - len, "   CT %.0f%%", 100.0f * flow.strip[s].ct);
+                    }
+                    if (ImGui::Selectable(label, s == rsp.selected)) flow_select_state(s);
+                    if (s == rsp.selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SetItemTooltip("The excited state. Also the left and right arrows, or the strip below.");
+
+            ImGui::SameLine(0.0f, 1.0f);
+            ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+            ImGui::BeginDisabled(rsp.selected + 1 >= (int32_t)num_excited);
+            if (ImGui::ArrowButtonEx("##state_next", ImGuiDir_Right, ImVec2(h, h))) flow_select_state(rsp.selected + 1);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("The next state (right arrow)");
+            ImGui::PopItemFlag();
+        }
+
+        next(button_w(flow_mode_str[0]) + button_w(flow_mode_str[1]) + 1.0f);
+        {
+            static const int modes[] = { FLOW_MODE_FRAGMENTS, FLOW_MODE_ORBITALS };
+            static const char* const tips[] = {
+                "Where the excitation takes its electron from (left) and where it puts it (right), as the\n"
+                "exact charge transfer numbers in the Lowdin basis. Local excitation fills the bars;\n"
+                "ribbons are transfer.",
+                "Which molecular orbitals the state's natural transition orbital (NTO) pairs are built from.\n"
+                "Every ribbon there is exact too.",
+            };
+            int mode = (int)flow.mode;
+            if (density_map_segmented("##route", flow_mode_str, modes, FLOW_MODE_COUNT, &mode, tips, false)) flow.mode = (flow_mode_t)mode;
+        }
+
+        static const char* rows_label = "Rows " ICON_FA_CARET_DOWN;
+        next(button_w(rows_label));
+        if (ImGui::Button(rows_label)) ImGui::OpenPopup("##flow_rows");
+        ImGui::SetItemTooltip("How many rows, in what order, and what is open");
+        if (ImGui::BeginPopup("##flow_rows")) {
+            ImGui::PushItemWidth(ImGui::GetFontSize() * 9.0f);
+            if (fragments) {
+                // Moving it is asking for it: what was opened by hand goes
+                if (ImGui::SliderInt("At most", &flow.max_rows, 2, 40, "%d rows")) flow_open_auto();
+                ImGui::SetItemTooltip("How many rows a column may show. Fragments open on their own, the heaviest\n"
+                                      "first, until the next would not fit - so the detail goes where the hole and\n"
+                                      "the particle are. Once you open or close one yourself, only what you open\n"
+                                      "and close changes, until you move this or press Automatic.");
+            } else {
+                ImGui::SliderFloat("Even sizes", &flow.size_normalize, 0.0f, 1.0f, "%.2f");
+                ImGui::SetItemTooltip("Flattens the orbital columns' heights so a 1%% channel is still big\n"
+                                      "enough to read and click. Ribbons keep their true widths and simply\n"
+                                      "taper into the column.");
+            }
+            float threshold_pct = flow.cut.threshold * 100.0f;
+            if (ImGui::SliderFloat("Fold below", &threshold_pct, 0.0f, 25.0f, "%.1f%%")) {
+                flow.cut.threshold = threshold_pct * 0.01f;
+                flow_cut_resolve(&flow.cut, &flow.graph);
+            }
+            ImGui::SetItemTooltip("Share of a COLUMN, not of the whole diagram. Siblings below it fold into\n"
+                                  "an 'Others' inside their parent; double click that to draw them.");
+            // In flow_order_t's order
+            static const char* order_str[] = { "By contribution", "Fewest crossings", "As listed" };
+            int order = (int)flow.params.order;
+            if (ImGui::Combo("Order", &order, order_str, IM_ARRAYSIZE(order_str))) flow.params.order = (flow_order_t)order;
+            ImGui::SetItemTooltip("Rows within a column. 'As listed' keeps the fragments in the same order\n"
+                                  "on both sides, so a straight band is local and a slanted one is transfer.\n"
+                                  "'By contribution' puts the largest at the top. In both, rows keep their\n"
+                                  "places as you open and close others; 'Fewest crossings' may move them.");
+            if (fragments) {
+                ImGui::Separator();
+                if (ImGui::Button("Open all")) flow_open_all();
+                ImGui::SameLine();
+                if (ImGui::Button("Close all")) flow_close_all();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!flow.by_hand && flow.cut.other_expanded == 0 && md_bitmask_count(&flow.cut.other_open) == 0);
+                if (ImGui::Button("Automatic")) flow_open_auto();
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("Forget what was opened and closed by hand: the number of rows decides again.");
+                ImGui::TextDisabled(flow.by_hand ? "Open: as you left it" : "Open: the heaviest, within the rows");
+            }
+            ImGui::PopItemWidth();
+            ImGui::EndPopup();
+        }
+
+        // To the right, when on the first row
+        static const char* views_label = ICON_FA_CUBE " 3D";
+        const float help_w = ImGui::CalcTextSize("(?)").x;
+        const float tail = button_w(views_label) + style.ItemSpacing.x + help_w;
+        next(tail);
+        ImGui::SetCursorScreenPos(ImVec2(MD_MAX(ImGui::GetCursorScreenPos().x, right - tail), ImGui::GetCursorScreenPos().y));
+        const bool on = ctv.show;
+        if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        if (ImGui::Button(views_label)) ctv.show = !ctv.show;
+        if (on) ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("The molecule in two views next to the diagram: the hole density left, the particle\n"
+                              "density right. Drag the line between them and the diagram to share out the height.\n\n"
+                              "Rest the cursor on a ribbon for the orbital pair that carries it (the stripe under\n"
+                              "the cursor, where there are several); click it to keep it there. In the orbital\n"
+                              "route, an NTO pair.");
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("(?)");
+        ImGui::SetItemTooltip("Drag to pan, wheel to zoom, double click on empty space for the whole diagram.\n"
+                              "Click an arrow, or double click a bar, to open or close it.\n"
+                              "Shift+click or shift+drag selects atoms, with the right button deselects them.\n"
+                              "Right click for groups and more. Left and right arrows change the state.");
+    }
+
     void draw_flow_window(ApplicationState& state) {
         if (!flow.show_window) return;
 
@@ -11781,19 +12170,12 @@ struct QuantumChemistry : viamd::EventHandler {
         if (num_excited_states == 0) return;
 
         if (!flow.cut.alloc) {
+            const flow_cut_t settings = flow.cut;
             flow_cut_init(&flow.cut, arena);
+            flow.cut.threshold = settings.threshold;
+            flow.cut.other_max = settings.other_max;
+            flow.cut.other_expanded = settings.other_expanded;
             flow_layout_init(&flow.layout, arena);
-            flow.params = flow_layout_params_default();
-            // The same fragments in the same order on both sides: a straight band is local, a
-            // slanted one is transfer.
-            flow.params.order = FLOW_ORDER_GRAPH;
-            // Thin bars: the labels sit outside them, and the width between belongs to the ribbons
-            flow.params.node_thickness = flow.bar_width;
-            flow.cut.threshold = flow.initial_threshold;
-            // Uncapped on purpose. A cap makes "Show above 1%" stop being true - folding halts
-            // early and the LARGEST sub-threshold rows stay on screen, with nothing to tell the
-            // reader why. A big "Others" is fine now that it opens.
-            flow.cut.other_max = 1.0f;
             flow_build_label_storage(state.mold.sys);
         }
 
@@ -11855,186 +12237,22 @@ struct QuantumChemistry : viamd::EventHandler {
                     ImGui::EndMenu();
                 }
                 if (ImGui::BeginMenu("Settings")) {
-                    ImGui::Checkbox("Colour by side", &flow.style.color_by_side);
-                    ImGui::SetItemTooltip("Hole nodes in one colour, particle nodes in another, ribbons in a third.\n"
-                                          "Off: every node in its own colour, ribbons blending between them.");
-                    ImGui::BeginDisabled(flow.style.color_by_side);
-                    ImGui::Checkbox("Colour the labels", &flow.style.color_labels);
-                    ImGui::EndDisabled();
-                    ImGui::SliderFloat("Node tint", &flow.style.node_fill_tint, 0.0f, 0.6f);
-                    ImGui::SetItemTooltip("How much of a node's colour fills its interior. 0 is white.");
-                    ImGui::SliderFloat("Border width", &flow.style.border_width, 0.5f, 4.0f, "%.1f px");
-                    ImGui::Checkbox("Ribbon labels", &flow.style.show_ribbon_labels);
-                    ImGui::SetItemTooltip("The share of every ribbon thick enough to carry it, at its middle.");
-                    ImGui::Checkbox("Legend", &flow.show_legend);
-                    ImGui::Separator();
-                    ImGui::SliderFloat("Ribbon opacity", &flow.style.ribbon_alpha, 0.05f, 1.0f);
-                    ImGui::SliderFloat("Ribbon curvature", &flow.style.ribbon_curvature, 0.0f, 1.0f);
-                    ImGui::SliderInt("Ribbon segments", &flow.style.ribbon_segments, 4, 64);
-                    ImGui::Separator();
-                    ImGui::SliderFloat("Bar width", &flow.params.node_thickness, 0.01f, 0.25f);
-                    ImGui::SliderFloat("Node gap", &flow.params.node_gap, 0.0f, 0.1f);
-                    ImGui::BeginDisabled(flow.params.order != FLOW_ORDER_BARYCENTRE);
-                    int sweeps = (int)flow.params.barycentre_sweeps;
-                    if (ImGui::SliderInt("Crossing sweeps", &sweeps, 0, 4)) {
-                        flow.params.barycentre_sweeps = (uint32_t)MD_MAX(0, sweeps);
-                    }
-                    ImGui::EndDisabled();
-                    ImGui::SetItemTooltip("Only used by the 'Fewest crossings' row order.");
-                    ImGui::Separator();
-                    ImGui::Checkbox("State strip", &flow.show_strip);
-                    ImGui::SetItemTooltip("Every excited state above the diagram: bar height the oscillator strength,\n"
-                                          "colour the charge transfer between the automatic units.");
-                    ImGui::SliderFloat("Local fill opacity", &flow.style.self_alpha, 0.0f, 1.0f);
-                    ImGui::SetItemTooltip("How strongly the local excitation inside a node is filled in.");
-                    {
-                        float other_pct = flow.cut.other_max * 100.0f;
-                        if (ImGui::SliderFloat("Others cap", &other_pct, 1.0f, 100.0f, "%.0f%%")) {
-                            flow.cut.other_max = other_pct * 0.01f;
-                            flow_cut_resolve(&flow.cut, &flow.graph);
-                        }
-                        ImGui::SetItemTooltip("The most a single 'Others' may hold. Below 100%% folding stops early,\n"
-                                              "which means rows under 'Fold below' STAY on screen. Leave it at 100%%\n"
-                                              "unless you want that.");
-                    }
-                    ImGui::SliderFloat("Hide ribbons under", &flow.style.ribbon_min_px, 0.0f, 6.0f, "%.1f px");
-                    ImGui::SetItemTooltip("A ribbon thinner than this is not drawn - it reads as noise rather\n"
-                                          "than as a quantity. The flow is still in the model and still counted.");
-                    ImGui::Separator();
-                    ImGui::Checkbox("3D views", &ctv.show);
-                    ImGui::BeginDisabled(!ctv.show);
-                    ImGui::Checkbox("Below the diagram", &ctv.below);
-                    ImGui::SetItemTooltip("The 3D views under the diagram instead of over it.");
-                    ImGui::SliderFloat("View height", &ctv.height_frac, 0.2f, 0.8f, "%.2f");
-                    ImGui::SetItemTooltip("Of the height the views and the diagram share.");
-                    float iso = (float)ctv.iso_val;
-                    if (ImGui::SliderFloat("Iso value", &iso, 0.005f, 0.2f, "%.3f", ImGuiSliderFlags_Logarithmic)) ctv.iso_val = iso;
-                    ImGui::SetItemTooltip("Orbitals are drawn at plus and minus it, densities at its square, as the\n"
-                                          "transition analysis draws them.");
-                    ImGui::SliderInt("Cache", &ctv.cache_entries, 4, 128, "%d entries");
-                    ImGui::SetItemTooltip("States' densities and orbital pairs kept as meshes, so that switching between them\n"
-                                          "shows them at once. The selected state's neighbours are prepared ahead.");
-                    ImGui::EndDisabled();
+                    draw_flow_settings();
                     ImGui::EndMenu();
                 }
                 ImGui::EndMenuBar();
             }
 
-            ImGui::PushItemWidth(160.0f);
-            int state_idx = rsp.selected + 1;
-            if (ImGui::SliderInt("State", &state_idx, 1, (int)num_excited_states)) {
-                rsp.selected = state_idx - 1;
-            }
-            ImGui::PopItemWidth();
+            draw_flow_toolbar(state);
 
-            ImGui::SameLine();
-            ImGui::PushItemWidth(130.0f);
-            int mode = (int)flow.mode;
-            if (ImGui::Combo("Route", &mode, flow_mode_str, FLOW_MODE_COUNT)) {
-                flow.mode = (flow_mode_t)mode;
-            }
-            ImGui::SetItemTooltip("'Fragments': where the excitation takes its electron from (left) and\n"
-                                  "where it puts it (right), as the exact charge transfer numbers in the\n"
-                                  "Lowdin basis. Local excitation fills the nodes; bands are transfer.\n"
-                                  "'Orbitals': which canonical MOs the NTO pairs are built from.\n"
-                                  "Every band there is exact too.");
-            ImGui::PopItemWidth();
-
-            const bool fragments = flow.mode == FLOW_MODE_FRAGMENTS;
-            if (fragments) {
-                ImGui::SameLine();
-                ImGui::PushItemWidth(120.0f);
-                if (ImGui::SliderInt("Rows", &flow.max_rows, 2, 40)) {
-                    flow.cut.max_rows = (uint32_t)flow.max_rows;
-                    flow_cut_resolve(&flow.cut, &flow.graph);
-                }
-                ImGui::SetItemTooltip("How many rows a column may show. Fragments open on their own, the\n"
-                                      "heaviest first, until the next would not fit - so the detail goes where\n"
-                                      "the hole and the particle are. What you open or close yourself stays so.");
-                ImGui::PopItemWidth();
-            }
-
-            ImGui::SameLine();
-            ImGui::PushItemWidth(120.0f);
-            float threshold_pct = flow.cut.threshold * 100.0f;
-            if (ImGui::SliderFloat("Fold below", &threshold_pct, 0.0f, 25.0f, "%.1f%%")) {
-                flow.cut.threshold = threshold_pct * 0.01f;
-                flow_cut_resolve(&flow.cut, &flow.graph);
-            }
-            ImGui::SetItemTooltip("Share of a COLUMN, not of the whole diagram. Siblings below it fold into\n"
-                                  "an 'Others' inside their parent; double click that to draw them.");
-            ImGui::PopItemWidth();
-
-            if (!fragments) {
-                ImGui::SameLine();
-                ImGui::PushItemWidth(120.0f);
-                ImGui::SliderFloat("Even sizes", &flow.size_normalize, 0.0f, 1.0f, "%.2f");
-                ImGui::SetItemTooltip("Flattens the orbital columns' heights so a 1%% channel is still big\n"
-                                      "enough to read and click. Ribbons keep their true widths and simply\n"
-                                      "taper into the column.");
-                ImGui::PopItemWidth();
-            }
-
-            if (fragments) {
-                ImGui::SameLine();
-                if (ImGui::Button("Expand all")) {
-                    flow_cut_expand_all(&flow.cut, &flow.graph);
-                    md_bitmask_clear(&flow.cut.collapsed);
-                    flow_cut_resolve(&flow.cut, &flow.graph);
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Collapse all")) {
-                    md_bitmask_clear(&flow.cut.expanded);
-                    for (size_t i = 0; i < md_array_size(flow.graph.nodes); ++i) {
-                        if (!flow_node_is_leaf(&flow.graph, (uint32_t)i)) md_bitmask_set_bit(&flow.cut.collapsed, (uint32_t)i);
-                    }
-                    flow_cut_resolve(&flow.cut, &flow.graph);
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Auto")) {
-                    flow_cut_clear_pins(&flow.cut);
-                    md_bitmask_clear(&flow.cut.other_open);
-                    flow.cut.other_expanded = 0;
-                    flow_cut_resolve(&flow.cut, &flow.graph);
-                }
-                ImGui::SetItemTooltip("Forget what was opened and closed by hand: the row budget decides again.");
-            }
-
-            ImGui::SameLine();
-            ImGui::PushItemWidth(150.0f);
-            int order = (int)flow.params.order;
-            // In flow_order_t's order
-            static const char* order_str[] = { "By contribution", "Fewest crossings", "As listed" };
-            if (ImGui::Combo("Order", &order, order_str, IM_ARRAYSIZE(order_str))) {
-                flow.params.order = (flow_order_t)order;
-            }
-            ImGui::SetItemTooltip("Rows within a column. 'As listed' keeps the fragments in the same order\n"
-                                  "on both sides, so a straight band is local and a slanted one is transfer.\n"
-                                  "'By contribution' puts the largest at the top. Either way a group's\n"
-                                  "atoms stay together inside the group's slot.");
-            ImGui::PopItemWidth();
-
-            ImGui::SameLine();
-            ImGui::Checkbox("3D", &ctv.show);
-            ImGui::SetItemTooltip("The molecule in two views next to the diagram: the hole density left, the particle\n"
-                                  "density right, from the state's NTO pairs. The states are prepared in the\n"
-                                  "background, so switching between them does not wait. Above or below the\n"
-                                  "diagram, and how high, under Settings.\n\n"
-                                  "Rest the cursor on a ribbon for the orbital pair that carries it (the stripe\n"
-                                  "under the cursor, where there are several); click it to keep it there, click\n"
-                                  "it again, empty space or Esc to let go. In the orbital route, an NTO pair.");
-
-            ImGui::SameLine();
-            ImGui::TextDisabled("(?)");
-            ImGui::SetItemTooltip("Left drag pans, wheel zooms at the cursor.\n"
-                                  "Shift+left selects, shift+right deselects - click one item,\n"
-                                  "or drag a box over several. Shift+right on empty space clears.\n"
-                                  "Double click opens a node; double click on empty space refits.\n"
-                                  "Right click for group actions on the selection.");
-
+            // Between the strip, the 3D views and the diagram, the same everywhere: a thin line, no margin
+            const float view_gap = 2.0f;
+            ImRect split_line = {};     // to be lit, over what is drawn next to it
 
             if (flow.show_strip) {
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, view_gap));
                 draw_flow_strip(state);
+                ImGui::PopStyleVar();
             }
 
             // The 3D views, when on, take a row of their own over (or under) the diagram, split down the middle: the
@@ -12042,7 +12260,6 @@ struct QuantumChemistry : viamd::EventHandler {
             // are left out.
             const ImVec2 area_p0 = ImGui::GetCursorScreenPos();
             const ImVec2 area_sz = ImGui::GetContentRegionAvail();
-            const float view_gap = 4.0f;
             ImVec2 view_sz = {};
             bool show_views = false;
             if (ctv.show && ctv.initialized) {
@@ -12055,13 +12272,36 @@ struct QuantumChemistry : viamd::EventHandler {
             const ImVec2 canvas_sz = { MD_MAX(area_sz.x, 64.0f), MD_MAX(area_sz.y - view_take, 64.0f) };
             const ImVec2 canvas_p1 = canvas_p0 + canvas_sz;
 
-            // The canvas has another shape with the views than without: what fitted the one does not fit the other
-            if (show_views != ctv.laid_out) {
-                ctv.laid_out = show_views;
-                flow.fit_requested = true;
+            // Left and right step through the states while the window has the focus and nothing in it uses the keys. Taken
+            // from the keyboard navigation, and from the timeline, which steps its frames with them.
+            if (ImGui::IsWindowFocused() && !ImGui::IsAnyItemActive() && num_excited_states > 1) {
+                const ImGuiID owner = ImGui::GetID("##flow_state_keys");
+                const ImGuiKey keys[2] = { ImGuiKey_LeftArrow, ImGuiKey_RightArrow };
+                for (int i = 0; i < 2; ++i) {
+                    ImGui::SetKeyOwner(keys[i], owner);
+                    if (ImGui::IsKeyPressed(keys[i], ImGuiInputFlags_Repeat, owner)) flow_select_state(rsp.selected + (i ? 1 : -1));
+                }
             }
 
             if (show_views) {
+                // The line between the views and the diagram: drag it to share the height out, double click for halves.
+                // Before both, which it reaches into to be easy to take hold of.
+                {
+                    const float line_y = ctv.below ? canvas_p1.y : canvas_p0.y - view_gap;
+                    const float grab = 4.0f;
+                    ImGui::SetCursorScreenPos(ImVec2(area_p0.x, line_y - grab));
+                    ImGui::InvisibleButton("##flow_split", ImVec2(MD_MAX(area_sz.x, 1.0f), view_gap + 2.0f * grab));
+                    if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+                        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+                        split_line = ImRect(ImVec2(area_p0.x, line_y), ImVec2(area_p0.x + area_sz.x, line_y + view_gap));
+                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                            ctv.height_frac = 0.5f;
+                        } else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                            const float at = (ImGui::GetMousePos().y - area_p0.y) / MD_MAX(area_sz.y, 1.0f);
+                            ctv.height_frac = MD_CLAMP(ctv.below ? 1.0f - at : at, 0.2f, 0.8f);
+                        }
+                    }
+                }
                 const float view_y = ctv.below ? canvas_p1.y + view_gap : area_p0.y;
                 const ImVec2 view_p0[2] = { { area_p0.x, view_y }, { canvas_p1.x - view_sz.x, view_y } };
                 const ImRect view_rect[2] = {
@@ -12113,16 +12353,24 @@ struct QuantumChemistry : viamd::EventHandler {
 
             ImGuiIO& io = ImGui::GetIO();
 
+            FlowAnnotations notes = {};
+            FlowNotesText notes_text;
+            flow_annotations(&notes, &notes_text, state.mold.sys);
+
+            // Laid out in graph space and framed in the canvas as it is now; the pan and zoom go on top.
+            FlowView view = {};
+            flow_layout_framed(&flow.layout, &view, &flow.unit_width, notes, canvas_p0, canvas_p1, false);
+            const ImVec2 view_area = view.area_max - view.area_min;
+
             // Zoom about the cursor. Screen = area + (p * zoom + pan) * size, so the graph point
             // under the pointer is p = (rel - pan) / zoom, and holding it fixed across a zoom
             // change means pan' = rel - p * zoom'. That is an ASSIGNMENT, not an increment - the
             // increment form leaves an extra pan term in and the view creeps toward the corner.
             if (canvas_hovered && io.MouseWheel != 0.0f) {
-                const ImVec2 rel = (io.MousePos - canvas_p0) / canvas_sz;
-                const md_float2_t p = { (rel.x - flow.pan.x) / flow.zoom, (rel.y - flow.pan.y) / flow.zoom };
-                flow.zoom = MD_CLAMP(flow.zoom * (1.0f + io.MouseWheel * 0.12f), 0.25f, 12.0f);
-                flow.pan.x = rel.x - p.x * flow.zoom;
-                flow.pan.y = rel.y - p.y * flow.zoom;
+                const ImVec2 rel = (io.MousePos - view.area_min) / view_area;
+                const ImVec2 p = (rel - flow.pan) / flow.zoom;
+                flow.zoom = MD_CLAMP(flow.zoom * powf(1.12f, io.MouseWheel), 0.5f, 12.0f);
+                flow.pan = rel - p * flow.zoom;
             }
 
             // Left drag pans. Selection moved onto shift, so the plain drag is free for the thing
@@ -12132,33 +12380,15 @@ struct QuantumChemistry : viamd::EventHandler {
                                  (ImGui::IsMouseDragging(ImGuiMouseButton_Left) ||
                                   ImGui::IsMouseDragging(ImGuiMouseButton_Middle) ||
                                   ImGui::IsMouseDragging(ImGuiMouseButton_Right))) {
-                flow.pan.x += io.MouseDelta.x / canvas_sz.x;
-                flow.pan.y += io.MouseDelta.y / canvas_sz.y;
+                flow.pan += io.MouseDelta / view_area;
             }
-
-            // Map the slider onto a per-column exponent. Orbital columns get it; fragment columns stay
-            // proportional, because their proportions ARE the charge transfer.
+            // Never out of sight: some of it stays in the canvas
             {
-                const float e = 1.0f - flow.size_normalize * 0.85f;   // 1.0 .. 0.15
-                for (uint32_t c = 0; c < FLOW_MAX_COLUMNS; ++c) {
-                    flow.params.weight_exponent[c] = (flow.mode == FLOW_MODE_ORBITALS) ? e : 1.0f;
-                }
+                const ImVec2 lo = view.area_min + flow.pan * view_area, hi = lo + view_area * flow.zoom;
+                const ImVec2 keep = ImMin(canvas_sz * 0.25f, ImVec2(120.0f, 120.0f));
+                flow.pan += (ImMax(canvas_p0 + keep - hi, ImVec2(0, 0)) + ImMin(canvas_p1 - keep - lo, ImVec2(0, 0))) / view_area;
             }
-
-            flow_layout_compute(&flow.layout, &flow.graph, &flow.cut, &flow.params);
-            flow_layout_indent(&flow.layout, &flow.graph, &flow.cut, flow.style.level_gap);
-
-            // The layout lives in graph space and knows nothing about pan or zoom, so fitting
-            // after it is computed costs nothing and needs no second pass.
-            if (flow.fit_requested) {
-                flow.fit_requested = false;
-                flow_fit_view(canvas_sz);
-            }
-
-            FlowView view = {};
-            view.area_min = canvas_p0;
-            view.area_max = canvas_p1;
-            view.pan  = { flow.pan.x, flow.pan.y };
+            view.pan  = flow.pan;
             view.zoom = flow.zoom;
 
             // Node state is DERIVED from the application masks every frame rather than stored.
@@ -12258,14 +12488,11 @@ struct QuantumChemistry : viamd::EventHandler {
             stripes.frac      = flow.stripe_frac;
             stripes.num_links = md_array_size(flow.stripe_offset) ? md_array_size(flow.stripe_offset) - 1 : 0;
 
-            FlowAnnotations notes = {};
-            char subtitle[96];
-            flow_annotations(&notes, subtitle, sizeof(subtitle));
-
             draw_list->PushClipRect(canvas_p0, canvas_p1, true);
             const FlowHit hit = flow_draw_imgui(draw_list, view, &flow.graph, &flow.cut, &flow.layout,
                                                 flow.style, emphasis, &stripes, &notes);
             draw_list->PopClipRect();
+            if (split_line.GetWidth() > 0.0f) draw_list->AddRectFilled(split_line.Min, split_line.Max, ImGui::GetColorU32(ImGuiCol_SeparatorActive));
 
             flow.hover = canvas_hovered ? hit : FlowHit{};
 
@@ -12287,8 +12514,7 @@ struct QuantumChemistry : viamd::EventHandler {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < 16.0f) {
                     const uint32_t idx = (uint32_t)hit.toggle;
-                    flow_cut_pin(&flow.cut, &flow.graph, idx, !flow_cut_is_open(&flow.cut, idx));
-                    flow_cut_resolve(&flow.cut, &flow.graph);
+                    flow_set_open(idx, !flow_cut_is_open(&flow.cut, idx));
                 }
             }
             if (canvas_hovered && hit.subtitle && flow.mode == FLOW_MODE_FRAGMENTS) {
@@ -12377,16 +12603,32 @@ struct QuantumChemistry : viamd::EventHandler {
                 ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
                 io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] < 16.0f)
             {
+                flow.context_node = hit.node;
                 ImGui::OpenPopup("##flow_context");
             }
 
             if (ImGui::BeginPopup("##flow_context")) {
-                const size_t num_selected = md_bitmask_count(&state.selection.selection_mask);
-                if (num_selected == 0) {
-                    ImGui::TextDisabled("No atoms selected");
+                // What was clicked, first
+                const flow_node_t* node = flow.context_node >= 0 ? flow_cut_node(&flow.cut, &flow.graph, (uint32_t)flow.context_node) : nullptr;
+                if (node) {
+                    const uint32_t idx = (uint32_t)flow.context_node;
+                    ImGui::TextDisabled("%.*s", (int)node->label.len, node->label.ptr ? node->label.ptr : "");
+                    if (idx < md_array_size(flow.graph.nodes) && !flow_node_is_leaf(&flow.graph, idx)) {
+                        const bool open = flow_cut_is_open(&flow.cut, idx);
+                        if (ImGui::MenuItem(open ? "Close" : "Open")) {
+                            flow_set_open(idx, !open);
+                            flow.context_node = -1;
+                        }
+                    }
+                }
+                if (node && flow.context_node >= 0) {
+                    const uint32_t idx = (uint32_t)flow.context_node;
+                    if (ImGui::MenuItem("Select", "Shift+click")) flow_set_selected(state, idx, true);
+                    if (ImGui::MenuItem("Deselect", "Shift+right click")) flow_set_selected(state, idx, false);
                     ImGui::Separator();
-                    ImGui::TextDisabled("Shift+click or shift+drag to select");
-                } else {
+                }
+                const size_t num_selected = md_bitmask_count(&state.selection.selection_mask);
+                if (num_selected > 0) {
                     ImGui::Text("%zu atom%s selected", num_selected, num_selected == 1 ? "" : "s");
                     ImGui::Separator();
 
@@ -12409,6 +12651,16 @@ struct QuantumChemistry : viamd::EventHandler {
                     if (ImGui::MenuItem("Clear selection")) {
                         flow_clear_selection(state);
                     }
+                    ImGui::Separator();
+                }
+                if (flow.mode == FLOW_MODE_FRAGMENTS) {
+                    if (ImGui::MenuItem("Open all"))  flow_open_all();
+                    if (ImGui::MenuItem("Close all")) flow_close_all();
+                    if (ImGui::MenuItem("Open automatically")) flow_open_auto();
+                }
+                if (ImGui::MenuItem("Whole diagram", "Double click", false, flow.zoom != 1.0f || flow.pan.x != 0.0f || flow.pan.y != 0.0f)) {
+                    flow.pan = {0, 0};
+                    flow.zoom = 1.0f;
                 }
                 ImGui::EndPopup();
             }
@@ -12434,20 +12686,19 @@ struct QuantumChemistry : viamd::EventHandler {
                     // Of a fragment's share, what stays on it (drawn inside the node) and what moves
                     char local[96] = "";
                     if (flow.mode == FLOW_MODE_FRAGMENTS && node->weight > 0.0f) {
-                        const float self = flow_node_self_weight((uint32_t)hit.node);
+                        const float self = MD_MIN(flow_node_self_weight((uint32_t)hit.node), node->weight);     // sums round
                         snprintf(local, sizeof(local), "\n%.1f%% of it local, %.1f%% %s",
                                  100.0f * self / node->weight, 100.0f * (1.0f - self / node->weight),
                                  node->column == 0 ? "transferred away" : "transferred in");
                     }
                     if (has_children) {
                         const bool open = flow_cut_is_open(&flow.cut, (uint32_t)hit.node);
-                        // a group with an arrow (its band) says so; a fragment of atoms has none
-                        bool has_arrow = flow_node_is_container(&flow.graph, &flow.cut, (uint32_t)hit.node);
-                        for (size_t b = 0; b < md_array_size(flow.layout.bands); ++b) has_arrow |= flow.layout.bands[b].node == (uint32_t)hit.node;
-                        ImGui::SetTooltip("%.*s\n%.1f%% of the %s%s\n\n%s to %s",
+                        uint32_t parts = 0;
+                        for (size_t i = (size_t)hit.node + 1; i < md_array_size(flow.graph.nodes); ++i) parts += flow.graph.nodes[i].parent == (uint32_t)hit.node;
+                        ImGui::SetTooltip("%.*s\n%.1f%% of the %s%s\n\n%s to %s its %u part%s",
                             (int)node->label.len, node->label.ptr, node->weight * 100.0f, what, local,
-                            has_arrow ? "Click the arrow, or double click," : "Double click",
-                            open ? "collapse" : "open it");
+                            hit.has_arrow ? "Click the arrow, or double click," : "Double click",
+                            open ? "close" : "open", parts, parts == 1 ? "" : "s");
                     } else {
                         ImGui::SetTooltip("%.*s\n%.1f%% of the %s%s",
                             (int)node->label.len, node->label.ptr, node->weight * 100.0f, what, local);
@@ -12464,7 +12715,7 @@ struct QuantumChemistry : viamd::EventHandler {
                 // Double click opens or closes a node - including an "Others", which opens by drawing
                 // its members individually. That is what lets the threshold hide things honestly:
                 // everything below it goes, and you can still look. What the user opens or closes is
-                // PINNED, so the row budget leaves it as it is; a fragment is pinned on both sides.
+                // on both sides, and nothing else opens, closes or moves for it (flow_set_open).
                 // Not on an arrow: its two clicks have already closed and opened it again
                 if (!io.KeyShift && hit.toggle < 0 && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     const uint32_t idx = (uint32_t)hit.node;
@@ -12473,8 +12724,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         flow_cut_open_other(&flow.cut, &flow.graph, n, true);
                         flow_cut_resolve(&flow.cut, &flow.graph);
                     } else if (idx < md_array_size(flow.graph.nodes) && !flow_node_is_leaf(&flow.graph, idx)) {
-                        flow_cut_pin(&flow.cut, &flow.graph, idx, !flow_cut_is_open(&flow.cut, idx));
-                        flow_cut_resolve(&flow.cut, &flow.graph);
+                        flow_set_open(idx, !flow_cut_is_open(&flow.cut, idx));
                     } else if (n && flow_cut_is_other_open_for(&flow.cut, n)) {
                         // Double clicking a member of an opened "Others" folds it again - the pair of
                         // gestures is symmetric, since the "Others" itself is gone while open.
@@ -12482,6 +12732,10 @@ struct QuantumChemistry : viamd::EventHandler {
                         flow_cut_open_other(&flow.cut, &flow.graph, &other, false);
                         flow_cut_set_other_expanded(&flow.cut, n->column, false);
                         flow_cut_resolve(&flow.cut, &flow.graph);
+                    } else if (n && n->parent != FLOW_INVALID_INDEX) {
+                        // Nothing to open: closes what it is a part of, so that a second double click in the same
+                        // place undoes the first
+                        flow_set_open(n->parent, false);
                     }
                 }
             } else if (canvas_hovered && hit.node < 0 && hit.link < 0) {
@@ -12495,10 +12749,11 @@ struct QuantumChemistry : viamd::EventHandler {
                 // Empty space: double click reframes. A button for this would occupy toolbar room
                 // permanently to undo something that only occasionally needs undoing.
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    flow_fit_view(canvas_sz);
+                    flow.pan = {0, 0};
+                    flow.zoom = 1.0f;
                 }
             }
-            if (canvas_hovered && hit.link >= 0) {
+            if (canvas_hovered && hit.link >= 0 && !region_preview) {
                 const flow_link_t* link = flow.cut.links + hit.link;
                 const flow_node_t* src = flow_cut_node(&flow.cut, &flow.graph, link->src);
                 const flow_node_t* dst = flow_cut_node(&flow.cut, &flow.graph, link->dst);
@@ -12507,7 +12762,9 @@ struct QuantumChemistry : viamd::EventHandler {
                     char pairs[160] = "";
                     const size_t num_links = md_array_size(flow.stripe_offset) ? md_array_size(flow.stripe_offset) - 1 : 0;
                     if ((size_t)hit.link < num_links) {
-                        const uint32_t beg = flow.stripe_offset[hit.link], end = flow.stripe_offset[hit.link + 1];
+                        const uint32_t beg = flow.stripe_offset[hit.link];
+                        uint32_t end = flow.stripe_offset[hit.link + 1];
+                        while (end > beg + 1 && flow.stripe_frac[end - 1] < 0.005f) --end;     // largest first
                         if (end - beg >= 2) {
                             int len = snprintf(pairs, sizeof(pairs), "\nCarried by %u orbital pairs:", end - beg);
                             for (uint32_t j = beg; j < end && len > 0 && (size_t)len < sizeof(pairs); ++j) {
@@ -12518,7 +12775,7 @@ struct QuantumChemistry : viamd::EventHandler {
                             }
                         }
                     }
-                    ImGui::SetTooltip("%.*s  ->  %.*s\n%.2f%%%s",
+                    ImGui::SetTooltip("%.*s \xE2\x86\x92 %.*s\n%.1f%% of the excitation%s",
                         (int)src->label.len, src->label.ptr,
                         (int)dst->label.len, dst->label.ptr,
                         link->weight * 100.0f, pairs);
@@ -12528,11 +12785,11 @@ struct QuantumChemistry : viamd::EventHandler {
         ImGui::End();
 
         if (export_requested) {
-            export_flow_diagram(ImVec2(1024, 640));
+            export_flow_diagram(state.mold.sys, ImVec2(1024, 640));
         }
     }
 
-    bool export_flow_diagram(ImVec2 size) {
+    bool export_flow_diagram(const md_system_t& sys, ImVec2 size) {
         if (!flow.built) {
             MD_LOG_ERROR("Charge transfer export failed: no diagram to export");
             return false;
@@ -12543,30 +12800,27 @@ struct QuantumChemistry : viamd::EventHandler {
             return false;
         }
 
-        md_temp_scope_t temp = md_temp_begin();
-        MD_DEFER { md_temp_end(temp); };
+        // An arena of its own: the scene and the layout grow inside procedures with temporary scopes of their own,
+        // which would take back what they added to the thread's
+        md_allocator_i* alloc = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
+        MD_DEFER { md_arena_allocator_destroy(alloc); };
 
         vg_scene_t scene = {};
-        vg_scene_init(&scene, { size.x, size.y }, md_temp_allocator(temp));
+        vg_scene_init(&scene, { size.x, size.y }, alloc);
 
         // The export draws the SAME layout the screen does, at a different size. That is the
         // point of keeping layout separate from drawing: there is no second implementation to
         // drift out of agreement with the first.
         flow_layout_t layout = {};
-        flow_layout_init(&layout, md_temp_allocator(temp));
-        flow_layout_compute(&layout, &flow.graph, &flow.cut, &flow.params);
-        flow_layout_indent(&layout, &flow.graph, &flow.cut, flow.style.level_gap);
+        flow_layout_init(&layout, alloc);
 
         FlowAnnotations notes = {};
-        char subtitle[96];
-        flow_annotations(&notes, subtitle, sizeof(subtitle));
+        FlowNotesText notes_text;
+        flow_annotations(&notes, &notes_text, sys);
 
         FlowView view = {};
-        view.area_min = { 0.0f, 0.0f };
-        view.area_max = size;
-        md_float2_t pan = {};
-        flow_fit(&pan, &view.zoom, layout, size, flow_measure_margins_vg(&flow.graph, &flow.cut, &layout, flow.style, &notes));
-        view.pan = { pan.x, pan.y };
+        float unit_width = 0.0f;
+        flow_layout_framed(&layout, &view, &unit_width, notes, { 0.0f, 0.0f }, size, true);
 
         // the page under it, so the file reads the same in any viewer's theme
         vg_add_rect_filled(&scene, { 0.0f, 0.0f }, { size.x, size.y }, VG_COLOR_RGB(255, 255, 255), 0.0f);

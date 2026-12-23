@@ -21,6 +21,40 @@ ImVec2 flow_view_to_screen(const FlowView& view, md_float2_t graph_point) {
         view.area_min.y + (graph_point.y * view.zoom + view.pan.y) * size.y);
 }
 
+void flow_view_frame(FlowView* view, const flow_layout_t* layout, const FlowMargins& m, ImVec2 min, ImVec2 max) {
+    view->area_min = min;
+    view->area_max = max;
+    if (!layout || md_array_size(layout->nodes) == 0) return;
+
+    ImVec2 bb_min = { FLT_MAX, FLT_MAX }, bb_max = { -FLT_MAX, -FLT_MAX };
+    for (size_t i = 0; i < md_array_size(layout->nodes); ++i) {
+        const flow_layout_node_t* n = layout->nodes + i;
+        bb_min = ImMin(bb_min, ImVec2(n->min.x, n->min.y));
+        bb_max = ImMax(bb_max, ImVec2(n->max.x, n->max.y));
+    }
+    // the outermost level is a root's, a row or the band over its rows
+    for (size_t i = 0; i < md_array_size(layout->bands); ++i) {
+        bb_min.x = ImMin(bb_min.x, layout->bands[i].min.x);
+        bb_max.x = ImMax(bb_max.x, layout->bands[i].max.x);
+    }
+    const ImVec2 bb = ImMax(bb_max - bb_min, ImVec2(1.0e-4f, 1.0e-4f));
+
+    // a plain margin as well, so the diagram is not welded to the canvas's edge
+    const float edge = 10.0f;
+    const ImVec2 beg  = min + ImVec2(edge + m.left, edge + m.top);
+    const ImVec2 room = ImMax(max - ImVec2(edge + m.right, edge + m.bottom) - beg, ImVec2(48.0f, 32.0f));
+    const ImVec2 unit = room / bb;
+    view->area_min = beg - bb_min * unit;
+    view->area_max = view->area_min + unit;
+}
+
+// Moves two edges towards each other by half the gap, by no more than a fifth of what is between them each
+static void flow_inset(float* y0, float* y1, float gap) {
+    const float d = ImMin(gap * 0.5f, ImAbs(*y1 - *y0) * 0.2f) * (*y1 >= *y0 ? 1.0f : -1.0f);
+    *y0 += d;
+    *y1 -= d;
+}
+
 // A ribbon edge is a cubic with horizontal tangents at both ends: it leaves its source flat and
 // arrives at its destination flat, which is what makes a Sankey read as flow rather than as
 // wires. 'curvature' slides between a straight line and a full S.
@@ -359,24 +393,13 @@ static uint32_t flow_depth(const flow_graph_t* graph, const flow_node_t* node) {
     return d;
 }
 
-bool flow_node_is_container(const flow_graph_t* graph, const flow_cut_t* cut, uint32_t cut_idx) {
-    const size_t n = md_array_size(graph->nodes);
-    if (cut_idx >= n) return false;     // an "Others" opens by its own rules
-    (void)cut;
-    for (size_t j = 0; j < n; ++j) {
-        const uint32_t p = graph->nodes[j].parent;
-        if (p < n && graph->nodes[p].parent == cut_idx) return true;    // a grandchild
-    }
-    return false;
-}
-
-// The same for every graph node at once: out[i] for graph node i
+// Whether each graph node opens into others: what has an arrow to open or close it by
 static void flow_containers(bool* out, const flow_graph_t* graph) {
     const size_t n = md_array_size(graph->nodes);
     for (size_t i = 0; i < n; ++i) out[i] = false;
-    for (size_t j = 0; j < n; ++j) {
-        const uint32_t p = graph->nodes[j].parent;
-        if (p < n && graph->nodes[p].parent < n) out[graph->nodes[p].parent] = true;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t p = graph->nodes[i].parent;
+        if (p < n) out[p] = true;
     }
 }
 
@@ -389,7 +412,7 @@ void flow_layout_indent(flow_layout_t* layout, const flow_graph_t* graph, const 
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
 
-    // The deepest row of each side, and a level's pitch (a bar and the gap)
+    // The deepest level of each side, and a level's pitch (a bar and the gap)
     uint32_t* depth = md_temp_alloc_array(temp, uint32_t, num_nodes);
     int32_t max_depth[3] = { -1, -1, -1 };
     float pitch[3] = { 0, 0, 0 };
@@ -397,13 +420,18 @@ void flow_layout_indent(flow_layout_t* layout, const flow_graph_t* graph, const 
         const flow_node_t* node = flow_cut_node(cut, graph, layout->nodes[i].cut_idx);
         depth[i] = node ? flow_depth(graph, node) : 0;
         const int s = node ? flow_side_index(flow_column_side(node->column, C)) : 1;
-        max_depth[s] = MD_MAX(max_depth[s], (int32_t)depth[i]);
         pitch[s] = (layout->nodes[i].max.x - layout->nodes[i].min.x) * (1.0f + gap);
     }
-    for (size_t i = 0; i < md_array_size(layout->bands); ++i) {
-        const flow_layout_band_t* b = layout->bands + i;
-        const int s = flow_side_index(flow_column_side(b->column, C));
-        max_depth[s] = MD_MAX(max_depth[s], (int32_t)b->depth);
+    {
+        // a node follows its parent, so its depth is one more than one already known
+        const size_t n = md_array_size(graph->nodes);
+        uint32_t* d = md_temp_alloc_array(temp, uint32_t, n ? n : 1);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t p = graph->nodes[i].parent;
+            d[i] = p < i ? d[p] + 1 : 0;
+            const int s = flow_side_index(flow_column_side(graph->nodes[i].column, C));
+            max_depth[s] = MD_MAX(max_depth[s], (int32_t)d[i]);
+        }
     }
     auto shift = [&](int side, uint32_t d) -> float {
         if (side == 0) return 0.0f;
@@ -477,28 +505,79 @@ static void flow_label_lines(FlowLabel* lb, const FlowCanvas& cv, const flow_nod
     }
 }
 
+// Where the labels of one outer column go: each at its node's height, or as near to it as they all go without
+// overlapping, no further than about a line from its node, where it would name the wrong row. Where they do not all fit
+// the least go unnamed (the tooltip has them). 'idx' are the column's labels from the top, 'centre' and 'half' their
+// nodes, 'lo' and 'hi' what they stay within.
+static void flow_place_labels(md_temp_scope_t temp, FlowLabel* labels, const uint32_t* idx, size_t n, const float* centre, const float* half,
+                              const float* weight, float lo, float hi, float line_h)
+{
+    if (n == 0) return;
+    const float gap = 1.0f;
+    uint32_t* keep  = md_temp_alloc_array(temp, uint32_t, n);   // into idx
+    bool* dropped = md_temp_alloc_zero_array(temp, bool, n);
+
+    // What cannot fit whatever its place goes first
+    size_t left = n;
+    float total = 0.0f;
+    for (size_t i = 0; i < n; ++i) total += labels[idx[i]].height + gap;
+    while (left > 1 && total > (hi - lo) + line_h) {
+        size_t least = n;
+        for (size_t i = 0; i < n; ++i) if (!dropped[i] && (least == n || weight[i] < weight[least])) least = i;
+        dropped[least] = true;
+        total -= labels[idx[least]].height + gap;
+        --left;
+    }
+
+    // Least squares under "each below the one before": in z = top - (heights before it) that is a nondecreasing
+    // sequence nearest to the wanted one, which pooling adjacent violators finds in one pass.
+    struct Block { float sum; uint32_t count; uint32_t beg; };
+    Block* blocks = md_temp_alloc_array(temp, Block, n);
+    while (left > 0) {
+        size_t m = 0;
+        for (size_t i = 0; i < n; ++i) if (!dropped[i]) keep[m++] = (uint32_t)i;
+        float offset = 0.0f;
+        size_t nb = 0;
+        for (size_t k = 0; k < m; ++k) {
+            const FlowLabel& lb = labels[idx[keep[k]]];
+            const float z = centre[keep[k]] - lb.height * 0.5f - offset;
+            offset += lb.height + gap;
+            blocks[nb++] = { z, 1, (uint32_t)k };
+            while (nb > 1 && blocks[nb - 2].sum / blocks[nb - 2].count > blocks[nb - 1].sum / blocks[nb - 1].count) {
+                blocks[nb - 2].sum   += blocks[nb - 1].sum;
+                blocks[nb - 2].count += blocks[nb - 1].count;
+                --nb;
+            }
+        }
+        const float z_max = MD_MAX(hi - (offset - gap), lo);
+        size_t worst = n;
+        offset = 0.0f;
+        for (size_t b = 0; b < nb; ++b) {
+            const float z = ImClamp(blocks[b].sum / blocks[b].count, lo, z_max);
+            bool far = false;
+            size_t least = n;
+            for (uint32_t k = blocks[b].beg; k < blocks[b].beg + blocks[b].count; ++k) {
+                const uint32_t i = keep[k];
+                FlowLabel& lb = labels[idx[i]];
+                lb.top = z + offset;
+                offset += lb.height + gap;
+                if (fabsf(lb.top + lb.height * 0.5f - centre[i]) > half[i] + line_h * 0.9f) far = true;
+                if (least == n || weight[i] < weight[least]) least = i;
+            }
+            // one label a round and block: the rest move into the room it leaves
+            if (far) { dropped[least] = true; --left; worst = least; }
+        }
+        if (worst == n) break;
+    }
+    for (size_t i = 0; i < n; ++i) labels[idx[i]].visible = !dropped[i];
+}
+
 // The widest a node's label can be, whichever form it takes
 static float flow_label_width_any(const FlowCanvas& cv, const flow_node_t* node, const char* share_suffix = nullptr) {
     FlowLabel a = {}, b = {};
     flow_label_lines(&a, cv, node, 1.0e6f, share_suffix);
     flow_label_lines(&b, cv, node, 0.0f, share_suffix);
     return MD_MAX(a.width, b.width);
-}
-
-// What a collapsed group holds, after its share: "4 fragments"
-static void flow_member_count(char* buf, size_t cap, const FlowDrawStyle& style, uint32_t n) {
-    const char* noun = style.member_noun[n == 1 ? 0 : 1];
-    snprintf(buf, cap, "%u %s", n, noun ? noun : "");
-}
-
-// The children of every graph node, counted
-static void flow_child_counts(uint32_t* out, const flow_graph_t* graph) {
-    const size_t n = md_array_size(graph->nodes);
-    for (size_t i = 0; i < n; ++i) out[i] = 0;
-    for (size_t i = 0; i < n; ++i) {
-        const uint32_t p = graph->nodes[i].parent;
-        if (p < n) out[p] += 1;
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -527,15 +606,11 @@ static float flow_arrow_box(const FlowCanvas& cv) { return MD_MAX(8.0f, cv.small
 static const float FLOW_ARROW_PAD = 4.0f;
 
 // Whether any row of a side has an arrow beside it (container: flow_containers): that side's labels stand out by its room
-static void flow_sides_with_arrows(bool out[3], const flow_graph_t* graph, const flow_cut_t* cut, const flow_layout_t* layout,
-                                   const bool* container) {
+static void flow_sides_with_arrows(bool out[3], const flow_graph_t* graph, const bool* container) {
     out[0] = out[1] = out[2] = false;
-    const size_t n = md_array_size(graph->nodes);
-    for (size_t i = 0; i < md_array_size(layout->nodes); ++i) {
-        const uint32_t c = layout->nodes[i].cut_idx;
-        const flow_node_t* node = flow_cut_node(cut, graph, c);
-        if (!node || c >= n || !container[c]) continue;
-        const int side = flow_column_side(node->column, graph->num_columns);
+    for (size_t i = 0; i < md_array_size(graph->nodes); ++i) {
+        if (!container[i]) continue;
+        const int side = flow_column_side(graph->nodes[i].column, graph->num_columns);
         if (side != 0) out[flow_side_index(side)] = true;
     }
 }
@@ -561,7 +636,6 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
 
     // ---- the nodes on screen, their sides, their labels ----
     FlowLabel* labels = md_temp_alloc_zero_array(temp, FlowLabel, num_nodes ? num_nodes : 1);
-    float label_w[3] = { 0, 0, 0 };    // the widest label placed, per side
 
     // How far out each outer side reaches (rows at their levels, bands): the labels stand beyond, in one line, after
     // the arrows of the collapsed groups where a side has any
@@ -582,16 +656,22 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
     bool* container = md_temp_alloc_array(temp, bool, num_graph_nodes ? num_graph_nodes : 1);
     flow_containers(container, graph);
     bool arrows[3];
-    flow_sides_with_arrows(arrows, graph, cut, layout, container);
+    flow_sides_with_arrows(arrows, graph, container);
     const float arrow_box = flow_arrow_box(cv);
     auto label_out = [&](int s) { return style.label_gap_px + ((arrows[s] && cv.fill_tri) ? arrow_box + FLOW_ARROW_PAD : 0.0f); };
-
-    // A collapsed group's rows, counted for its label
-    uint32_t* num_children = md_temp_alloc_array(temp, uint32_t, num_graph_nodes ? num_graph_nodes : 1);
-    flow_child_counts(num_children, graph);
     {
-        int32_t prev_col = -1;
-        float prev_bottom = -1.0e30f;
+        uint32_t* side_idx[3];
+        float *side_centre[3], *side_half[3], *side_weight[3];
+        size_t side_n[3] = { 0, 0, 0 };
+        float side_lo[3], side_hi[3];
+        for (int s = 0; s < 3; ++s) {
+            side_idx[s]    = md_temp_alloc_array(temp, uint32_t, num_nodes ? num_nodes : 1);
+            side_centre[s] = md_temp_alloc_array(temp, float, num_nodes ? num_nodes : 1);
+            side_half[s]   = md_temp_alloc_array(temp, float, num_nodes ? num_nodes : 1);
+            side_weight[s] = md_temp_alloc_array(temp, float, num_nodes ? num_nodes : 1);
+            side_lo[s] = FLT_MAX;
+            side_hi[s] = -FLT_MAX;
+        }
         for (size_t i = 0; i < num_nodes; ++i) {
             const flow_layout_node_t* ln = layout->nodes + i;
             const flow_node_t* node = flow_cut_node(cut, graph, ln->cut_idx);
@@ -601,11 +681,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
             const float h = max.y - min.y;
             FlowLabel* lb = labels + i;
             lb->side = flow_column_side(node->column, num_columns);
-            char count[FLOW_LABEL_CAP] = "";
-            if (lb->side != 0 && ln->cut_idx < num_graph_nodes && container[ln->cut_idx]) {
-                flow_member_count(count, sizeof(count), style, num_children[ln->cut_idx]);
-            }
-            flow_label_lines(lb, cv, node, h, count);
+            flow_label_lines(lb, cv, node, h);
             const float centre = (min.y + max.y) * 0.5f;
             if (lb->side == 0) {
                 // on the bar: only when it fits its height
@@ -615,21 +691,27 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
                 lb->visible = true;
                 continue;
             }
-            if ((int32_t)node->column != prev_col) { prev_col = (int32_t)node->column; prev_bottom = -1.0e30f; }
-            float top = MD_MAX(centre - lb->height * 0.5f, prev_bottom + 1.0f);
-            // pushed off its own node: it would name the wrong row
-            if (top > max.y + 1.0f) continue;
-            lb->top = top;
             const int s = flow_side_index(lb->side);
             lb->anchor_x = lb->side < 0 ? outer[0] - label_out(s) : outer[2] + label_out(s);
-            lb->visible = true;
-            prev_bottom = top + lb->height;
-            label_w[flow_side_index(lb->side)] = MD_MAX(label_w[flow_side_index(lb->side)], lb->width);
+            lb->top = centre - lb->height * 0.5f;
+            const size_t k = side_n[s]++;
+            side_idx[s][k]    = (uint32_t)i;
+            side_centre[s][k] = centre;
+            side_half[s][k]   = h * 0.5f;
+            side_weight[s][k] = node->weight;
+            side_lo[s] = MD_MIN(side_lo[s], min.y);
+            side_hi[s] = MD_MAX(side_hi[s], max.y);
+        }
+        const float line = flow_line_h(cv.small_size);
+        for (int s = 0; s < 3; s += 2) {
+            // from the top of the column to its bottom: clear of the captions over it and the legend under it
+            flow_place_labels(temp, labels, side_idx[s], side_n[s], side_centre[s], side_half[s], side_weight[s],
+                              side_lo[s] - line * 0.25f, side_hi[s] + line * 0.25f, line);
         }
     }
 
     // ---- ribbons, under everything ----
-    struct RibbonLabel { ImVec2 mid; float thick; uint32_t link; };
+    struct RibbonLabel { ImVec2 p0, p1, q0, q1; float thick; uint32_t link; };
     RibbonLabel* rlabels = md_temp_alloc_array(temp, RibbonLabel, num_ribbons ? num_ribbons : 1);
     size_t num_rlabels = 0;
 
@@ -641,14 +723,16 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
         const flow_node_t* dst = flow_cut_node(cut, graph, link->dst);
         if (!src || !dst) continue;
 
-        const ImVec2 p0 = flow_view_to_screen(view, r->p0);
-        const ImVec2 p1 = flow_view_to_screen(view, r->p1);
-        const ImVec2 q0 = flow_view_to_screen(view, r->q0);
-        const ImVec2 q1 = flow_view_to_screen(view, r->q1);
+        ImVec2 p0 = flow_view_to_screen(view, r->p0);
+        ImVec2 p1 = flow_view_to_screen(view, r->p1);
+        ImVec2 q0 = flow_view_to_screen(view, r->q0);
+        ImVec2 q1 = flow_view_to_screen(view, r->q1);
 
         // Too thin to read as a quantity: skip it rather than lay another hair over the picture.
         // The hit test goes with it - a ribbon nobody can see should not be hoverable either.
         if (ImAbs(p1.y - p0.y) < style.ribbon_min_px && ImAbs(q1.y - q0.y) < style.ribbon_min_px) continue;
+        flow_inset(&p0.y, &p1.y, style.row_gap_px);
+        flow_inset(&q0.y, &q1.y, style.row_gap_px);
 
         const bool direct = (int32_t)r->link_idx == emphasis.hover_link
             || (int32_t)link->src == emphasis.hover_node || (int32_t)link->dst == emphasis.hover_node
@@ -692,7 +776,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
             const ImVec2 bot = flow_edge_point(p1, q1, style.ribbon_curvature, 0.5f);
             const float thick = ImAbs(bot.y - top.y);
             if (thick >= style.ribbon_label_min_px) {
-                rlabels[num_rlabels++] = { ImVec2((top.x + bot.x) * 0.5f, (top.y + bot.y) * 0.5f), thick, r->link_idx };
+                rlabels[num_rlabels++] = { p0, p1, q0, q1, thick, r->link_idx };
             }
         }
     }
@@ -710,6 +794,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
         // at its level (flow_layout_indent), as wide as a bar
         ImVec2 band_min = flow_view_to_screen(view, b->min);
         ImVec2 band_max = flow_view_to_screen(view, b->max);
+        flow_inset(&band_min.y, &band_max.y, style.row_gap_px);
         const float band_w = band_max.x - band_min.x;
         // never shorter than its arrow: a group of one small row is still a thing to close
         if (cv.fill_tri && band_max.y - band_min.y < band_w) {
@@ -730,6 +815,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
 
         if (mouse.x >= band_min.x && mouse.x <= band_max.x && mouse.y >= band_min.y && mouse.y <= band_max.y) {
             hit.node = (int32_t)b->node;
+            hit.has_arrow = cv.fill_tri != nullptr;
             hit.link = -1;
             hit.stripe = -1;
         }
@@ -762,6 +848,8 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
         if (!node) continue;
         const ImVec2 min = flow_view_to_screen(view, ln->min);
         const ImVec2 max = flow_view_to_screen(view, ln->max);
+        ImVec2 dmin = min, dmax = max;      // as drawn; the cursor has all of it
+        flow_inset(&dmin.y, &dmax.y, style.row_gap_px);
         const int side = labels[i].side;
 
         const uint8_t node_state = flow_state_of(emphasis, ln->cut_idx);
@@ -772,7 +860,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
         const float alpha = touched ? 1.0f : style.dim_factor;
 
         const md_float4_t base = flow_node_base_color(style, node, side);
-        cv.fill_rect(cv.user, min, max, flow_toward_white(base, style.node_fill_tint * (touched ? 1.0f : 0.5f)), style.node_rounding);
+        cv.fill_rect(cv.user, dmin, dmax, flow_toward_white(base, style.node_fill_tint * (touched ? 1.0f : 0.5f)), style.node_rounding);
 
         // The node's self flow, solid over its stub: the part that stays put
         for (size_t j = 0; j < num_ribbons; ++j) {
@@ -785,7 +873,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
             else continue;
             const float y0 = flow_view_to_screen(view, a).y;
             const float y1 = flow_view_to_screen(view, b).y;
-            cv.fill_rect(cv.user, { min.x, ImMin(y0, y1) }, { max.x, ImMax(y0, y1) }, flow_with_alpha(base, style.self_alpha * alpha), 0.0f);
+            cv.fill_rect(cv.user, { min.x, ImMax(ImMin(y0, y1), dmin.y) }, { max.x, ImMin(ImMax(y0, y1), dmax.y) }, flow_with_alpha(base, style.self_alpha * alpha), 0.0f);
         }
 
         // State is the border's weight, in the node's own colour: fully selected heaviest, then partial,
@@ -795,18 +883,23 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
                           : hovered  ? style.border_width_hover
                                      : style.border_width;
         const md_float4_t border = style.color_by_side ? flow_scale_rgb(base, 0.78f) : flow_visible_border(base);
-        cv.stroke_rect(cv.user, min, max, flow_with_alpha(border, alpha), style.node_rounding, width);
+        cv.stroke_rect(cv.user, dmin, dmax, flow_with_alpha(border, alpha), style.node_rounding, width);
 
+        // A closed group has its arrow beside its label, or beside a bar tall enough for it: those of rows too small for
+        // either would lie over each other
+        const FlowLabel* lb = labels + i;
+        const bool has_arrow = cv.fill_tri && side != 0 && ln->cut_idx < num_graph_nodes && container[ln->cut_idx]
+                               && (lb->visible || max.y - min.y >= arrow_box);
         if (mouse.x >= min.x && mouse.x <= max.x && mouse.y >= min.y && mouse.y <= max.y) {
             hit.node = (int32_t)ln->cut_idx;
+            hit.has_arrow = has_arrow;
             hit.link = -1;  // a node under the cursor wins over the ribbons behind it
             hit.stripe = -1;
         }
 
         // ---- a collapsed group's arrow: between the bars and its label, pointing the way it opens (in, towards the
         // ribbons). One click on it opens the group, on both sides. ----
-        const FlowLabel* lb = labels + i;
-        if (cv.fill_tri && side != 0 && ln->cut_idx < num_graph_nodes && container[ln->cut_idx]) {
+        if (has_arrow) {
             const int s = flow_side_index(side);
             const float cx = side < 0 ? outer[0] - style.label_gap_px * 0.5f - arrow_box * 0.5f
                                       : outer[2] + style.label_gap_px * 0.5f + arrow_box * 0.5f;
@@ -816,6 +909,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
             if (arrow_hovered) {
                 hit.toggle = (int32_t)ln->cut_idx;
                 hit.node = (int32_t)ln->cut_idx;
+                hit.has_arrow = true;
                 hit.link = -1;
                 hit.stripe = -1;
             }
@@ -856,25 +950,55 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
             snprintf(main, sizeof(main), "%.1f%%", link->weight * 100.0f);
             if (rl.thick >= style.ribbon_sublabel_min_px && stripes && stripes->offset && rl.link < stripes->num_links) {
                 const uint32_t n = stripes->offset[rl.link + 1] - stripes->offset[rl.link];
-                if (n == 1)     snprintf(sub, sizeof(sub), "1 block NTO");
-                else if (n > 1) snprintf(sub, sizeof(sub), "%u block NTOs, largest %.0f%%", n, 100.0f * stripes->frac[stripes->offset[rl.link]]);
+                const float largest = n ? stripes->frac[stripes->offset[rl.link]] : 1.0f;
+                if (n > 1 && largest < 0.995f) snprintf(sub, sizeof(sub), "%u orbital pairs, largest %.0f%%", n, 100.0f * largest);
             }
             const float wm = cv.measure(cv.user, main, cv.base_size);
             const float ws = sub[0] ? cv.measure(cv.user, sub, cv.small_size) : 0.0f;
             const float h = flow_line_h(cv.base_size) + (sub[0] ? flow_line_h(cv.small_size) : 0.0f);
             const float w = MD_MAX(wm, ws);
-            const ImVec2 bmin = { rl.mid.x - w * 0.5f, rl.mid.y - h * 0.5f };
-            const ImVec2 bmax = { rl.mid.x + w * 0.5f, rl.mid.y + h * 0.5f };
-            bool clash = false;
-            for (size_t k = 0; k < num_placed && !clash; ++k) {
-                clash = bmin.x < placed_max[k].x && bmax.x > placed_min[k].x && bmin.y < placed_max[k].y && bmax.y > placed_min[k].y;
+            // At the ribbon's middle, or further along it where fewer others cross it: under several, a share could be
+            // any of theirs, and is left to the tooltip.
+            static const float along[] = { 0.5f, 0.36f, 0.64f, 0.24f, 0.76f };
+            ImVec2 bmin = {}, bmax = {};
+            float mid_x = 0.0f;
+            int fewest = 2;
+            for (int a = 0; a < IM_ARRAYSIZE(along) && fewest > 0; ++a) {
+                const ImVec2 top = flow_edge_point(rl.p0, rl.q0, style.ribbon_curvature, along[a]);
+                const ImVec2 bot = flow_edge_point(rl.p1, rl.q1, style.ribbon_curvature, along[a]);
+                if (ImAbs(bot.y - top.y) < style.ribbon_label_min_px) continue;
+                const ImVec2 mid = (top + bot) * 0.5f;
+                const ImVec2 lo = { mid.x - w * 0.5f, mid.y - h * 0.5f }, hi = { mid.x + w * 0.5f, mid.y + h * 0.5f };
+                bool clear = true;
+                for (size_t k = 0; k < num_placed && clear; ++k) {
+                    clear = !(lo.x < placed_max[k].x + 6.0f && hi.x + 6.0f > placed_min[k].x && lo.y < placed_max[k].y + 2.0f && hi.y + 2.0f > placed_min[k].y);
+                }
+                if (!clear) continue;
+                int crossing = 0;
+                for (size_t k = 0; k < md_array_size(layout->ribbons); ++k) {
+                    const flow_layout_ribbon_t* o = layout->ribbons + k;
+                    if (o->link_idx == rl.link || (o->flags & FLOW_RIBBON_FLAG_SELF)) continue;
+                    const ImVec2 p0 = flow_view_to_screen(view, o->p0), p1 = flow_view_to_screen(view, o->p1);
+                    const ImVec2 q0 = flow_view_to_screen(view, o->q0), q1 = flow_view_to_screen(view, o->q1);
+                    if (ImAbs(p0.x - rl.p0.x) > ImAbs(rl.q0.x - rl.p0.x) * 0.5f) continue;   // of another pair of columns
+                    const float y0 = flow_edge_point(p0, q0, style.ribbon_curvature, along[a]).y;
+                    const float y1 = flow_edge_point(p1, q1, style.ribbon_curvature, along[a]).y;
+                    if (ImAbs(y1 - y0) >= style.ribbon_min_px && ImMin(y0, y1) < hi.y - 3.0f && ImMax(y0, y1) > lo.y + 3.0f) ++crossing;
+                }
+                if (crossing < fewest) {
+                    fewest = crossing;
+                    bmin = lo;
+                    bmax = hi;
+                    mid_x = mid.x;
+                }
             }
-            if (clash) continue;
+            const bool placed = bmax.x > bmin.x;
+            if (!placed) continue;
             placed_min[num_placed] = bmin;
             placed_max[num_placed] = bmax;
             ++num_placed;
-            cv.text(cv.user, ImVec2(rl.mid.x, bmin.y), cv.base_size, text_col, 0, main);
-            if (sub[0]) cv.text(cv.user, ImVec2(rl.mid.x, bmin.y + flow_line_h(cv.base_size)), cv.small_size, text_sec, 0, sub);
+            cv.text(cv.user, ImVec2(mid_x, bmin.y), cv.base_size, text_col, 0, main);
+            if (sub[0]) cv.text(cv.user, ImVec2(mid_x, bmin.y + flow_line_h(cv.base_size)), cv.small_size, text_sec, 0, sub);
         }
     }
 
@@ -882,7 +1006,7 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
     if (notes && num_nodes > 0) {
         float col_x0[3] = { 0, 0, 0 }, col_x1[3] = { 0, 0, 0 };
         bool col_found[3] = { false, false, false };
-        float top = 1.0e30f, bottom = -1.0e30f, left = 1.0e30f;
+        float top = 1.0e30f, bottom = -1.0e30f;
         for (size_t i = 0; i < num_nodes; ++i) {
             const flow_layout_node_t* ln = layout->nodes + i;
             const flow_node_t* node = flow_cut_node(cut, graph, ln->cut_idx);
@@ -890,39 +1014,84 @@ static FlowHit flow_draw_common(const FlowCanvas& cv, const FlowView& view, cons
             const ImVec2 min = flow_view_to_screen(view, ln->min);
             const ImVec2 max = flow_view_to_screen(view, ln->max);
             const int s = flow_side_index(labels[i].side);
-            col_x0[s] = min.x; col_x1[s] = max.x; col_found[s] = true;
+            // the rows stand at their levels: a side reaches from its outermost to its innermost
+            col_x0[s] = col_found[s] ? MD_MIN(col_x0[s], min.x) : min.x;
+            col_x1[s] = col_found[s] ? MD_MAX(col_x1[s], max.x) : max.x;
+            col_found[s] = true;
             top = MD_MIN(top, min.y);
             bottom = MD_MAX(bottom, max.y);
-            left = MD_MIN(left, min.x);
         }
-        const float cap_y = top - 10.0f - cv.base_size;
+        if (col_found[0]) col_x0[0] = MD_MIN(col_x0[0], outer[0]);
+        if (col_found[2]) col_x1[2] = MD_MAX(col_x1[2], outer[2]);
+
+        const float cap_y = top - 8.0f - cv.base_size;
+        float cap_x0[3] = {}, cap_x1[3] = {};
+        // over their columns, or as far apart as their texts need
+        float cap_push = 0.0f;
+        if (col_found[0] && col_found[2] && notes->caption[0] && notes->caption[2]) {
+            const float need = (cv.measure(cv.user, notes->caption[0], cv.base_size) + cv.measure(cv.user, notes->caption[2], cv.base_size)) * 0.5f + 12.0f;
+            const float have = (col_x0[2] + col_x1[2] - col_x0[0] - col_x1[0]) * 0.5f;
+            cap_push = MD_MAX(0.0f, need - have) * 0.5f;
+        }
         for (int s = 0; s < 3; ++s) {
+            cap_x0[s] = col_x0[s];
+            cap_x1[s] = col_x1[s];
             if (!col_found[s] || !notes->caption[s]) continue;
-            cv.text(cv.user, ImVec2((col_x0[s] + col_x1[s]) * 0.5f, cap_y), cv.base_size, text_col, 0, notes->caption[s]);
+            const float w = cv.measure(cv.user, notes->caption[s], cv.base_size);
+            const float cx = (col_x0[s] + col_x1[s]) * 0.5f + cap_push * (float)(s - 1);
+            cap_x0[s] = MD_MIN(cap_x0[s], cx - w * 0.5f);
+            cap_x1[s] = MD_MAX(cap_x1[s], cx + w * 0.5f);
+            const md_float4_t col = style.color_by_side ? flow_scale_rgb(style.side_color[s], 0.8f) : text_col;
+            cv.text(cv.user, ImVec2(cx, cap_y), cv.base_size, col, 0, notes->caption[s]);
         }
         if (notes->subtitle && col_found[0] && col_found[2]) {
-            const float w = cv.measure(cv.user, notes->subtitle, cv.small_size);
             const float cx = (col_x1[0] + col_x0[2]) * 0.5f;
             // a middle column's caption takes the centre of the captions' line: the subtitle goes above it
             const float y = col_found[1] ? cap_y - flow_line_h(cv.base_size) - 2.0f : cap_y + (cv.base_size - cv.small_size) * 0.5f;
-            const ImVec2 pmin = { cx - w * 0.5f, y };
-            cv.text(cv.user, ImVec2(cx, y), cv.small_size, text_sec, 0, notes->subtitle);
-            if (mouse.x >= pmin.x && mouse.x <= pmin.x + w && mouse.y >= y && mouse.y <= y + flow_line_h(cv.small_size)) hit.subtitle = true;
+            const float room = 2.0f * MD_MIN(cx - cap_x1[0], cap_x0[2] - cx) - 16.0f;
+            const char* subtitle = notes->subtitle;
+            float w = cv.measure(cv.user, subtitle, cv.small_size);
+            if (!col_found[1] && w > room) {
+                subtitle = notes->subtitle_short;
+                w = subtitle ? cv.measure(cv.user, subtitle, cv.small_size) : 0.0f;
+                if (w > room) subtitle = nullptr;
+            }
+            if (subtitle) {
+                cv.text(cv.user, ImVec2(cx, y), cv.small_size, text_sec, 0, subtitle);
+                const float x0 = cx - w * 0.5f;
+                if (mouse.x >= x0 && mouse.x <= x0 + w && mouse.y >= y && mouse.y <= y + flow_line_h(cv.small_size)) hit.subtitle = true;
+            }
         }
         if (notes->legend_ribbon || notes->legend_local) {
-            const float y = bottom + 16.0f;
-            const float sw = 12.0f, sh = 10.0f;
+            // under the middle of the diagram
+            const float sw = 14.0f, sh = 9.0f, pad = 6.0f, between = 22.0f;
+            const float w_ribbon = notes->legend_ribbon ? sw + pad + cv.measure(cv.user, notes->legend_ribbon, cv.small_size) : 0.0f;
+            const float w_local  = notes->legend_local  ? sw + pad + cv.measure(cv.user, notes->legend_local,  cv.small_size) : 0.0f;
+            const float y = bottom + 14.0f;
             const float ty = y + sh * 0.5f - cv.small_size * 0.5f;
-            float x = left;
-            if (notes->legend_ribbon) {
-                cv.fill_rect(cv.user, { x, y }, { x + sw, y + sh }, flow_with_alpha(style.color_by_side ? style.ribbon_color : text_sec, style.ribbon_alpha), 0.0f);
-                cv.text(cv.user, ImVec2(x + sw + 6.0f, ty), cv.small_size, text_sec, -1, notes->legend_ribbon);
-                x += sw + 6.0f + cv.measure(cv.user, notes->legend_ribbon, cv.small_size) + 24.0f;
+            const float mid = col_found[0] && col_found[2] ? (col_x0[0] + col_x1[2]) * 0.5f : (view.area_min.x + view.area_max.x) * 0.5f;
+            const float w = w_ribbon + w_local + (w_ribbon > 0.0f && w_local > 0.0f ? between : 0.0f);
+            // no wider than the diagram with its labels: a tiny window would show half of it
+            float ext_x0 = col_x0[0], ext_x1 = col_x1[2];
+            for (size_t i = 0; i < num_nodes; ++i) {
+                if (!labels[i].visible) continue;
+                if (labels[i].side < 0) ext_x0 = MD_MIN(ext_x0, labels[i].anchor_x - labels[i].width);
+                if (labels[i].side > 0) ext_x1 = MD_MAX(ext_x1, labels[i].anchor_x + labels[i].width);
             }
-            if (notes->legend_local) {
-                const md_float4_t solid = style.color_by_side ? style.side_color[2] : text_sec;
-                cv.fill_rect(cv.user, { x, y }, { x + sw, y + sh }, flow_with_alpha(solid, style.self_alpha), 0.0f);
-                cv.text(cv.user, ImVec2(x + sw + 6.0f, ty), cv.small_size, text_sec, -1, notes->legend_local);
+            const bool fits = !(col_found[0] && col_found[2]) || w <= ext_x1 - ext_x0;
+            float x = mid - w * 0.5f;
+            if (fits && notes->legend_ribbon) {
+                cv.fill_rect(cv.user, { x, y }, { x + sw, y + sh }, flow_with_alpha(style.color_by_side ? style.ribbon_color : text_sec, style.ribbon_alpha), 0.0f);
+                cv.text(cv.user, ImVec2(x + sw + pad, ty), cv.small_size, text_sec, -1, notes->legend_ribbon);
+                x += w_ribbon + between;
+            }
+            if (fits && notes->legend_local) {
+                // solid in either side's colour
+                const md_float4_t a = style.color_by_side ? style.side_color[0] : text_sec;
+                const md_float4_t b = style.color_by_side ? style.side_color[2] : text_sec;
+                cv.fill_rect(cv.user, { x, y }, { x + sw * 0.5f, y + sh }, flow_with_alpha(a, style.self_alpha), 0.0f);
+                cv.fill_rect(cv.user, { x + sw * 0.5f, y }, { x + sw, y + sh }, flow_with_alpha(b, style.self_alpha), 0.0f);
+                cv.text(cv.user, ImVec2(x + sw + pad, ty), cv.small_size, text_sec, -1, notes->legend_local);
             }
         }
     }
@@ -964,24 +1133,27 @@ static FlowMargins flow_measure_common(const FlowCanvas& cv, const flow_graph_t*
     MD_DEFER { md_temp_end(temp); };
     const size_t num_graph_nodes = md_array_size(graph->nodes);
     bool*     container    = md_temp_alloc_array(temp, bool, num_graph_nodes ? num_graph_nodes : 1);
-    uint32_t* num_children = md_temp_alloc_array(temp, uint32_t, num_graph_nodes ? num_graph_nodes : 1);
     flow_containers(container, graph);
-    flow_child_counts(num_children, graph);
 
     float label_w[3] = { 0, 0, 0 };
-    for (size_t i = 0; i < md_array_size(layout->nodes); ++i) {
-        const uint32_t c = layout->nodes[i].cut_idx;
-        const flow_node_t* node = flow_cut_node(cut, graph, c);
-        if (!node) continue;
-        const int side = flow_column_side(node->column, graph->num_columns);
-        char count[FLOW_LABEL_CAP] = "";
-        if (side != 0 && c < num_graph_nodes && container[c]) flow_member_count(count, sizeof(count), style, num_children[c]);
-        const int s = flow_side_index(side);
-        label_w[s] = MD_MAX(label_w[s], flow_label_width_any(cv, node, count));
+    auto widen = [&](const flow_node_t* node) {
+        const int s = flow_side_index(flow_column_side(node->column, graph->num_columns));
+        label_w[s] = MD_MAX(label_w[s], flow_label_width_any(cv, node));
+    };
+    // every node that could have a label of its own, whatever is open: those of next to nothing are in an "Others"
+    for (size_t i = 0; i < num_graph_nodes; ++i) {
+        if (graph->nodes[i].weight >= 0.0005f) widen(graph->nodes + i);
+    }
+    flow_node_t other = {};
+    other.label = MD_STR_LIT("Others");
+    other.weight = 0.001f;
+    for (uint32_t c = 0; c < graph->num_columns; ++c) {
+        other.column = c;
+        widen(&other);
     }
     // the levels are in the layout (flow_layout_indent); outside them the arrows and the labels
     bool arrows[3];
-    flow_sides_with_arrows(arrows, graph, cut, layout, container);
+    flow_sides_with_arrows(arrows, graph, container);
     for (int s = 0; s < 3; s += 2) {
         float w = style.label_gap_px + label_w[s];
         if (arrows[s] && cv.fill_tri) w += flow_arrow_box(cv) + FLOW_ARROW_PAD;
@@ -994,10 +1166,10 @@ static FlowMargins flow_measure_common(const FlowCanvas& cv, const flow_graph_t*
             middle = node && flow_column_side(node->column, graph->num_columns) == 0;
         }
         const bool any_caption = notes->caption[0] || notes->caption[1] || notes->caption[2];
-        m.top = any_caption ? 10.0f + flow_line_h(cv.base_size) : 0.0f;
+        m.top = any_caption ? 6.0f + flow_line_h(cv.base_size) : 0.0f;
         if (notes->subtitle && middle) m.top += flow_line_h(cv.base_size) + 2.0f;
         else if (notes->subtitle && !any_caption) m.top = 10.0f + flow_line_h(cv.base_size);
-        if (notes->legend_ribbon || notes->legend_local) m.bottom = 16.0f + flow_line_h(cv.small_size);
+        if (notes->legend_ribbon || notes->legend_local) m.bottom = 10.0f + flow_line_h(cv.small_size);
     }
     return m;
 }
