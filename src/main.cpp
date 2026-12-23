@@ -481,8 +481,11 @@ static struct {
     bool  follows_late = false;         // but takes too long for it: not again until they stand still
     float follows_ms = 0.0f;
     GLsync captured = 0;                // the GPU is done with what of it is read then (ray_tracing_followed)
+    uint64_t volumes = 0;               // the volumes in it (volumes_hash)
+    uint64_t meshes = 0;                // and the isosurfaces (iso_meshes_hash)
     uint64_t given = 0;                 // what is being made of it (raytrace::scene_end), 0: nothing
     SceneDetail given_detail;
+    uint64_t given_volumes = 0, given_meshes = 0;
     uint64_t last_scene = 0, last_seen = 0;
     int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
     struct {
@@ -512,6 +515,8 @@ static bool measure_touched();
 static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max);
 static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later = false);
 static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
+static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes);
+static uint64_t volumes_hash(const ApplicationState* state);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
 static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
 
@@ -7551,10 +7556,10 @@ static uint64_t ray_tracing_scene(const ApplicationState* state, const IsoMeshSu
     return md_hash64_combine(opaque_scene_hash(state), translucent_scene_hash(state, meshes));
 }
 
-// The scene goes with the atoms: from frame to frame as they are drawn, for as long as there is time for it. Not with isosurfaces and
-// volumes, which are of one frame or made anew for each. This before the image is begun, so that the GPU is done with it by the time
-// that it is read (ray_tracing_followed), and goes on with the image meanwhile
-static bool ray_tracing_follow(ApplicationState* state) {
+// The scene goes with the atoms: from frame to frame as they are drawn, for as long as there is time for it. Its isosurfaces go
+// with them where they are made anew, every few frames. Not with volumes, unless they stay as they are. This before the image is
+// begun, so that the GPU is done with it by the time that it is read (ray_tracing_followed), and goes on with the image meanwhile
+static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     auto& rt = ray_tracing;
     // Not in every frame that they do where they jump from one of the trajectory to the next
     if (!state->render.atoms_moved && state->animation.mode != PlaybackMode::Playing) {
@@ -7562,11 +7567,7 @@ static bool ray_tracing_follow(ApplicationState* state) {
         if (!rt.follows) return false;      // Else this may be the frame in which they come to rest, somewhere else (playback_stride)
     }
     if (rt.follows_late || !ray_tracing_on(state) || !state->visuals.ray_tracing.carry) return false;
-    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
-        const Representation& rep = state->representation.reps[i];
-        if (rep.type == RepresentationType::ElectronicStructure && representation_shown(*state, rep)) return false;
-    }
-    const IsoMeshSurfaces meshes;
+    if (volumes_hash(state) != rt.volumes) return false;
     const uint64_t scene = ray_tracing_scene(state, meshes);
     if (scene == rt.scene) return false;
     // Known before it is tried: unlike splines, these are as many whatever the detail
@@ -7587,6 +7588,14 @@ static bool ray_tracing_follow(ApplicationState* state) {
     if (!rt.follows || ray_tracing_detail_off(tolerance)) rt.detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
     raytrace::scene_begin(rt.detail.solids);
     capture_scene(state, meshes, rt.detail, true);
+    if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || raytrace::scene_wants_meshes()) {
+        isomesh::Surface* all = nullptr;
+        for (const isomesh::Surface* some : {meshes.opaque, meshes.translucent}) {
+            for (size_t i = 0; i < md_array_size(some); ++i) md_array_push(all, some[i], frame_alloc);
+        }
+        raytrace::meshes_follow(isomesh::capture_begin(all, md_array_size(all), raytrace::scene_add_mesh));
+        rt.meshes = key;
+    }
     if (rt.captured) glDeleteSync(rt.captured);
     rt.captured = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     glFlush();
@@ -7609,6 +7618,7 @@ static void ray_tracing_followed() {
         raytrace::scene_end(rt.detail.used);
         raytrace::scene_made(true);
         raytrace::scene_take();
+        rt.meshes = 0;
     }
     const float ms = (float)md_tick_to_milliseconds(md_tick_now() - began);
     rt.follows_ms = rt.follows_ms > 0.0f ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.01f;     // The first may have to be made
@@ -7624,7 +7634,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     auto& rt = ray_tracing;
     if (!ray_tracing_on(state)) {
         raytrace::shutdown();
-        rt.scene = rt.given = 0;
+        rt.scene = rt.volumes = rt.meshes = rt.given = 0;
         return {.done = true};
     }
 
@@ -7656,6 +7666,8 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
             ray_tracing_moved(state);   // From there on
             rt.given = scene;
             rt.given_detail = detail;
+            rt.given_volumes = volumes_hash(state);
+            rt.given_meshes  = iso_meshes_hash(meshes);
         }
     }
     if (rt.given && raytrace::scene_made(measured)) {
@@ -7663,6 +7675,8 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
             raytrace::scene_take();
             rt.scene  = scene;
             rt.detail = rt.given_detail;
+            rt.volumes = rt.given_volumes;
+            rt.meshes  = rt.given_meshes;
         } else {
             raytrace::scene_drop();
         }
@@ -7745,7 +7759,9 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
 // The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
 static void render_scene(ApplicationState* state) {
     update_view_param(state);
-    ray_tracing.follows = ray_tracing_follow(state);
+    IsoMeshSurfaces iso_meshes;
+    iso_mesh_surfaces_update(&iso_meshes, state);
+    ray_tracing.follows = ray_tracing_follow(state, iso_meshes);
 
     PUSH_GPU_SECTION("G-Buffer fill")
     md_gl_gbuffer_begin(&state->gbuffer);
@@ -7755,8 +7771,6 @@ static void render_scene(ApplicationState* state) {
     }
 
     PUSH_GPU_SECTION("Draw Opaque")
-    IsoMeshSurfaces iso_meshes;
-    iso_mesh_surfaces_update(&iso_meshes, state);
     draw_representations_opaque(state);
     draw_isosurfaces_opaque(state, iso_meshes);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderOpaque, viamd::EventPayloadType_ApplicationState, state);
@@ -8518,7 +8532,7 @@ static bool drawn_as_volume(const ApplicationState* state, const Representation&
            es.display == ElectronicStructureDisplay::Volume && es.has_box && es.density_vol.tex_id;
 }
 
-static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes) {
+static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes) {
     uint64_t h = meshes.colors_hash;
     for (const isomesh::Surface* surfaces : {meshes.opaque, meshes.translucent}) {
         for (size_t i = 0; i < md_array_size(surfaces); ++i) {
@@ -8531,16 +8545,25 @@ static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoM
             h = md_hash64(&s.color, sizeof(s.color), h);
         }
     }
+    return h;
+}
+
+static uint64_t volumes_hash(const ApplicationState* state) {
+    uint64_t h = 0;
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         const Representation& rep = state->representation.reps[i];
         if (!drawn_as_volume(state, rep)) continue;
-        // (its transfer function and its cuts are in opaque_scene_hash)
         const ElectronicStructureRepresentation& es = rep.electronic_structure;
-        const uint64_t volume[2] = {es.density_vol.tex_id, volume::data_version(es.density_vol.tex_id)};
+        const uint64_t volume[3] = {es.density_vol.tex_id, volume::data_version(es.density_vol.tex_id), transfer_function_hash(es.volume.tf)};
         h = md_hash64(volume, sizeof(volume), h);
         h = md_hash64(&es.box_to_world, sizeof(es.box_to_world), h);
+        h = md_hash64(&es.cuts, sizeof(es.cuts), h);
     }
     return h;
+}
+
+static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    return md_hash64_combine(iso_meshes_hash(meshes), volumes_hash(state));
 }
 
 static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrace::Tolerance& tolerance, md_gl_capture_fn fn, bool later) {
@@ -8574,7 +8597,7 @@ static SceneDetail capture_detail(ApplicationState* state, const raytrace::Toler
     return detail;
 }
 
-// Not: the isosurfaces raycast through their volume, and fields drawn on planes. What is drawn from the atoms later: by md_gl_capture_read
+// Not: the isosurfaces raycast through their volume, and fields drawn on planes. Later: only what goes with the atoms, by md_gl_capture_read
 static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later) {
     capture_drawn(state, detail.used, raytrace::scene_add, later);
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
@@ -8582,7 +8605,7 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
         if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) {
             vdw_surface_capture(rep.vdw, raytrace::scene_add, nullptr);
         }
-        if (drawn_as_volume(state, rep)) {
+        if (drawn_as_volume(state, rep) && !later) {
             ElectronicStructureRepresentation& es = rep.electronic_structure;
             raytrace::Volume volume = {
                 .values    = es.density_vol.tex_id,
@@ -8596,6 +8619,7 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
             raytrace::scene_add_volume(volume);
         }
     }
+    if (later) return;
     isomesh::capture(meshes.opaque,      md_array_size(meshes.opaque),      raytrace::scene_add_mesh);
     isomesh::capture(meshes.translucent, md_array_size(meshes.translucent), raytrace::scene_add_mesh);
 }

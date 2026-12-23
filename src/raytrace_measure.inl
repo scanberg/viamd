@@ -17,7 +17,8 @@
 //             n 0, with quick: the last frame that turns
 //   play      The trajectory plays in each of the `steps` frames, so many of its frames in a second of 60 of them, from `frame` on. In use
 //             (live) as it does there, and with press by the key for it
-//   shake     The atoms swing so many Å about where they are, in the frames of `steps`, without a trajectory: as a vibration does
+//   shake     The atoms swing so many Å about where they are, in the frames of `steps`, without a trajectory: as a vibration does. hold 1:
+//             they stay where they are in the last of them, for the n samples there
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
 //   touch     1: the mouse moves before the view turns, as it does in use: a view that is left alone has longer frames
@@ -36,6 +37,7 @@
 // Unlisted ones are as they are without a workspace.
 
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -165,10 +167,11 @@ static void measure_update(ApplicationState* state) {
             m.turned += 1;
             if (m.turned == 0) m.turned = 1;
             if (const double shake = current.get("shake", 0); shake > 0.0) {
+                const bool hold = current.get("hold", 0) != 0.0;
                 md_system_state_t& atoms = state->mold.state;
                 if (m.turned == 1) m.rest.assign(atoms.xyz, atoms.xyz + atoms.num_atoms);
                 for (size_t i = 0; i < m.rest.size(); ++i) {
-                    const float s = m.turned < steps ? (float)(shake * sin(m.turned * 0.13)) : 0.0f, a = 2.4f * (float)i, z = 1.0f - 2.0f * fmodf(0.618f * (float)i, 1.0f), r = sqrtf(1.0f - z * z);
+                    const float s = m.turned < steps || hold ? (float)(shake * sin(MD_MIN(m.turned, steps - 1) * 0.13)) : 0.0f, a = 2.4f * (float)i, z = 1.0f - 2.0f * fmodf(0.618f * (float)i, 1.0f), r = sqrtf(1.0f - z * z);
                     atoms.xyz[i].x = m.rest[i].x + s * r * cosf(a);
                     atoms.xyz[i].y = m.rest[i].y + s * r * sinf(a);
                     atoms.xyz[i].z = m.rest[i].z + s * z;
@@ -220,8 +223,9 @@ static void measure_update(ApplicationState* state) {
             if (m.answered > 0.0) printf("MEASURE %s: turned %.1f ms after it was touched\n", m.list[m.next].name.c_str(), m.answered);
             if (m.ms.size() > 4) printf("MEASURE %s: the first %.1f %.1f %.1f %.1f ms\n", m.list[m.next].name.c_str(), m.ms[0], m.ms[1], m.ms[2], m.ms[3]);
             const size_t longest = (size_t)(std::max_element(m.ms.begin(), m.ms.end()) - m.ms.begin());
+            const double mean = std::accumulate(m.ms.begin(), m.ms.end(), 0.0) / (double)m.ms.size();
             std::sort(m.ms.begin(), m.ms.end());
-            printf("MEASURE %s: %.2f ms (median of %zu, 95%% %.2f, longest %.2f, number %zu)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), m.ms[m.ms.size() * 95 / 100], m.ms.back(), longest + 1);
+            printf("MEASURE %s: %.2f ms (median of %zu, mean %.2f, 95%% %.2f, longest %.2f, number %zu)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), mean, m.ms[m.ms.size() * 95 / 100], m.ms.back(), longest + 1);
             fflush(stdout);
         }
         m.active = false;

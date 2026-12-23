@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include <functional>
+
 #include <core/md_vec.h>
 #include <md_gl.h>
 #include <md_gl_post.h>
@@ -81,10 +83,16 @@ void scene_end(const Tolerance& tolerance = {});
 bool scene_made(bool wait = false);         // Whether it can be taken
 void scene_take();
 void scene_drop();                          // Or not
-// In place of the end, from frame to frame as the atoms move: what is given is what is traced, but elsewhere by now. It stays grouped
-// as it is, and takes a fraction of the time. False when it is not as many solids, or light passes through any: then it has to be
-// made anew
+// In place of the end, from frame to frame as the atoms move: the solids given (scene_add) are those traced, but elsewhere by now. They
+// stay grouped as they are, where they are as many, which takes a fraction of the time. The meshes and the volumes stay, and are not
+// given again. False when there is no scene yet: then it has to be made
 bool scene_follow(const Tolerance& tolerance = {});
+// Before that: other meshes in the place of those there are, by scene_add_mesh from give, which is called on another thread. They are
+// made there too, more quickly than those of the end and slower to trace. scene_follow waits for them
+void meshes_follow(std::function<void()> give);
+
+// Whether it needs them, although they are the same: a scene that has not followed the atoms yet
+bool scene_wants_meshes();
 
 struct SceneInfo {
     size_t spheres = 0, capsules = 0, triangles = 0;

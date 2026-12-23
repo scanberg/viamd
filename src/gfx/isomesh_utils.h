@@ -37,6 +37,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include <functional>
+
 struct ViewParam;
 struct md_gl_gbuffer_t;
 namespace raytrace { struct Mesh; }
@@ -186,5 +188,7 @@ void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& 
 // The triangles of the surfaces in world space, the opaque and the translucent, each with the color at its middle and what it
 // encloses, for ray tracing (raytrace::scene_add_mesh). Read back from the GPU
 void capture(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh));
+// Only read back: what is returned gives them, on any thread
+std::function<void()> capture_begin(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh));
 
 }  // namespace isomesh
