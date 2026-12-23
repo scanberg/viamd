@@ -176,6 +176,7 @@ struct Stage {
     md_str_t defines = {};
 };
 
+static bool proto_link_capture = false;
 static GLuint link(std::initializer_list<Stage> stages, const char* name) {
     GLuint shaders[4] = {};
     int  n  = 0;
@@ -187,7 +188,8 @@ static GLuint link(std::initializer_list<Stage> stages, const char* name) {
     GLuint p = 0;
     if (ok) {
         p = glCreateProgram();
-        if (!gl::attach_link_detach(p, shaders, n)) {
+        const char* varyings[] = {"v_view_pos"};
+        if (!(proto_link_capture ? gl::attach_link_detach_with_transform_feedback(p, shaders, n, varyings, 1, GL_INTERLEAVED_ATTRIBS) : gl::attach_link_detach(p, shaders, n))) {
             glDeleteProgram(p);
             p = 0;
         }
@@ -254,6 +256,7 @@ void initialize() {
         (p == Pass_Count ? gl.opaque : gl.pass[p]).program = link({{GL_VERTEX_SHADER, vert}, {GL_TESS_CONTROL_SHADER, tesc}, {GL_TESS_EVALUATION_SHADER, tese}, {GL_FRAGMENT_SHADER, frag, defines}}, pass_names[p]);
         md_temp_end(temp);
     }
+    proto_link_capture = false;
     gl.accumulate.program = link({{GL_VERTEX_SHADER, v_shader_src_fs_triangle}, {GL_FRAGMENT_SHADER, acc}}, "accumulate");
     gl.composite.program  = link({{GL_VERTEX_SHADER, v_shader_src_fs_triangle}, {GL_FRAGMENT_SHADER, acc, MD_STR_LIT("#define ISOMESH_COMPOSITE")}}, "composite");
     gl.ok = gl.opaque.program && gl.accumulate.program && gl.composite.program;
@@ -695,6 +698,7 @@ static bool drawable(const Surface& s) {
 }
 
 // The surfaces, by the program in use: what differs between them, their textures at units 2 to 4
+int proto_pieces = 1; void (*proto_capture)(const float* xyz, size_t triangles, md_float4_t color) = nullptr;   // PROTO
 static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t num_surfaces) {
     glPatchParameteri(GL_PATCH_VERTICES, 3);
     GLint medium = 0;
@@ -732,6 +736,24 @@ static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t 
         glUniform1f(m.isoline_hover_value, s.isolines.hover_value);
         glUniform1f(m.isoline_width, MD_MAX(s.isolines.width, 0.0f));
         glBindVertexArray(s.mesh->vao);
+        if (proto_capture) {    // the curved triangles of isomesh.tese, each in proto_pieces^2 flat ones
+            const Mesh& mesh = *s.mesh; const int K = proto_pieces;
+            float* v = (float*)malloc((size_t)mesh.vertex_count * 24); uint32_t* ix = (uint32_t*)malloc((size_t)s.index_count * 4);
+            glBindBuffer(GL_COPY_READ_BUFFER, mesh.vbo); glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)mesh.vertex_count * 24, v);
+            glBindBuffer(GL_COPY_READ_BUFFER, mesh.ibo); glGetBufferSubData(GL_COPY_READ_BUFFER, sizeof(uint32_t) * s.index_offset, (GLsizeiptr)s.index_count * 4, ix); glBindBuffer(GL_COPY_READ_BUFFER, 0);
+            const size_t n = s.index_count / 3; float* out = (float*)malloc(n * K * K * 36); size_t o = 0;
+            for (size_t j = 0; j < n; ++j) {
+                md_float3_t P[3], N[3];
+                for (int k = 0; k < 3; ++k) { const float* q = v + 6 * (size_t)ix[3 * j + k]; const md_float4_t p4 = md_float4x4_mul_float4(s.model, md_float4_set(q[0], q[1], q[2], 1)), n4 = md_float4x4_mul_float4(s.model, md_float4_set(q[3], q[4], q[5], 0)); P[k] = {p4.x, p4.y, p4.z}; N[k] = md_float3_normalize({n4.x, n4.y, n4.z}); }
+                auto ctl = [&](int i, int k) { const md_float3_t e = P[k] - P[i]; const float d = md_float3_dot(N[i], N[k]) < -0.5f ? 0.0f : md_float3_dot(e, N[i]); return P[i] + (e - N[i] * d) * (1.0f / 3.0f); };
+                const md_float3_t c01 = ctl(0, 1), c10 = ctl(1, 0), c12 = ctl(1, 2), c21 = ctl(2, 1), c20 = ctl(2, 0), c02 = ctl(0, 2), c = (c01 + c10 + c12 + c21 + c20 + c02) * 0.25f - (P[0] + P[1] + P[2]) * (1.0f / 6.0f);
+                auto at = [&](int i, int k) { const float x = (float)i / K, y = (float)k / K, z = 1 - x - y; return P[0] * (x * x * x) + P[1] * (y * y * y) + P[2] * (z * z * z) + (c01 * x + c10 * y) * (3 * x * y) + (c12 * y + c21 * z) * (3 * y * z) + (c20 * z + c02 * x) * (3 * z * x) + c * (6 * x * y * z); };
+                auto put = [&](md_float3_t p) { out[o++] = p.x; out[o++] = p.y; out[o++] = p.z; };
+                for (int i = 0; i < K; ++i) for (int k = 0; i + k < K; ++k) { put(at(i, k)); put(at(i + 1, k)); put(at(i, k + 1)); if (i + k + 1 < K) { put(at(i + 1, k)); put(at(i + 1, k + 1)); put(at(i, k + 1)); } }
+            }
+            proto_capture(out, o / 9, s.color); free(out); free(v); free(ix);
+            continue;
+        }
         glDrawElements(GL_PATCHES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
     }
 }
@@ -1076,6 +1098,7 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     return done;
 }
 
+int proto_seed = 0;
 void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer) {
     if (!gl.ok || num_surfaces == 0) return;
     const SavedState saved = save_state();
@@ -1098,6 +1121,7 @@ void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& 
     glUniformMatrix4fv(m.inv_proj, 1, GL_FALSE, inv_proj.elem[0]);
     glUniform2f(m.inv_res, 1.0f / (float)gbuffer.width, 1.0f / (float)gbuffer.height);
     glUniform1i(m.ortho, P.elem[3][3] == 1.0f ? 1 : 0);
+    glUniform1i(glGetUniformLocation(m.program, "u_proto_seed"), proto_seed);
     draw_surfaces(m, surfaces, num_surfaces);
     POP_GPU_SECTION()
 

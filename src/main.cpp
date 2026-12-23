@@ -431,6 +431,8 @@ static ViewPixels view_pixels(const ApplicationState* state) {
 //static void update_density_volume_texture(ApplicationState* state);
 
 static void render(ApplicationState* state);
+static void proto_reset(ApplicationState* state);
+static void proto_window(ApplicationState* state);
 
 static void draw_representations_opaque(ApplicationState* state);
 static float isoline_px_per_point(const ApplicationState* state);
@@ -928,6 +930,7 @@ int main(int argc, char** argv) {
         draw_async_task_window(&state);
         draw_main_menu(&state);
         draw_notifications_window();
+        if (getenv("VIAMD_RT")) proto_window(&state);
 
         //ImGui::ShowDemoWindow();
 
@@ -1621,6 +1624,33 @@ int main(int argc, char** argv) {
         POP_GPU_SECTION();
 
         PUSH_GPU_SECTION("Render");
+        {   // DIAG: VIAMD_SHOTS="a,b": shaders of $AO_SHADER_ROOT/a, saved as $AO_SHOT_OUT/a.png, then the next; then quits
+            static char list[4096]; static char* cur = nullptr; static bool init = false, active = false; static double t0 = 0;
+            const char* e = getenv("VIAMD_SHOTS");
+            if (e) {
+                if (!init) { init = true; snprintf(list, sizeof(list), "%s", e); cur = strtok(list, ","); t0 = ImGui::GetTime(); state.view.camera = state.view.target; }
+                const double wait = getenv("AO_WAIT") ? atof(getenv("AO_WAIT")) : 6.0;
+                if (!file_queue_empty(&state.file_queue)) t0 = ImGui::GetTime();
+                if (!active && ImGui::GetTime() - t0 > wait) {
+                    if (!cur) { state.app.window.should_close = true; }
+                    else {
+                        state.view.camera = state.view.target;
+                        char dir[1024]; snprintf(dir, sizeof(dir), "%s/%s", getenv("AO_SHADER_ROOT"), cur);
+                        setenv("AO_SHADER_DIR", dir, 1);
+                        proto_reset(&state);
+                        md_gl_post_destroy(state.gl.post);
+                        state.gl.post = md_gl_post_create();
+                        char out[1024]; snprintf(out, sizeof(out), "%s/%s.png", getenv("AO_SHOT_OUT"), cur);
+                        state.screenshot.hide_gui = true; state.screenshot.res_x = 2720; state.screenshot.res_y = 1332;
+                        state.screenshot.path_to_file = md_alloc_str(persistent_alloc, md_str_from_cstr(out));
+                        state.render.image_valid = false;
+                        active = true;
+                    }
+                } else if (active && md_str_empty(state.screenshot.path_to_file)) {
+                    active = false; cur = strtok(nullptr, ","); t0 = ImGui::GetTime() - wait - 1;
+                }
+            }
+        }
         render(&state);
         POP_GPU_SECTION();
 
@@ -7332,6 +7362,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     return s;
 }
 
+#include "occl_proto.inl"
+
 // The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
 static void render_scene(ApplicationState* state) {
     update_view_param(state);
@@ -7351,6 +7383,7 @@ static void render_scene(ApplicationState* state) {
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderOpaque, viamd::EventPayloadType_ApplicationState, state);
     draw_list(state, &state->gfx.world);
     POP_GPU_SECTION()
+    if (getenv("VIAMD_SHOTS") || getenv("VIAMD_RT")) proto::update(state, iso_meshes);
 
     // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance
     const bool radiance_written = draw_representations_transparent(state, iso_meshes);
@@ -7380,9 +7413,21 @@ static void render_scene(ApplicationState* state) {
 
 // Saves the screenshot from the framebuffer bound (create_screenshot), and it is no longer pending
 static void screenshot_save(ApplicationState* state) {
+    if (getenv("VIAMD_SHOTS")) { char b[1024]; snprintf(b, sizeof(b), "%.*s", (int)state->screenshot.path_to_file.len, state->screenshot.path_to_file.ptr); proto::dump(state, b); }
     create_screenshot(state->screenshot.path_to_file);
     md_free_str(state->allocator.persistent, state->screenshot.path_to_file);
     state->screenshot.path_to_file = {};
+}
+
+static void proto_window(ApplicationState* state) { proto::rt_window(state); }
+static void proto_reset(ApplicationState* state) {
+    proto::reset(state);
+                        if (proto::get("dist", 0) > 0) {
+                            md_float3_t c = {0, 0, 0}; const auto& ms = state->mold.state; for (size_t i = 0; i < ms.num_atoms; ++i) c = c + ms.xyz[i]; c = c * (1.0f / ms.num_atoms);
+                            c = c + md_float3_set((float)proto::get("cx", 0), (float)proto::get("cy", 0), (float)proto::get("cz", 0)); const float D = (float)proto::get("dist", 100), yaw = (float)MD_DEG_TO_RAD(proto::get("yaw", 0));
+                            state->view.target.orientation = md_quat_t{0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)}; state->view.target.distance = D; c = md_float4x4_mul_float3(state->mold.unitcell_transform, c, 1.0f); state->view.target.position = c + state->view.target.orientation * md_float3_set(0, 0, D);
+                            state->view.camera = state->view.target;
+                        }
 }
 
 static void render(ApplicationState* state) {
