@@ -9,12 +9,14 @@
 //   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, denoise,
 //             prior (0: none of the screen space light)
 //   shadows, ao   0: without the one or the other
-//   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, turned, the middle moved
+//   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, or with `frame` of the box, turned, the middle moved
 //   ortho     1: without perspective
 //   turn      Degrees the camera turns in each of `steps` frames, to yaw, before n samples are taken there: after `before` samples of
 //             where it began. zoom, pan: likewise closer by so much of the distance, and to the side by so many Å. carry: 0, nothing goes along; mpace: which of RAY_TRACING_PACES_MOVING, mscale:
 //             pixels to one of the grid.
 //             n 0, with quick: the last frame that turns
+//   play      The trajectory plays in each of the `steps` frames, so many of its frames in a second of 60 of them, from `frame` on. In use
+//             (live) as it does there
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
 //   touch     1: the mouse moves before the view turns, as it does in use: a view that is left alone has longer frames
@@ -95,7 +97,14 @@ static void measure_view(ApplicationState* state, const Measurement& one, int be
     if (!(one.get("dist", 0) > 0.0) || state->mold.state.num_atoms == 0) return;
     md_float3_t c = md_float3_set((float)(one.get("cx", 0) - one.get("pan", 0) * before), (float)one.get("cy", 0), (float)one.get("cz", 0));
     const size_t n = state->mold.state.num_atoms;
-    for (size_t i = 0; i < n; ++i) c = c + state->mold.state.xyz[i] * (1.0f / (float)n);
+    if (one.keys.count("frame")) {
+        // The same view whatever the frame: of the middle of the box
+        md_float3_t box = {0};
+        md_unitcell_diag_extract_float(box.elem, &state->mold.state.unitcell);
+        c = c + box * 0.5f;
+    } else {
+        for (size_t i = 0; i < n; ++i) c = c + state->mold.state.xyz[i] * (1.0f / (float)n);
+    }
     c = md_float4x4_mul_float3(state->mold.unitcell_transform, c, 1.0f);
     const float dist = (float)(one.get("dist", 0) * pow(1.0 + one.get("zoom", 0), before)), yaw = (float)MD_DEG_TO_RAD(one.get("yaw", 0) - one.get("turn", 0) * before);
     auto& view = state->view.target;
@@ -154,6 +163,14 @@ static void measure_update(ApplicationState* state) {
             m.turned += 1;
             if (m.turned == 0) m.turned = 1;
             measure_view(state, current, steps - m.turned);
+            if (const double play = current.get("play", 0); play > 0.0) {
+                if (current.get("live", 0) != 0.0) {
+                    state->animation.fps  = (float)play;
+                    state->animation.mode = m.turned < steps ? PlaybackMode::Playing : PlaybackMode::Stopped;
+                } else {
+                    state->animation.frame = current.get("frame", 0) + m.turned * play / 60.0;
+                }
+            }
             if (current.get("live", 0) != 0.0) {
                 if (m.turned > 1 && current.get("whole", 0) == 0.0) m.ms.push_back(state->app.timing.delta_s * 1000.0);
                 m.frame_began = md_tick_now();
@@ -229,6 +246,7 @@ static void measure_update(ApplicationState* state) {
     ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 4), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
     ray_tracing.fixed_scale_moving = (int)one.get("mscale", 0);
     ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
+    if (one.keys.count("frame")) state->animation.frame = one.get("frame", 0);
     measure_view(state, one, steps);
     state->view.camera = state->view.target;
     state->render.image_valid = false;

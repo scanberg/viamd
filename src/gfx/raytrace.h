@@ -81,6 +81,10 @@ void scene_end(const Tolerance& tolerance = {});
 bool scene_made(bool wait = false);         // Whether it can be taken
 void scene_take();
 void scene_drop();                          // Or not
+// In place of the end, from frame to frame as the atoms move: what is given is what is traced, but elsewhere by now. It stays grouped
+// as it is, and takes a fraction of the time. False when it is not as many solids, or light passes through any: then it has to be
+// made anew
+bool scene_follow(const Tolerance& tolerance = {});
 
 struct SceneInfo {
     size_t spheres = 0, capsules = 0, triangles = 0;
@@ -112,6 +116,8 @@ struct Desc {
     bool  prior = true;             // Screen space until it is certain; else all of it from the start
     bool  carry = false;            // From another view of the same: with what was found from it, where that is in this one
     int   carry_most = 24;          // Samples that is worth, at most: they stay among those of this view
+    bool  followed = false;         // The scene is another one than the last frame's, but the same elsewhere: with what was found all the same
+    float moved = 0.0f;             // About how far, Å
     bool  moving = false;           // Another view is to come: samples for one part of the image and for what was not seen before,
                                     // and a quicker filter
     int   moving_scale = 2;         // While it moves: all of it for one pixel in so many along either side,

@@ -276,6 +276,10 @@ uniform vec4  u_last_unproject;     // As u_unproject
 uniform float u_most;               // Samples it may be worth
 uniform vec2  u_keep;               // How much of them is still true: of the light, of the visibility of the key light
 uniform float u_worth;              // Samples of this grid to one of the last
+uniform int   u_followed;           // 1: the surfaces moved by themselves too
+uniform float u_moved;              // about so far (raytrace::Desc::moved)
+uniform sampler2D u_velocity;       // of the G-buffer, of which is
+uniform int   u_scale;              // one pixel in so many here
 
 vec2 unpack_normal(uint e) { return vec2(e & 0xFFFFu, e >> 16u) / 65535.0; }
 
@@ -294,9 +298,18 @@ void main() {
     vec2  size = vec2(textureSize(u_light, 0)), ratio = size / vec2(textureSize(u_depth, 0));
     vec2  at = (to.xy / to.w * 0.5 + 0.5) * size - 0.5;
     at += (vec2(pixel) + 0.5) * ratio - (from.xy / from.w * 0.5 + 0.5) * size;
+    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective);
+    if (u_followed != 0) {
+        // The same, but as it was drawn: across the view it is known how it moved, and along it about how far it may have
+        vec2 v = texelFetch(u_velocity, min(pixel * u_scale, textureSize(u_velocity, 0) - 1), 0).xy;
+        vec2 by = (vec2(pixel) + 0.5) * ratio - v * size - 0.5;
+        vec2 across = (by - at) * abs(u_last_unproject.xy) * mix(1.0, -P.z, u_perspective);
+        at = by;
+        P.xy += across;
+        reach += max(length(across), 2.0 * u_moved);
+    }
     ivec2 corner = ivec2(floor(at)), last = textureSize(u_light, 0) - 1;
     vec2  f = at - vec2(corner);
-    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective);
 
     vec4  light = vec4(0.0), seen = vec4(0.0);
     float found = 0.0;

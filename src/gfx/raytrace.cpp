@@ -35,6 +35,7 @@ void main() {
 struct Buffer {
     GLuint buf = 0;
     GLuint tex = 0;
+    size_t room = 0;        // of its memory, where it is given again and again (upload)
 };
 
 // Render targets of the size of the G-buffer
@@ -293,13 +294,173 @@ static bool valid(const std::vector<WideNode>& nodes, size_t solid_count) {
     return true;
 }
 
-// ### THE SCENE ###
-
 // What a triangle has beside its solid where it is of a mesh
 struct Face {
     uint32_t normals[3];        // Octahedral, two times 16 bits
     uint32_t code;              // 0: opaque, else the opacity, of 255, and the medium << 8
 };
+
+// How the solids are grouped, wherever they are
+struct Hierarchy {
+    std::vector<uint32_t> order;        // The solids, from leaf to leaf
+    std::vector<int>      children;     // Four of each node, as WideNode has them
+    float cost = 0.0f;                  // Of what it was made for (fit), 0: not known yet
+    size_t count = 0, nodes = 0;        // Those that are not of solids set aside (set_aside), 0: all
+};
+
+static Box solid_box(const md_gl_solid_t& s) {
+    const float reach = fabsf(s.radius) + 1.0e-4f;
+    Box box;
+    for (int k = 0; k < 3; ++k) {
+        // A sphere has its center for all three, a capsule its second point for the last
+        box.min[k] = MD_MIN(s.p0[k], MD_MIN(s.p1[k], s.p2[k])) - reach;
+        box.max[k] = MD_MAX(s.p0[k], MD_MAX(s.p1[k], s.p2[k])) + reach;
+    }
+    return box;
+}
+
+static Hierarchy group(const std::vector<md_gl_solid_t>& solids) {
+    const size_t count = solids.size();
+    std::vector<Item> items(count);
+    Box all;
+    for (size_t i = 0; i < count; ++i) {
+        Item& item = items[i];
+        item.box   = solid_box(solids[i]);
+        item.solid = (uint32_t)i;
+        for (int k = 0; k < 3; ++k) item.center[k] = 0.5f * (item.box.min[k] + item.box.max[k]);
+        all.add(item.box);
+    }
+    std::vector<WideNode> nodes;
+    {
+        std::vector<Node> narrow;
+        narrow.reserve(count);
+        const int root = build(narrow, items.data(), 0, (uint32_t)count, all, 0);
+        if (root >= 0) {
+            nodes.reserve(narrow.size() / 2 + 1);
+            const int depth = widen(nodes, narrow, root);
+            // At most three are put aside at each. Too deep a scene is missing things, and does not break
+            if (depth * 3 > STACK_SIZE) MD_LOG_DEBUG("Ray tracing: %i levels, a stack of %i", depth, STACK_SIZE);
+        } else {
+            nodes.emplace_back();
+            nodes[0].child[0] = root;
+        }
+    }
+    if (!valid(nodes, count)) {
+        MD_LOG_ERROR("Ray tracing: the hierarchy is broken");
+        MD_ASSERT(false);
+        return {};
+    }
+    Hierarchy h;
+    h.order.resize(count);
+    for (size_t i = 0; i < count; ++i) h.order[i] = items[i].solid;
+    h.children.resize(nodes.size() * 4);
+    for (size_t i = 0; i < nodes.size(); ++i) memcpy(&h.children[i * 4], nodes[i].child, sizeof(nodes[i].child));
+    return h;
+}
+
+// Of [0, count), in parts of at least so many, each on a thread of its own
+template <typename F>
+static void in_parts(size_t count, size_t least, const F& f) {
+    constexpr size_t THREADS = 8;
+    const size_t parts = MD_CLAMP(count / least, (size_t)1, THREADS);
+    std::vector<std::future<void>> others;
+    for (size_t i = 1; i < parts; ++i) others.push_back(std::async(std::launch::async, [&f, i, parts, count] { f(count * i / parts, count * (i + 1) / parts); }));
+    f(0, count / parts);
+    for (auto& o : others) o.get();
+}
+
+// As the shaders read it
+struct Texels {
+    std::vector<float> nodes;           // The least of the four along each axis, then the most
+    std::vector<float> solids;          // In the order of the leaves
+};
+
+static Box node_box(const std::vector<float>& texels, size_t node) {
+    const float* t = &texels[node * 24];
+    Box box;
+    for (int k = 0; k < 3; ++k) for (int c = 0; c < 4; ++c) {
+        box.min[k] = MD_MIN(box.min[k], t[k * 8 + c]);
+        box.max[k] = MD_MAX(box.max[k], t[k * 8 + c + 4]);
+    }
+    return box;
+}
+
+// The boxes about the solids where they are, from the leaves up. Returns about what a ray takes: how large the nodes are, to all of it
+static float fit(Texels& texels, const Hierarchy& h, const std::vector<md_gl_solid_t>& solids, const std::vector<Face>& faces) {
+    const size_t count = h.order.size(), node_count = h.children.size() / 4;
+    texels.solids.resize(count * 12);
+    texels.nodes.resize(node_count * 24);
+    in_parts(count, 8192, [&](size_t first, size_t last) {
+        for (size_t i = first; i < last; ++i) {
+            // The colors as numbers: their bits as a float may be none, which need not come through
+            const md_gl_solid_t& s = solids[h.order[i]];
+            const uint32_t code = s.radius != 0.0f ? s.color1 & 0xFFFFFF : h.order[i] < faces.size() ? faces[h.order[i]].code : 0;
+            const float t[12] = {s.p0[0], s.p0[1], s.p0[2], s.radius,
+                                 s.p1[0], s.p1[1], s.p1[2], (float)(s.color0 & 0xFFFFFF),
+                                 s.p2[0], s.p2[1], s.p2[2], (float)code};
+            memcpy(&texels.solids[i * 12], t, sizeof(t));
+        }
+    });
+
+    // What is below a node comes right after it. So many of them that are apart from each other, and those above them after that
+    struct Range { size_t first, last; };
+    std::vector<Range>  apart = {{0, node_count}};
+    std::vector<size_t> above;
+    while (apart.size() < 64) {
+        size_t largest = 0;
+        for (size_t i = 1; i < apart.size(); ++i) if (apart[i].last - apart[i].first > apart[largest].last - apart[largest].first) largest = i;
+        const Range r = apart[largest];
+        if (r.last - r.first < 256) break;
+        above.push_back(r.first);
+        size_t end = r.last;
+        apart[largest] = {r.last, r.last};
+        for (int c = 3; c >= 0; --c) {
+            const int child = h.children[r.first * 4 + (size_t)c];
+            if (child < 0 || child == WideNode::NOTHING) continue;
+            apart.push_back({(size_t)child, end});
+            end = (size_t)child;
+        }
+    }
+    const auto node_fit = [&](size_t i) {
+        float  area = 0.0f;
+        float* t = &texels.nodes[i * 24];
+        for (size_t c = 0; c < 4; ++c) {
+            const int child = h.children[i * 4 + c];
+            Box box;
+            if (child == WideNode::NOTHING) {
+                // None: nothing is within it
+            } else if (child >= 0) {
+                box = node_box(texels.nodes, (size_t)child);
+                area += box.half_area();
+            } else {
+                const size_t first = (size_t)(~child >> 3), last = first + (size_t)(~child & 7);
+                for (size_t k = first; k <= last; ++k) box.add(solid_box(solids[h.order[k]]));
+                area += box.half_area() * (float)(last - first + 1);
+            }
+            for (size_t k = 0; k < 3; ++k) {
+                t[k * 8 + c]     = box.min[k];
+                t[k * 8 + c + 4] = box.max[k];
+            }
+        }
+        return (double)area;
+    };
+    std::vector<double> areas(apart.size(), 0.0);
+    in_parts(apart.size(), node_count < 2048 ? apart.size() : 1, [&](size_t first, size_t last) {
+        for (size_t a = first; a < last; ++a) {
+            double area = 0.0;
+            for (size_t i = apart[a].last; i-- > apart[a].first;) area += node_fit(i);
+            areas[a] = area;
+        }
+    });
+    double area = 0.0;
+    for (double a : areas) area += a;
+    // Those above were found from the top down
+    std::sort(above.begin(), above.end());
+    for (size_t i = above.size(); i-- > 0;) area += node_fit(above[i]);
+    return (float)(area / (double)MD_MAX(node_box(texels.nodes, 0).half_area(), 1.0e-6f));
+}
+
+// ### THE SCENE ###
 
 struct Scene {
     SceneInfo info;
@@ -312,6 +473,19 @@ struct Scene {
 };
 
 static Scene scene;                             // What is traced
+static Hierarchy hierarchy;                     // Of it
+
+// As it follows the atoms (scene_follow)
+static struct Followed {
+    Texels texels;
+    std::vector<md_gl_solid_t> solids;          // Where they were as they were grouped, or fit since: empty if that is not known
+    struct Grouping {
+        Hierarchy hierarchy;
+        std::vector<md_gl_solid_t> solids;
+    };
+    std::future<Grouping> grouping;             // Another one, of where they are by now,
+    bool   other = false;                       // or were in a scene that is gone
+} followed;
 
 // And what is to be, as it is given and then as the shaders read it
 static struct {
@@ -319,12 +493,13 @@ static struct {
     md_tick_t began = 0;
     std::vector<md_gl_solid_t> solids;
     std::vector<Face>  faces;                   // Of the first so many of the solids
-    std::vector<float> node_texels;
-    std::vector<int>   children;
-    std::vector<float> solid_texels;
+    Hierarchy hierarchy;
+    Texels    texels;
     std::vector<Face>  normals;
     std::future<void>  making;
 } next;
+
+static bool scene_has_layers();
 
 static void scene_free(Scene& s) {
     glDeleteTextures(VOLUMES_MAX, s.bounds);
@@ -342,7 +517,12 @@ void scene_drop() {
 }
 
 void scene_begin(size_t solid_count) {
+    // Their memory is used again: getting it from the system anew takes as long as filling it
+    std::vector<md_gl_solid_t> solids;
+    if (!next.making.valid()) solids.swap(next.solids);
     scene_drop();
+    solids.clear();
+    next.solids.swap(solids);
     next.began = md_tick_now();
     next.solids.reserve(solid_count);
 }
@@ -477,13 +657,22 @@ void scene_add_volume(const Volume& volume) {
     }
 }
 
-static size_t upload(Buffer* buffer, GLenum format, const void* data, size_t size) {
+// With room: for what is given in every frame, of about the same size (scene_follow). Memory of the same size is used again, and that
+// of others is kept by the driver
+static size_t upload(Buffer* buffer, GLenum format, const void* data, size_t size, bool room = false) {
     if (!buffer->buf) {
         glGenBuffers(1, &buffer->buf);
         glGenTextures(1, &buffer->tex);
     }
     glBindBuffer(GL_TEXTURE_BUFFER, buffer->buf);
-    glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)size, data, GL_STATIC_DRAW);
+    if (room) {
+        if (size > buffer->room || size < buffer->room / 2) buffer->room = size + size / 4 + 4096;
+        glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)buffer->room, nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_TEXTURE_BUFFER, 0, (GLsizeiptr)size, data);
+    } else {
+        buffer->room = 0;
+        glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)size, data, GL_STATIC_DRAW);
+    }
     glBindTexture(GL_TEXTURE_BUFFER, buffer->tex);
     glTexBuffer(GL_TEXTURE_BUFFER, format, buffer->buf);
     glBindTexture(GL_TEXTURE_BUFFER, 0);
@@ -493,78 +682,18 @@ static size_t upload(Buffer* buffer, GLenum format, const void* data, size_t siz
 
 // On its own thread, of which there are more within
 static void scene_make() {
-    const std::vector<md_gl_solid_t>& solids = next.solids;
-    SceneInfo&   info  = next.scene.info;
-    const size_t count = solids.size();
-    std::vector<Item> items(count);
-    Box all;
-    for (size_t i = 0; i < count; ++i) {
-        const md_gl_solid_t& s = solids[i];
-        Item& item = items[i];
-        const float reach = fabsf(s.radius) + 1.0e-4f;
-        for (int k = 0; k < 3; ++k) {
-            // A sphere has its center for all three, a capsule its second point for the last
-            const float lo = MD_MIN(s.p0[k], MD_MIN(s.p1[k], s.p2[k])), hi = MD_MAX(s.p0[k], MD_MAX(s.p1[k], s.p2[k]));
-            item.box.min[k] = lo - reach;
-            item.box.max[k] = hi + reach;
-            item.center[k]  = 0.5f * (lo + hi);
-        }
-        item.solid = (uint32_t)i;
-        all.add(item.box);
-        (s.radius > 0.0f ? info.spheres : s.radius < 0.0f ? info.capsules : info.triangles) += 1;
-    }
+    SceneInfo& info = next.scene.info;
+    for (const md_gl_solid_t& s : next.solids) (s.radius > 0.0f ? info.spheres : s.radius < 0.0f ? info.capsules : info.triangles) += 1;
+    next.hierarchy = group(next.solids);
+    if (next.hierarchy.order.empty()) return;
+    next.hierarchy.cost = fit(next.texels, next.hierarchy, next.solids, next.faces);
+    const Box all = node_box(next.texels.nodes, 0);
     info.box[0] = md_float3_load(all.min);
     info.box[1] = md_float3_load(all.max);
-
-    std::vector<WideNode> nodes;
-    {
-        std::vector<Node> narrow;
-        narrow.reserve(count);
-        const int root = build(narrow, items.data(), 0, (uint32_t)count, all, 0);
-        if (root >= 0) {
-            nodes.reserve(narrow.size() / 2 + 1);
-            const int depth = widen(nodes, narrow, root);
-            // At most three are put aside at each. Too deep a scene is missing things, and does not break
-            if (depth * 3 > STACK_SIZE) MD_LOG_DEBUG("Ray tracing: %i levels, a stack of %i", depth, STACK_SIZE);
-        } else {
-            nodes.emplace_back();
-            nodes[0].box[0]   = all;
-            nodes[0].child[0] = root;
-        }
-    }
-    if (!valid(nodes, count)) {
-        MD_LOG_ERROR("Ray tracing: the hierarchy is broken");
-        MD_ASSERT(false);
-        return;
-    }
-
-    // The least of the four along each axis, then the most
-    next.node_texels.resize(nodes.size() * 24);
-    next.children.resize(nodes.size() * 4);
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        for (size_t c = 0; c < 4; ++c) {
-            for (size_t k = 0; k < 3; ++k) {
-                next.node_texels[i * 24 + k * 8 + c]     = nodes[i].box[c].min[k];
-                next.node_texels[i * 24 + k * 8 + c + 4] = nodes[i].box[c].max[k];
-            }
-            next.children[i * 4 + c] = nodes[i].child[c];
-        }
-    }
-
-    // In the order of the leaves. The colors as numbers: their bits as a float may be none, which need not come through
-    next.faces.resize(count);
-    next.solid_texels.resize(count * 12);
-    for (size_t i = 0; i < count; ++i) {
-        const md_gl_solid_t& s = solids[items[i].solid];
-        const uint32_t last = s.radius == 0.0f ? next.faces[items[i].solid].code : s.color1 & 0xFFFFFF;
-        const float t[12] = {s.p0[0], s.p0[1], s.p0[2], s.radius,
-                             s.p1[0], s.p1[1], s.p1[2], (float)(s.color0 & 0xFFFFFF),
-                             s.p2[0], s.p2[1], s.p2[2], (float)last};
-        memcpy(&next.solid_texels[i * 12], t, sizeof(t));
-    }
     if (info.translucent) {
-        next.normals.resize(count);
-        for (size_t i = 0; i < count; ++i) next.normals[i] = next.faces[items[i].solid];
+        next.faces.resize(next.solids.size());
+        next.normals.resize(next.solids.size());
+        for (size_t i = 0; i < next.normals.size(); ++i) next.normals[i] = next.faces[next.hierarchy.order[i]];
     }
     next.solids = {};
     next.faces  = {};
@@ -599,14 +728,109 @@ void scene_take() {
     std::swap(scene, next.scene);
     if (scene.valid) {
         SceneInfo& info = scene.info;
-        info.bytes  = upload(&gl.nodes,    GL_RGBA32F, next.node_texels.data(),  next.node_texels.size()  * sizeof(float));
-        info.bytes += upload(&gl.children, GL_RGBA32I, next.children.data(),     next.children.size()     * sizeof(int));
-        info.bytes += upload(&gl.solids,   GL_RGBA32F, next.solid_texels.data(), next.solid_texels.size() * sizeof(float));
+        std::swap(hierarchy, next.hierarchy);
+        info.bytes  = upload(&gl.nodes,    GL_RGBA32F, next.texels.nodes.data(),  next.texels.nodes.size()  * sizeof(float));
+        info.bytes += upload(&gl.children, GL_RGBA32I, hierarchy.children.data(), hierarchy.children.size() * sizeof(int));
+        info.bytes += upload(&gl.solids,   GL_RGBA32F, next.texels.solids.data(), next.texels.solids.size() * sizeof(float));
         if (info.translucent) info.bytes += upload(&gl.normals, GL_RGBA32UI, next.normals.data(), next.normals.size() * sizeof(Face));
         MD_LOG_DEBUG("Ray tracing: %zu spheres, %zu capsules, %zu triangles (%zu translucent), %zu volumes in %zu nodes (%.1f MB), %.1f ms", info.spheres,
-                     info.capsules, info.triangles, info.translucent, info.volumes, next.children.size() / 4, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
+                     info.capsules, info.triangles, info.translucent, info.volumes, hierarchy.children.size() / 4, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
     }
     next = {};
+    followed.other = followed.grouping.valid();
+    followed.solids.clear();
+}
+
+// Solids that jump, from one side of the box to the other, would have the nodes they are in reach across it, and as many rays go through
+// those: they are put into nodes of their own, beside all others. Whether any did
+static bool set_aside(Hierarchy& h, const std::vector<md_gl_solid_t>& was, const std::vector<md_gl_solid_t>& solids) {
+    constexpr float JUMP = 10.0f;       // Å
+    if (was.size() != solids.size()) return false;
+    const auto jumped = [&](uint32_t k) {
+        return md_float3_distance_squared(md_float3_load(was[k].p0), md_float3_load(solids[k].p0)) > JUMP * JUMP;
+    };
+    const size_t count = h.nodes ? h.count : h.order.size();
+    std::vector<uint32_t> aside(h.order.begin() + (ptrdiff_t)count, h.order.end());
+    const size_t before = aside.size();
+    for (size_t i = 0; i < count; ++i) if (jumped(h.order[i])) aside.push_back(h.order[i]);
+    if (aside.size() == before && std::none_of(aside.begin(), aside.end(), jumped)) return false;
+    if (aside.size() > solids.size() / 8 + 64) return false;    // Rather all of it anew
+
+    // In their place the one before is there twice, or the first that stays
+    uint32_t stays = 0;
+    for (size_t i = count; i-- > 0;) if (!jumped(h.order[i])) stays = h.order[i];
+    for (size_t i = 0; i < count; ++i) {
+        if (jumped(h.order[i])) h.order[i] = stays; else stays = h.order[i];
+    }
+    // which jump twice then
+    std::sort(aside.begin(), aside.end());
+    aside.erase(std::unique(aside.begin(), aside.end()), aside.end());
+    if (h.nodes == 0) {
+        // A node above all, for both
+        for (int& child : h.children) if (child >= 0 && child != WideNode::NOTHING) child += 1;
+        const int root[4] = {1, WideNode::NOTHING, WideNode::NOTHING, WideNode::NOTHING};
+        h.children.insert(h.children.begin(), root, root + 4);
+        h.count = count;
+        h.nodes = h.children.size() / 4;
+    }
+    std::vector<md_gl_solid_t> some(aside.size());
+    for (size_t i = 0; i < some.size(); ++i) some[i] = solids[aside[i]];
+    const Hierarchy g = group(some);
+    h.order.resize(h.count);
+    h.children.resize(h.nodes * 4);
+    h.children[1] = (int)h.nodes;
+    for (uint32_t i : g.order) h.order.push_back(aside[i]);
+    for (int child : g.children) {
+        if (child == WideNode::NOTHING) h.children.push_back(child);
+        else if (child >= 0) h.children.push_back(child + (int)h.nodes);
+        else h.children.push_back(~(~child + ((int)h.count << 3)));
+    }
+    return true;
+}
+
+bool scene_follow(const Tolerance& tolerance) {
+    constexpr float  WORN = 1.25f;      // It is grouped anew when a ray takes so much longer. Until then it goes on as it is,
+    constexpr float  BROKEN = 2.5f;     // unless that is as long as it takes to
+    constexpr size_t BROKEN_MOST = 150000;
+    std::vector<md_gl_solid_t>& solids = next.solids;
+    if (!scene.valid || solids.size() != (hierarchy.nodes ? hierarchy.count : hierarchy.order.size()) || solids.empty()) return false;
+    if (scene_has_layers() || next.scene.info.translucent || !next.scene.volumes.empty()) return false;
+
+    if (followed.grouping.valid() && followed.grouping.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        auto g = followed.grouping.get();
+        if (g.hierarchy.order.size() == solids.size() && !followed.other) {
+            std::swap(hierarchy, g.hierarchy);
+            std::swap(followed.solids, g.solids);
+            upload(&gl.children, GL_RGBA32I, hierarchy.children.data(), hierarchy.children.size() * sizeof(int), true);
+        }
+        followed.other = false;
+    }
+    if (set_aside(hierarchy, followed.solids, solids)) {
+        upload(&gl.children, GL_RGBA32I, hierarchy.children.data(), hierarchy.children.size() * sizeof(int), true);
+    }
+    float cost = fit(followed.texels, hierarchy, solids, next.faces);
+    if (hierarchy.cost == 0.0f) hierarchy.cost = cost;
+    if (cost > BROKEN * hierarchy.cost && solids.size() <= BROKEN_MOST) {
+        hierarchy = group(solids);
+        if (hierarchy.order.empty()) return false;
+        hierarchy.cost = cost = fit(followed.texels, hierarchy, solids, next.faces);
+        upload(&gl.children, GL_RGBA32I, hierarchy.children.data(), hierarchy.children.size() * sizeof(int), true);
+        followed.other = followed.grouping.valid();
+    }
+    if (cost > WORN * hierarchy.cost && !followed.grouping.valid()) {
+        followed.grouping = std::async(std::launch::async, [copy = solids]() mutable {
+            Hierarchy h = group(copy);
+            return Followed::Grouping{std::move(h), std::move(copy)};
+        });
+    }
+    std::swap(followed.solids, solids);
+    scene.tolerance = tolerance;
+    const Box all = node_box(followed.texels.nodes, 0);
+    scene.info.box[0] = md_float3_load(all.min);
+    scene.info.box[1] = md_float3_load(all.max);
+    upload(&gl.nodes,  GL_RGBA32F, followed.texels.nodes.data(),  followed.texels.nodes.size()  * sizeof(float), true);
+    upload(&gl.solids, GL_RGBA32F, followed.texels.solids.data(), followed.texels.solids.size() * sizeof(float), true);
+    return true;
 }
 
 // ### PROGRAMS AND TARGETS ###
@@ -775,6 +999,9 @@ static Grid& ensure_grid(int scale) {
 void shutdown() {
     scene_drop();
     scene_free(scene);
+    if (followed.grouping.valid()) followed.grouping.wait();
+    followed  = {};
+    hierarchy = {};
     if (!gl.vao && !gl.nodes.buf) return;
     for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_carry, gl.layers_begin}) glDeleteProgram(p);
     for (auto& volumes : gl.trace) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
@@ -962,14 +1189,17 @@ constexpr float CARRY_LIGHT = 15.0f;            // Degrees the lights turn until
 constexpr float CARRY_LAYERS = 3.0f;
 constexpr float CARRY_KEY = 0.07f;              // The same for the key light, in radii of it
 constexpr float CARRY_KEY_RADIUS_MIN = 1.0e-3f;
+constexpr float CARRY_LIGHT_MOVED = 1.0f;       // And how far the atoms move until then (Desc::moved), Å
+constexpr float CARRY_KEY_MOVED = 0.3f;
 
 struct Turned { float light, key, layers; };    // What is left of the samples of each
 
 static Turned turned(const Desc& desc, md_float3_t light_dir) {
     const float angle = acosf(MD_CLAMP(md_float3_dot(light_dir, gl.last.light_dir), -1.0f, 1.0f));
+    const float moved = desc.followed ? desc.moved : 0.0f;
     return {
-        .light  = expf(-angle / (float)MD_DEG_TO_RAD(CARRY_LIGHT)),
-        .key    = expf(-angle / (CARRY_KEY * MD_MAX(desc.light_radius, CARRY_KEY_RADIUS_MIN))),
+        .light  = expf(-angle / (float)MD_DEG_TO_RAD(CARRY_LIGHT) - moved / CARRY_LIGHT_MOVED),
+        .key    = expf(-angle / (CARRY_KEY * MD_MAX(desc.light_radius, CARRY_KEY_RADIUS_MIN)) - moved / CARRY_KEY_MOVED),
         .layers = expf(-angle / (float)MD_DEG_TO_RAD(CARRY_LAYERS)),
     };
 }
@@ -996,6 +1226,10 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
         p.set("u_most", (float)desc.carry_most);
         p.set("u_keep", keep.light, keep.key);
         p.set("u_worth", worth(g, *from));
+        p.texture("u_velocity", GL_TEXTURE_2D, desc.gbuffer->velocity);
+        p.set("u_followed", desc.followed ? 1 : 0);
+        p.set("u_moved", desc.moved);
+        p.set("u_scale", g.scale);
         draw_into(g.means);
     }
     Program p(gl.begin);
@@ -1224,7 +1458,7 @@ Light trace(const Desc& desc) {
     glColorMask(1, 1, 1, 1);
 
     const bool other = key != gl.key || &g != gl.grid || desc.moving;               // than the last frame's
-    const bool carry = other && desc.carry && gl.key && lit_key == gl.lit_key;      // what is seen, but from elsewhere
+    const bool carry = other && desc.carry && gl.key && (lit_key == gl.lit_key || desc.followed);   // what is seen, but from elsewhere, or as it moves
     const Grid* from = carry ? gl.grid : nullptr;
     gl.grid = &g;
     if (g.scale > 1) shrink_surfaces(desc);

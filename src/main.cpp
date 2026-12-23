@@ -467,6 +467,7 @@ struct SceneDetail {
     raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
     uint64_t key = 0;                   // of the levels of detail it comes to, 0: there are no splines
     size_t   solids = 0;
+    size_t   solids_max = 0;            // no more than so many, if that can be
 };
 
 // The main view's (trace_light)
@@ -474,6 +475,11 @@ static struct {
     raytrace::Light traced;             // of the frame
     uint64_t scene = 0;                 // what is traced
     SceneDetail detail;                 // and how coarse its splines are
+    bool  follows = false;              // it goes with the atoms, which move (ray_tracing_follow)
+    float moved_atoms = 0.0f;           // about how far they did since the last frame, Å
+    std::vector<md_float3_t> atoms;     // where some of those shown were
+    bool  follows_late = false;         // but takes too long for it: not again until they stand still
+    float follows_ms = 0.0f;
     uint64_t given = 0;                 // what is being made of it (raytrace::scene_end), 0: nothing
     SceneDetail given_detail;
     uint64_t last_scene = 0, last_seen = 0;
@@ -502,7 +508,7 @@ static void measure_frame_end();
 static void measure_update(ApplicationState* state);
 static bool measure_touched();
 // All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
-static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked);
+static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max);
 static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail);
 static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
@@ -7507,20 +7513,103 @@ static bool ray_tracing_detail_off(const raytrace::Tolerance& now) {
     return md_float3_distance(now.eye, detail.asked.eye) > MD_MAX(nearest, 0.5f * FINEST / now.error_distance);
 }
 
+static constexpr size_t RAY_TRACING_SOLIDS_MAX = 5000000;           // which take 350 MB, and half a second to make,
+static constexpr size_t RAY_TRACING_SOLIDS_MAX_FOLLOWED = 400000;   // and in every frame
+
+static bool ray_tracing_on(const ApplicationState* state) {
+    return state->visuals.ray_tracing.enabled && (state->visuals.shadows.enabled || state->visuals.ssao.enabled);
+}
+
+// About how far the atoms shown moved since it was asked for the last time, Å: some of them
+static float ray_tracing_moved(const ApplicationState* state) {
+    constexpr size_t SOME = 4096;
+    constexpr float  JUMP = 5.0f;       // Those that go farther came through the side of the box
+    std::vector<md_float3_t>& was = ray_tracing.atoms;
+    const md_bitmask_t* shown = &state->representation.visibility_mask;
+    const size_t step = md_bitmask_count(shown) / SOME + 1;
+    double sum = 0.0;
+    size_t i = 0, count = 0, moved = 0;
+    md_bitset_iter_t it = md_bitmask_iter(shown);
+    while (md_bitset_iter_next(&it)) {
+        if (i++ % step != 0 || it.idx >= state->mold.state.num_atoms) continue;
+        const md_float3_t p = state->mold.state.xyz[it.idx];
+        if (count == was.size()) {
+            was.push_back(p);
+        } else {
+            const float d2 = md_float3_distance_squared(p, was[count]);
+            if (d2 < JUMP * JUMP) { sum += d2; ++moved; }
+            was[count] = p;
+        }
+        ++count;
+    }
+    was.resize(count);
+    return moved > 0 ? sqrtf((float)(sum / (double)moved)) : 0.0f;
+}
+
+static uint64_t ray_tracing_scene(const ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    return md_hash64_combine(opaque_scene_hash(state), translucent_scene_hash(state, meshes));
+}
+
+// The scene goes with the atoms: from frame to frame as they are drawn, for as long as there is time for it. Not with isosurfaces and
+// volumes, which are of one frame or made anew for each. Before the image is begun: what is read back in the midst of it has it stored
+// and loaded again
+static bool ray_tracing_follow(ApplicationState* state) {
+    constexpr float LATE_MS = 10.0f;
+    auto& rt = ray_tracing;
+    // Not in every frame that they do where they jump from one of the trajectory to the next
+    if (!state->render.atoms_moved && state->animation.mode != PlaybackMode::Playing) {
+        rt.follows_late = false;
+        if (!rt.follows) return false;      // Else this may be the frame in which they come to rest, somewhere else (playback_stride)
+    }
+    if (rt.follows_late || !ray_tracing_on(state) || !state->visuals.ray_tracing.carry) return false;
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        const Representation& rep = state->representation.reps[i];
+        if (rep.type == RepresentationType::ElectronicStructure && representation_shown(*state, rep)) return false;
+    }
+    const IsoMeshSurfaces meshes;
+    const uint64_t scene = ray_tracing_scene(state, meshes);
+    if (scene == rt.scene) return false;
+    const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
+    rt.moved_atoms = ray_tracing_moved(state);
+    if (rt.given) {
+        // What is being made is of where they were
+        if (!raytrace::scene_made()) return false;
+        raytrace::scene_drop();
+        rt.given = 0;
+    }
+    // It waits for the GPU to be done with the last frame, which is not of the time it takes
+    glFinish();
+    const md_tick_t began = md_tick_now();
+    if (!rt.follows || ray_tracing_detail_off(tolerance)) rt.detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
+    raytrace::scene_begin(rt.detail.solids);
+    capture_scene(state, meshes, rt.detail);
+    if (!raytrace::scene_follow(rt.detail.used)) {
+        raytrace::scene_end(rt.detail.used);
+        raytrace::scene_made(true);
+        raytrace::scene_take();
+    }
+    const float ms = (float)md_tick_to_milliseconds(md_tick_now() - began);
+    rt.follows_ms = rt.follows ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.0f;      // The first may have to be made
+    rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_samples == 0;
+    rt.scene = scene;
+    return true;
+}
+
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
-// goes along with the view, for as long as the scene stays as it is. The scene is given again when it changed and has stood
-// still for a moment, as that takes tens of milliseconds, and so it is when it is not as detailed as the view would have it
+// goes along with the view, for as long as the scene stays as it is, and with the atoms (ray_tracing_follow). The scene is given
+// again when it changed and has stood still for a moment, as that takes tens of milliseconds, and so it is when it is not as
+// detailed as the view would have it
 static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurfaces& meshes) {
     const raytrace::Settings& settings = state->visuals.ray_tracing;
     auto& rt = ray_tracing;
-    if (!settings.enabled || !(state->visuals.shadows.enabled || state->visuals.ssao.enabled)) {
+    if (!ray_tracing_on(state)) {
         raytrace::shutdown();
         rt.scene = rt.given = 0;
         return {.done = true};
     }
 
     const ViewParam& view = state->view.param;
-    const uint64_t scene = md_hash64_combine(opaque_scene_hash(state), translucent_scene_hash(state, meshes));
+    const uint64_t scene = ray_tracing_scene(state, meshes);
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
 
@@ -7532,15 +7621,18 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
 
     const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
     const bool measured = rt.fixed_samples > 0;
-    const bool detail_off = scene == rt.scene && ray_tracing_detail_off(tolerance);
+    const bool follows = rt.follows && scene == rt.scene;
+    const bool detail_off = scene == rt.scene && !follows && (rt.detail.solids_max < RAY_TRACING_SOLIDS_MAX || ray_tracing_detail_off(tolerance));
     if (!rt.given && rt.still >= STILL_FRAMES && (scene != rt.scene ? rt.scene_still >= STILL_FRAMES_SCENE : detail_off && (measured || rt.still >= STILL_FRAMES_DETAIL))) {
-        const SceneDetail detail = capture_detail(state, tolerance);
+        const SceneDetail detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX);
         if (scene == rt.scene && detail.key == rt.detail.key) {
             rt.detail.asked = tolerance;
+            rt.detail.solids_max = RAY_TRACING_SOLIDS_MAX;
         } else {
             raytrace::scene_begin(detail.solids);
             capture_scene(state, meshes, detail);
             raytrace::scene_end(detail.used);
+            ray_tracing_moved(state);   // From there on
             rt.given = scene;
             rt.given_detail = detail;
         }
@@ -7557,7 +7649,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     }
     if (scene != rt.scene) return {};
     // While the view moves the light goes along, once there is some
-    const bool goes_on = settings.carry && rt.traced.light;
+    const bool goes_on = settings.carry && (rt.traced.light || follows);
     const bool moving  = goes_on && rt.still < STILL_FRAMES;
     if (rt.still < STILL_FRAMES && !goes_on) return {};
 
@@ -7617,6 +7709,8 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .prior = !rt.no_prior,
         .carry = settings.carry,
         .carry_most = rt.fixed_samples ? 24 : MD_MIN(24, settings.samples / 8),     // outnumbered by those to come
+        .followed = follows,
+        .moved = rt.moved_atoms,
         .moving = moving,
         .moving_scale = rt.fixed_samples && rt.fixed_scale_moving ? rt.fixed_scale_moving : pace_moving.scale,
         .key_samples = pace_moving.key_samples,
@@ -7630,6 +7724,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
 // The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
 static void render_scene(ApplicationState* state) {
     update_view_param(state);
+    ray_tracing.follows = ray_tracing_follow(state);
 
     PUSH_GPU_SECTION("G-Buffer fill")
     md_gl_gbuffer_begin(&state->gbuffer);
@@ -8441,17 +8536,16 @@ static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrac
 }
 
 // How coarse the splines are to be: as asked for, or else coarser, until there are not too many triangles
-static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked) {
-    constexpr size_t SOLIDS_MAX = 5000000;      // which take 350 MB, and half a second to make
+static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max) {
     constexpr float  STEP = 1.5f;
     constexpr int    STEPS = 8;                 // to where they are as coarse as they get in any view
-    SceneDetail detail = {.asked = asked, .used = asked};
+    SceneDetail detail = {.asked = asked, .used = asked, .solids_max = solids_max};
     for (int i = 0; ; ++i) {
         const md_gl_capture_info_t info = capture_drawn(state, detail.used, nullptr);
         detail.used.error_max = info.error;
         detail.key    = info.detail;
         detail.solids = info.count;
-        if (!info.detail || info.count <= SOLIDS_MAX || i == STEPS) break;
+        if (!info.detail || info.count <= solids_max || i == STEPS) break;
         detail.used.error          *= STEP;
         detail.used.error_distance *= STEP;
     }
