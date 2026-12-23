@@ -92,7 +92,8 @@ static struct {
     GLuint bounds[VOLUMES_MAX] = {};        // Of the volumes
 
     int    width = 0, height = 0;
-    Grid   grids[2];            // Of all pixels, and the coarse one: made when first used
+    Grid   grids[GRID_SCALE_MAX];   // Of all pixels, and the coarse ones: made when first used. Each its own, so that the samples go along
+                                // from one to another
     Grid*  grid = nullptr;      // The one the samples are in
 
     uint64_t key = 0;           // Of what the samples are of
@@ -689,11 +690,7 @@ static void ensure_size(int width, int height) {
 
 // That of all pixels, or the coarse one. The layers have a place in it while there are any
 static Grid& ensure_grid(int scale) {
-    Grid& g = gl.grids[scale > 1 ? 1 : 0];
-    if (g.scale != scale) {
-        if (&g == gl.grid) gl.key = 0;
-        grid_free(g);
-    }
+    Grid& g = gl.grids[scale - 1];
     if (g.width == 0) {
         g.scale  = scale;
         g.width  = (gl.width  + scale - 1) / scale;
@@ -1127,7 +1124,7 @@ Light trace(const Desc& desc) {
     glGetIntegerv(GL_VIEWPORT, viewport);
     PUSH_GPU_SECTION("Ray tracing")
     ensure_size(width, height);
-    Grid& g = ensure_grid(desc.moving ? MD_MAX(desc.moving_scale, 1) : 1);
+    Grid& g = ensure_grid(desc.moving ? MD_CLAMP(desc.moving_scale, 1, GRID_SCALE_MAX) : 1);
     const bool layers = scene_has_layers();
 
     const md_gl_lighting_t light = md_gl_lighting(desc.shading.mode);

@@ -90,10 +90,10 @@ void mean_beside(ivec2 px, float z, inout vec4 color, inout float t) {
 
 #if !defined(ISOMESH_COMPOSITE)
 // What is estimated in this frame, as a mean of the pixels around that see the same surfaces
-vec4 behind(ivec2 px, float z) {
+vec4 behind(ivec2 px, float z, float t, float exact) {
     vec4 here = texelFetch(u_tex_behind, px, 0);
-    if (u_smooth == 0) return here;
-    float t      = exp(texelFetch(u_tex_t, px, 0).r);
+    // Nothing is where the two nearest layers hide all that is hidden: most of the view
+    if (u_smooth == 0 || 1.0 - t - exact < 1.0 / 512.0) return here;
     float spread = 2.0 / float(u_smooth * u_smooth);
     ivec2 last   = textureSize(u_tex_t, 0) - 1;
     vec4  sum    = vec4(0.0);
@@ -120,8 +120,9 @@ void main() {
     float t     = h.x;
     if (other_surface(z, h.y)) mean_beside(px, z, color, t);
 #else
-    vec4  color = texelFetch(u_tex_color, px, 0) + behind(px, z);
+    vec4  color = texelFetch(u_tex_color, px, 0);
     float t     = min(exp(texelFetch(u_tex_t, px, 0).r), 1.0);
+    color += behind(px, z, t, color.a);
     vec4  mean  = color;
     vec2  h     = vec2(t, z);
     if (u_weight < 1.0) {

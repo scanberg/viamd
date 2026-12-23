@@ -28,6 +28,8 @@ struct ViewParam;
 
 namespace raytrace {
 
+constexpr int GRID_SCALE_MAX = 4;           // Desc::moving_scale
+
 struct Settings {
     bool  enabled = false;
     int   bounces = 3;          // Surfaces a path may meet, 0: shadows and ambient occlusion alone

@@ -18,6 +18,7 @@
 #include <float.h>
 #include <string.h>
 
+#include <algorithm>
 #include <vector>
 
 #include <shaders.inl>
@@ -77,6 +78,7 @@ struct MeanProgram {
 static struct {
     MeshProgram pass[Pass_Count];
     MeshProgram opaque;     // PASS_OPAQUE, into the G-buffer
+    MeshProgram flat[Pass_Count + 1];   // The same without tessellation (ISOMESH_FLAT), PASS_OPAQUE the last
     MeanProgram accumulate;
     MeanProgram composite;
     GLuint tex_blue_noise = 0;
@@ -258,15 +260,18 @@ void initialize() {
         const md_str_t output  = p == Pass_Count ? md_gl_gbuffer_glsl() : md_str_t{};
         const md_str_t defines = md_alloc_printf(md_temp_allocator(temp), "#define ISOMESH_PASS %d\n" MD_STR_FMT "\n" MD_STR_FMT, p, MD_STR_ARG(output), MD_STR_ARG(shared));
         (p == Pass_Count ? gl.opaque : gl.pass[p]).program = link({{GL_VERTEX_SHADER, vert}, {GL_TESS_CONTROL_SHADER, tesc}, {GL_TESS_EVALUATION_SHADER, tese}, {GL_FRAGMENT_SHADER, frag, defines}}, pass_names[p]);
+        gl.flat[p].program = link({{GL_VERTEX_SHADER, vert, MD_STR_LIT("#define ISOMESH_FLAT")}, {GL_FRAGMENT_SHADER, frag, defines}}, pass_names[p]);
         md_temp_end(temp);
     }
     gl.accumulate.program = link({{GL_VERTEX_SHADER, v_shader_src_fs_triangle}, {GL_FRAGMENT_SHADER, acc}}, "accumulate");
     gl.composite.program  = link({{GL_VERTEX_SHADER, v_shader_src_fs_triangle}, {GL_FRAGMENT_SHADER, acc, MD_STR_LIT("#define ISOMESH_COMPOSITE")}}, "composite");
     gl.ok = gl.opaque.program && gl.accumulate.program && gl.composite.program;
     for (const MeshProgram& m : gl.pass) gl.ok = gl.ok && m.program;
+    for (const MeshProgram& m : gl.flat) gl.ok = gl.ok && m.program;
     if (!gl.ok) return;
 
     for (MeshProgram& m : gl.pass) mesh_locations(&m);
+    for (MeshProgram& m : gl.flat) mesh_locations(&m);
     mesh_locations(&gl.opaque);
     mean_locations(&gl.accumulate);
     mean_locations(&gl.composite);
@@ -290,6 +295,10 @@ void initialize() {
 
 void shutdown() {
     for (MeshProgram& m : gl.pass) {
+        if (m.program) glDeleteProgram(m.program);
+        m.program = 0;
+    }
+    for (MeshProgram& m : gl.flat) {
         if (m.program) glDeleteProgram(m.program);
         m.program = 0;
     }
@@ -330,6 +339,8 @@ bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t 
     // The patches reach beyond their corners, by at most half of the most an end of an edge is off the plane of the other (the
     // control points of isomesh.tese)
     float reach = 0.0f;
+    std::vector<float> bends;       // As isomesh.tesc has them
+    bends.reserve(index_count);
     for (uint32_t t = 0; t + 2 < index_count; t += 3) {
         for (int k = 0; k < 3; ++k) {
             const float* a = interleaved + 6 * (size_t)index[t + k];
@@ -338,7 +349,15 @@ bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t 
             const md_float3_t na = {a[3], a[4], a[5]}, nb = {b[3], b[4], b[5]};
             if (md_float3_dot(na, nb) < -0.5f) continue;    // straight
             reach = MD_MAX(reach, MD_MAX(fabsf(md_float3_dot(e, na)), fabsf(md_float3_dot(e, nb))));
+            bends.push_back(fabsf(md_float3_dot(e, nb - na)) / 8.0f);
         }
+    }
+    mesh->bend_most = mesh->bend = 0.0f;
+    if (!bends.empty()) {
+        const auto at = bends.begin() + (ptrdiff_t)(bends.size() - 1 - bends.size() / 1000);
+        std::nth_element(bends.begin(), at, bends.end());
+        mesh->bend      = *at;
+        mesh->bend_most = *std::max_element(at, bends.end());
     }
     const md_float3_t r = {0.5f * reach, 0.5f * reach, 0.5f * reach};
     mesh->bounds_min = vertex_count ? lo - r : md_float3_t{0, 0, 0};
@@ -828,7 +847,7 @@ void capture(const Surface* surfaces, size_t num_surfaces, void (*fn)(const rayt
 }
 
 // The surfaces, by the program in use: what differs between them, their textures at units 2 to 4
-static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t num_surfaces) {
+static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t num_surfaces, bool flat) {
     glPatchParameteri(GL_PATCH_VERTICES, 3);
     GLint medium = 0;
     for (size_t i = 0; i < num_surfaces; ++i) {
@@ -865,8 +884,35 @@ static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t 
         glUniform1f(m.isoline_hover_value, s.isolines.hover_value);
         glUniform1f(m.isoline_width, MD_MAX(s.isolines.width, 0.0f));
         glBindVertexArray(s.mesh->vao);
-        glDrawElements(GL_PATCHES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
+        glDrawElements(flat ? GL_TRIANGLES : GL_PATCHES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
     }
+}
+
+// Whether the surfaces can be drawn without curving them. The tessellation takes most of the time of a pass, even where it divides
+// nothing. In a view that stands still: where no edge would be divided. In one that moves: where next to none is off by more than a
+// pixel, that is where their middle is, and near the eye by no more than two.
+static bool draw_flat(const Surface* surfaces, size_t num_surfaces, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height, bool moving) {
+    constexpr float TOLERANCE = 0.25f;      // pixels, as in isomesh.tesc
+    constexpr float TOLERANCE_MOVING = 1.0f;
+    for (size_t i = 0; i < num_surfaces; ++i) {
+        const Surface& s = surfaces[i];
+        if (!drawable(s)) continue;
+        // Curved by the field too, along its lines
+        if (!moving && s.coloring == Coloring_VertexField && isolines_active(s.isolines)) return false;
+        const md_float4x4_t M = proj * view * s.model;
+        const md_float3_t lo = s.mesh->bounds_min, hi = s.mesh->bounds_max;
+        float nearest = FLT_MAX, middle = 0.0f;     // w: the depth, 1 in an orthographic view
+        for (int c = 0; c < 8; ++c) {
+            const float w = (M * md_float4_t{(c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z, 1.0f}).w;
+            nearest = MD_MIN(nearest, w);
+            middle += w / 8.0f;
+        }
+        const float w     = MD_MAX(moving ? MD_MAX(nearest, 0.5f * middle) : nearest, 1.0e-3f);
+        const float scale = md_float3_length({s.model.elem[0][0], s.model.elem[0][1], s.model.elem[0][2]});
+        const float bend  = (moving ? s.mesh->bend : s.mesh->bend_most) * scale * 0.5f * proj.elem[1][1] * (float)height / w;
+        if (bend > (moving ? TOLERANCE_MOVING : TOLERANCE)) return false;
+    }
+    return true;
 }
 
 // The mean, and the depth of the scene it goes over, for the program in use: textures at units 0 to 2
@@ -1039,11 +1085,12 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glUniform1f(m.light_strength, MD_MAX(look.light, 0.0f));
         };
 
-        // A pass: its program, then the surfaces
+        // A pass: its program, then the surfaces. The same in all of them, which compare depths
+        const bool flat = draw_flat(desc.surfaces, desc.num_surfaces, V, P, h, t->frame < SMOOTH_FRAMES);
         auto draw_pass = [&](Pass pass) {
-            const MeshProgram& m = gl.pass[pass];
+            const MeshProgram& m = flat ? gl.flat[pass] : gl.pass[pass];
             set_frame_uniforms(m);
-            draw_surfaces(m, desc.surfaces, desc.num_surfaces);
+            draw_surfaces(m, desc.surfaces, desc.num_surfaces, flat);
         };
 
         // The two nearest layers, exactly: their depths and opacities in each sample
@@ -1222,8 +1269,9 @@ void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& 
     md_gl_gbuffer_bind(&gbuffer);
     glDisable(GL_CULL_FACE);    // the inside of a surface too, seen where it is open or the near plane cuts it
 
-    const MeshProgram& m = gl.opaque;
     const md_float4x4_t& P = view.matrix.curr.proj;
+    const bool flat = draw_flat(surfaces, num_surfaces, view.matrix.curr.view, P, gbuffer.height, false);
+    const MeshProgram& m = flat ? gl.flat[Pass_Count] : gl.opaque;
     const md_float4x4_t inv_proj = md_float4x4_inverse(P);
     glUseProgram(m.program);
     const md_gl_camera_t camera = gl_camera(view);
@@ -1236,7 +1284,7 @@ void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& 
     glUniformMatrix4fv(m.inv_proj, 1, GL_FALSE, inv_proj.elem[0]);
     glUniform2f(m.inv_res, 1.0f / (float)gbuffer.width, 1.0f / (float)gbuffer.height);
     glUniform1i(m.ortho, P.elem[3][3] == 1.0f ? 1 : 0);
-    draw_surfaces(m, surfaces, num_surfaces);
+    draw_surfaces(m, surfaces, num_surfaces, flat);
     POP_GPU_SECTION()
 
     restore_state(saved);

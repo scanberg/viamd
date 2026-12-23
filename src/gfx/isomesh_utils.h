@@ -61,6 +61,8 @@ struct Mesh {
     uint32_t index_count  = 0;
     md_float3_t   bounds_min = {0, 0, 0};    // of the curved surface, in the mesh's own coordinates
     md_float3_t   bounds_max = {0, 0, 0};
+    float    bend_most = 0.0f;      // how far the curved edges are off straight ones, at most and all but one in a thousand
+    float    bend      = 0.0f;
     uint64_t version = 0;   // bumped on every upload
 };
 

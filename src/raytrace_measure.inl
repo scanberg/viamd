@@ -23,6 +23,7 @@
 //   live      1: no image, but how it is in use: as many samples a frame as there is time for, and how long until the scene is
 //             left as it is (lazy rendering), and how many times it is drawn in the second after, which should be none. With steps:
 //             the time of the frames in which the view turns too, and how long from there on
+//   whole     1: with live and steps, the frames of the turn without what is waited for the display: all of the work, to its end on the GPU
 //   profile   1: the times of the sections (gfx/profiler.h) in the last frames of the turn too, in name.csv. Of 100 steps or more
 //   gui       1: the image with the windows; mx, my: after a click there, to open a menu, and mx2, my2
 // Unlisted ones are as they are without a workspace.
@@ -48,6 +49,7 @@ static struct {
     double since = 0.0;
     std::vector<double> ms;
     double began = 0.0, settled = 0.0;      // live
+    md_tick_t frame_began = 0;
     int    drawn = 0, drawn_settled = 0;    // times the scene was
     int    frames = 0;                      // of the application since it began
     int    turned = 0;                      // frames of the turn, -1: not yet begun
@@ -55,6 +57,14 @@ static struct {
 
 static const Measurement* measurement() {
     return measuring.active ? &measuring.list[measuring.next] : nullptr;
+}
+
+static void measure_frame_end() {
+    const Measurement* one = measurement();
+    if (!one || one->get("whole", 0) == 0.0) return;
+    glFinish();
+    if (measuring.frame_began) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - measuring.frame_began));
+    measuring.frame_began = 0;
 }
 
 static std::vector<std::string> measure_split(const std::string& s, char at) {
@@ -124,7 +134,8 @@ static void measure_update(ApplicationState* state) {
             if (m.turned == 0) m.turned = 1;
             measure_view(state, current, steps - m.turned);
             if (current.get("live", 0) != 0.0) {
-                if (m.turned > 1) m.ms.push_back(state->app.timing.delta_s * 1000.0);
+                if (m.turned > 1 && current.get("whole", 0) == 0.0) m.ms.push_back(state->app.timing.delta_s * 1000.0);
+                m.frame_began = md_tick_now();
                 m.began = ImGui::GetTime();
                 m.drawn = 0;
             }
@@ -144,13 +155,15 @@ static void measure_update(ApplicationState* state) {
             }
             if (now - m.settled < 1.0) return;
             printf("MEASURE %s: settled after %.2f s, %d samples, drawn %d times, then %d (%.1f ms a frame, %d samples per frame, in 1 of %d parts)\n", m.list[m.next].name.c_str(), m.settled - m.began,
-                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[ray_tracing.pace_still.pace].samples, RAY_TRACING_PACES[ray_tracing.pace_still.pace].parts);
+                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[(ray_tracing.patient ? ray_tracing.pace_patient : ray_tracing.pace_still).pace].samples, RAY_TRACING_PACES[(ray_tracing.patient ? ray_tracing.pace_patient : ray_tracing.pace_still).pace].parts);
             if (steps > 0) printf("MEASURE %s: while it turned, at pace %d of %d\n", m.list[m.next].name.c_str(), ray_tracing.pace_moving.pace, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
             fflush(stdout);
         }
         if (!m.ms.empty()) {
+            if (m.ms.size() > 4) printf("MEASURE %s: the first %.1f %.1f %.1f %.1f ms\n", m.list[m.next].name.c_str(), m.ms[0], m.ms[1], m.ms[2], m.ms[3]);
+            const size_t longest = (size_t)(std::max_element(m.ms.begin(), m.ms.end()) - m.ms.begin());
             std::sort(m.ms.begin(), m.ms.end());
-            printf("MEASURE %s: %.2f ms (median of %zu, longest %.2f)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), m.ms.back());
+            printf("MEASURE %s: %.2f ms (median of %zu, longest %.2f, number %zu)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), m.ms.back(), longest + 1);
             fflush(stdout);
         }
         m.active = false;
@@ -188,8 +201,8 @@ static void measure_update(ApplicationState* state) {
     const bool live = one.get("live", 0) != 0.0;
     ray_tracing.fixed_samples = live ? 0 : MD_MAX((int)one.get("spp", 1), 1);
     ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);
-    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 1), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
-    ray_tracing.fixed_scale_moving = MD_MAX((int)one.get("mscale", 2), 1);
+    ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 3), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
+    ray_tracing.fixed_scale_moving = (int)one.get("mscale", 0);
     ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
     measure_view(state, one, steps);
     state->view.camera = state->view.target;
