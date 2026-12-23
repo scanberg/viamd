@@ -384,6 +384,13 @@ static inline bool taa_active(const ApplicationState* state) {
 // twice through their sample patterns (visibility_temporal.frag of mdlib)
 static constexpr uint32_t OCCLUSION_SETTLE_FRAMES = 32;
 
+// The ranges of the ray tracing's settings (raytrace::Settings)
+static constexpr int   RAY_TRACING_BOUNCES_MAX  = 8;
+static constexpr int   RAY_TRACING_SAMPLES_MIN  = 64;
+static constexpr int   RAY_TRACING_SAMPLES_MAX  = 16384;
+static constexpr float RAY_TRACING_FRAME_MS_MIN = 6.0f;
+static constexpr float RAY_TRACING_FRAME_MS_MAX = 100.0f;
+
 static inline bool occlusion_temporal_active(const ApplicationState* state) {
     const bool shadows = state->visuals.shadows.enabled && state->visuals.shading.light > 0.0f;
     return (shadows || state->visuals.ssao.enabled) && state->visuals.occlusion_temporal;
@@ -431,8 +438,6 @@ static ViewPixels view_pixels(const ApplicationState* state) {
 //static void update_density_volume_texture(ApplicationState* state);
 
 static void render(ApplicationState* state);
-static void proto_reset(ApplicationState* state);
-static void proto_window(ApplicationState* state);
 
 static void draw_representations_opaque(ApplicationState* state);
 static float isoline_px_per_point(const ApplicationState* state);
@@ -446,7 +451,27 @@ struct IsoMeshSurfaces {
     uint64_t colors_hash = 0;   // of what they are coloured by, which they do not show themselves
 };
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
+
+// The main view's (trace_light)
+static struct {
+    raytrace::Light traced;             // of the frame
+    uint64_t scene = 0;                 // what was given to be traced
+    uint64_t last_scene = 0, last_seen = 0;
+    int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
+    int   pace = 2;                     // samples of a frame (RAY_TRACING_PACES), adapted to the time it takes
+    int   pace_max = 0;                 // one more made the frames late, not to be tried again for a while (pace_hold frames)
+    int   pace_hold = 0;
+    float frame_ms[5] = {};             // the last frames
+    int   frames = 0;
+    int   fixed_samples = 0;            // measuring (raytrace_measure.inl): so many instead
+    int   fixed_parts = 1;
+    bool  no_prior = false;
+} ray_tracing;
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
+// Makes the images asked for, if any (raytrace_measure.inl)
+static void measure_update(ApplicationState* state);
+// The solids of all that is drawn opaque, for ray tracing
+static void capture_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes, md_gl_capture_fn fn, void* user);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
 static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
 
@@ -555,6 +580,9 @@ static void apply_visual_settings(void* user_data) {
     v.temporal_aa.jitter_samples = jitter_samples_options[jitter_samples_index(v.temporal_aa.jitter_samples)];
     state->settings.render_scale = MD_CLAMP(state->settings.render_scale, RENDER_SCALE_MIN, 1.0f);
     v.shadows.softness = MD_CLAMP(v.shadows.softness, SHADOW_SOFTNESS_MIN, SHADOW_SOFTNESS_MAX);
+    v.ray_tracing.bounces  = MD_CLAMP(v.ray_tracing.bounces, 0, RAY_TRACING_BOUNCES_MAX);
+    v.ray_tracing.samples  = MD_CLAMP(v.ray_tracing.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX);
+    v.ray_tracing.frame_ms = MD_CLAMP(v.ray_tracing.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX);
     if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < MD_GL_SHADING_COUNT)) look.shading.mode = factory.shading.mode;
     if (!(0 <= (int)look.shading.colors && (int)look.shading.colors < MD_GL_COLORS_COUNT)) look.shading.colors = factory.shading.colors;
     if (!(0 <= (int)look.tonemapping.tonemapper && (int)look.tonemapping.tonemapper < MD_GL_CURVE_COUNT)) look.tonemapping.tonemapper = factory.tonemapping.tonemapper;
@@ -688,6 +716,11 @@ int main(int argc, char** argv) {
     app_settings::bind_enum(MD_STR_LIT("ssao_mode"), &state.visuals.ssao.mode);
     app_settings::bind(MD_STR_LIT("ssao_intensity"), &state.visuals.ssao.intensity);
     app_settings::bind(MD_STR_LIT("occlusion_temporal"), &state.visuals.occlusion_temporal);
+    app_settings::bind(MD_STR_LIT("ray_tracing"), &state.visuals.ray_tracing.enabled);
+    app_settings::bind(MD_STR_LIT("ray_tracing_bounces"), &state.visuals.ray_tracing.bounces);
+    app_settings::bind(MD_STR_LIT("ray_tracing_samples"), &state.visuals.ray_tracing.samples);
+    app_settings::bind(MD_STR_LIT("ray_tracing_frame_ms"), &state.visuals.ray_tracing.frame_ms);
+    app_settings::bind(MD_STR_LIT("ray_tracing_denoise"), &state.visuals.ray_tracing.denoise);
     app_settings::bind(MD_STR_LIT("anti_aliasing"), &state.visuals.anti_aliasing.enabled);
     app_settings::bind_enum(MD_STR_LIT("anti_aliasing_mode"), &state.visuals.anti_aliasing.mode);
     app_settings::bind(MD_STR_LIT("taa_jitter_samples"), &state.visuals.temporal_aa.jitter_samples);
@@ -930,7 +963,6 @@ int main(int argc, char** argv) {
         draw_async_task_window(&state);
         draw_main_menu(&state);
         draw_notifications_window();
-        if (getenv("VIAMD_RT")) proto_window(&state);
 
         //ImGui::ShowDemoWindow();
 
@@ -1623,34 +1655,9 @@ int main(int argc, char** argv) {
         update_md_buffers(&state);
         POP_GPU_SECTION();
 
+        measure_update(&state);
+
         PUSH_GPU_SECTION("Render");
-        {   // DIAG: VIAMD_SHOTS="a,b": shaders of $AO_SHADER_ROOT/a, saved as $AO_SHOT_OUT/a.png, then the next; then quits
-            static char list[4096]; static char* cur = nullptr; static bool init = false, active = false; static double t0 = 0;
-            const char* e = getenv("VIAMD_SHOTS");
-            if (e) {
-                if (!init) { init = true; snprintf(list, sizeof(list), "%s", e); cur = strtok(list, ","); t0 = ImGui::GetTime(); state.view.camera = state.view.target; }
-                const double wait = getenv("AO_WAIT") ? atof(getenv("AO_WAIT")) : 6.0;
-                if (!file_queue_empty(&state.file_queue)) t0 = ImGui::GetTime();
-                if (!active && ImGui::GetTime() - t0 > wait) {
-                    if (!cur) { state.app.window.should_close = true; }
-                    else {
-                        state.view.camera = state.view.target;
-                        char dir[1024]; snprintf(dir, sizeof(dir), "%s/%s", getenv("AO_SHADER_ROOT"), cur);
-                        setenv("AO_SHADER_DIR", dir, 1);
-                        proto_reset(&state);
-                        md_gl_post_destroy(state.gl.post);
-                        state.gl.post = md_gl_post_create();
-                        char out[1024]; snprintf(out, sizeof(out), "%s/%s.png", getenv("AO_SHOT_OUT"), cur);
-                        state.screenshot.hide_gui = true; state.screenshot.res_x = 2720; state.screenshot.res_y = 1332;
-                        state.screenshot.path_to_file = md_alloc_str(persistent_alloc, md_str_from_cstr(out));
-                        state.render.image_valid = false;
-                        active = true;
-                    }
-                } else if (active && md_str_empty(state.screenshot.path_to_file)) {
-                    active = false; cur = strtok(nullptr, ","); t0 = ImGui::GetTime() - wait - 1;
-                }
-            }
-        }
         render(&state);
         POP_GPU_SECTION();
 
@@ -1694,6 +1701,7 @@ int main(int argc, char** argv) {
     }
     iso_meshes_shutdown(&state);    // what the isosurface meshes' pool tasks made, on the GPU stream
     isomesh::shutdown();
+    raytrace::shutdown();
     // Its preload is a pool job: before the pool goes. Whatever else reads it was waited for above (the fields' builds)
     density_cache_destroy(state.mold.density_cache);
     state.mold.density_cache = nullptr;
@@ -2040,7 +2048,7 @@ static void draw_main_menu(ApplicationState* data) {
             bool occlusion_toggled = false;
             if (prop::section_toggle_all("Shadows & Occlusion", occlusion_switches, 2, &occlusion_toggled, false,
                                          "Darken what less light reaches: the shadows of the directional light and the occlusion of the surroundings.\n"
-                                         "Turns both off, or on; each has its own switch in the section.")) {
+                                         "Turns both off, or on; each has its own switch in the section. Without either, nothing is ray traced.")) {
                 const bool shadows_on = data->visuals.shadows.enabled;
                 const bool ao_on = data->visuals.ssao.enabled;
 
@@ -2072,6 +2080,30 @@ static void draw_main_menu(ApplicationState* data) {
                     }
                     prop::row("occlusion strength", "How much the ambient occlusion darkens. The shadows have no such setting: they are as dark as the light is strong.");
                     machine_dirty |= ImGui::SliderFloat("##ssao_intensity", &data->visuals.ssao.intensity, 0.0f, 8.f, "%.2f");
+                }
+
+                auto& rt = data->visuals.ray_tracing;
+                prop::row("ray tracing", "Trace the light through the whole scene while the view stands still: the shadows, the ambient occlusion and the light the\n"
+                                         "surfaces pass on to each other. It starts from what is found on screen and converges over many frames.\n"
+                                         "Not traced: isosurfaces drawn without a mesh, volumes, and what is transparent.");
+                machine_dirty |= ImGui::Checkbox("##ray_tracing", &rt.enabled);
+                if (rt.enabled) {
+                    ImGui::SameLine(0.0f, gap);
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    machine_dirty |= ImGui::SliderInt("##rt_bounces", &rt.bounces, 0, RAY_TRACING_BOUNCES_MAX, rt.bounces == 1 ? "%d bounce" : "%d bounces", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("How many surfaces the light may meet on its way. 0: shadows and ambient occlusion alone.");
+                    prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
+                    machine_dirty |= ImGui::SliderInt("##rt_samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+                    prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.");
+                    machine_dirty |= ImGui::SliderFloat("##rt_frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
+                    prop::row("denoise", "Filter the noise of the traced light, less the more samples there are.");
+                    machine_dirty |= ImGui::Checkbox("##rt_denoise", &rt.denoise);
+                    prop::row("progress");
+                    if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
+                    else ImGui::TextDisabled("waits for the view to stand still");
+                    const raytrace::SceneInfo& info = raytrace::scene_info();
+                    ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
+                                          (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
                 }
 
                 if (shadows_on || ao_on) {
@@ -7362,7 +7394,94 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     return s;
 }
 
-#include "occl_proto.inl"
+// ### RAY TRACING ###
+
+// How many samples of a frame: for each pixel, or over so many frames, each a part of the image
+static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, {1, 8}, {1, 4}, {1, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {6, 1}, {8, 1}, {12, 1}, {16, 1}};
+
+// As many as there is time for. The time of a frame does not tell how much of it is left, as it is waited out for the display:
+// so more, a step at a time, until the frames are late
+static void ray_tracing_pace(float ms, float target_ms) {
+    auto& rt = ray_tracing;
+    constexpr int N = (int)MD_COUNTOF(rt.frame_ms);
+    if (rt.pace_hold > 0) rt.pace_hold -= 1;
+    rt.frame_ms[rt.frames % N] = ms;
+    if (++rt.frames < N + 1) return;            // The first after a change is still of what was before
+    rt.frames = 0;
+    std::sort(rt.frame_ms, rt.frame_ms + N);
+    const float median = rt.frame_ms[N / 2];    // That of one that did not filter
+
+    constexpr int PACE_LAST = (int)MD_COUNTOF(RAY_TRACING_PACES) - 1, HOLD_FRAMES = 90;
+    if (median > 1.35f * target_ms) {
+        const int steps = MD_MAX(1, (int)log2f(median / target_ms));
+        rt.pace = MD_MAX(rt.pace - steps, 0);
+        rt.pace_max  = rt.pace;
+        rt.pace_hold = HOLD_FRAMES;
+    } else if (median < 1.15f * target_ms && rt.pace < (rt.pace_hold > 0 ? rt.pace_max : PACE_LAST)) {
+        rt.pace += 1;
+    }
+}
+
+// The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. The scene is
+// given again when it changed and has stood still for a moment, as that takes tens of milliseconds
+static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    const raytrace::Settings& settings = state->visuals.ray_tracing;
+    auto& rt = ray_tracing;
+    if (!settings.enabled || !(state->visuals.shadows.enabled || state->visuals.ssao.enabled)) {
+        raytrace::shutdown();
+        rt.scene = 0;
+        return {.done = true};
+    }
+
+    const ViewParam& view = state->view.param;
+    uint64_t scene = opaque_scene_hash(state);
+    for (size_t i = 0; i < md_array_size(meshes.opaque); ++i) {
+        const isomesh::Surface& s = meshes.opaque[i];
+        const uint64_t mesh[2] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0};
+        scene = md_hash64(mesh, sizeof(mesh), scene);
+        scene = md_hash64(&s.index_offset, sizeof(s.index_offset), scene);
+        scene = md_hash64(&s.index_count, sizeof(s.index_count), scene);
+        scene = md_hash64(&s.model, sizeof(s.model), scene);
+        scene = md_hash64(&s.color, sizeof(s.color), scene);
+    }
+    uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
+    seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
+
+    constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4;
+    rt.scene_still = scene == rt.last_scene ? rt.scene_still + 1 : 0;
+    rt.still       = seen  == rt.last_seen  ? rt.still + 1 : 0;
+    rt.last_scene  = scene;
+    rt.last_seen   = seen;
+    if (rt.still < STILL_FRAMES || (scene != rt.scene && rt.scene_still < STILL_FRAMES_SCENE)) return {};
+    if (scene != rt.scene) {
+        raytrace::scene_begin();
+        capture_opaque(state, meshes, raytrace::scene_add, nullptr);
+        raytrace::scene_end();
+        rt.scene = scene;
+    }
+
+    // (not by the first samples, all of which are filtered)
+    if (rt.fixed_samples == 0 && rt.traced.samples >= 8) ray_tracing_pace((float)(state->app.timing.delta_s * 1000.0), settings.frame_ms);
+    const auto& pace = RAY_TRACING_PACES[rt.pace];
+
+    return raytrace::trace({
+        .gbuffer = &state->gbuffer,
+        .view = &view,
+        .shading = visuals_shading(*state),
+        .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
+        .shadows = state->visuals.shadows.enabled,
+        .occlusion_power = state->visuals.ssao.intensity * 0.2f,     // as ambient occlusion of the screen has it
+        .scene_key = scene,
+        .bounces = settings.bounces,
+        .samples = rt.fixed_samples ? rt.fixed_samples : pace.samples,
+        .parts = rt.fixed_samples ? rt.fixed_parts : pace.parts,
+        .samples_max = settings.samples,
+        .denoise = settings.denoise,
+        .prior = !rt.no_prior,
+    });
+}
+
+#include "raytrace_measure.inl"
 
 // The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
 static void render_scene(ApplicationState* state) {
@@ -7383,7 +7502,9 @@ static void render_scene(ApplicationState* state) {
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderOpaque, viamd::EventPayloadType_ApplicationState, state);
     draw_list(state, &state->gfx.world);
     POP_GPU_SECTION()
-    if (getenv("VIAMD_SHOTS") || getenv("VIAMD_RT")) proto::update(state, iso_meshes);
+
+    ray_tracing.traced = measure_trace(state, iso_meshes);
+    state->render.traced = ray_tracing.traced.done;
 
     // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance
     const bool radiance_written = draw_representations_transparent(state, iso_meshes);
@@ -7401,6 +7522,7 @@ static void render_scene(ApplicationState* state) {
         .gbuffer  = &state->gbuffer,
         .camera   = gl_camera(state->view.param),
         .radiance = radiance_written ? state->gbuffer.radiance : 0,
+        .traced   = {.light = ray_tracing.traced.light, .visibility = ray_tracing.traced.visibility},
     };
     const md_gl_post_settings_t settings = main_view_settings(state);
 
@@ -7413,21 +7535,9 @@ static void render_scene(ApplicationState* state) {
 
 // Saves the screenshot from the framebuffer bound (create_screenshot), and it is no longer pending
 static void screenshot_save(ApplicationState* state) {
-    if (getenv("VIAMD_SHOTS")) { char b[1024]; snprintf(b, sizeof(b), "%.*s", (int)state->screenshot.path_to_file.len, state->screenshot.path_to_file.ptr); proto::dump(state, b); }
     create_screenshot(state->screenshot.path_to_file);
     md_free_str(state->allocator.persistent, state->screenshot.path_to_file);
     state->screenshot.path_to_file = {};
-}
-
-static void proto_window(ApplicationState* state) { proto::rt_window(state); }
-static void proto_reset(ApplicationState* state) {
-    proto::reset(state);
-                        if (proto::get("dist", 0) > 0) {
-                            md_float3_t c = {0, 0, 0}; const auto& ms = state->mold.state; for (size_t i = 0; i < ms.num_atoms; ++i) c = c + ms.xyz[i]; c = c * (1.0f / ms.num_atoms);
-                            c = c + md_float3_set((float)proto::get("cx", 0), (float)proto::get("cy", 0), (float)proto::get("cz", 0)); const float D = (float)proto::get("dist", 100), yaw = (float)MD_DEG_TO_RAD(proto::get("yaw", 0));
-                            state->view.target.orientation = md_quat_t{0, sinf(yaw * 0.5f), 0, cosf(yaw * 0.5f)}; state->view.target.distance = D; c = md_float4x4_mul_float3(state->mold.unitcell_transform, c, 1.0f); state->view.target.position = c + state->view.target.orientation * md_float3_set(0, 0, D);
-                            state->view.camera = state->view.target;
-                        }
 }
 
 static void render(ApplicationState* state) {
@@ -7458,7 +7568,8 @@ static void render(ApplicationState* state) {
         image_resize(state, (int)out_width, (int)out_height);
     }
 
-    // The scene is made when something in it changed, until it settles (and the isosurface meshes' mean has converged);
+    // The scene is made when something in it changed, until it settles (and the isosurface meshes' mean has converged, and the
+    // ray traced light has its samples, which takes far more frames than all else);
     // else the image kept is shown again. Always without lazy rendering. Input may change what the key does not show, so
     // it starts the settling again, but not while a screenshot waits for it.
     auto& lazy = state->render;
@@ -7467,7 +7578,7 @@ static void render(ApplicationState* state) {
         lazy.scene_key = key;
         lazy.settle_frames = settle_frames(state);
     }
-    const bool scene = !state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged;
+    const bool scene = !state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged || !lazy.traced;
     lazy.history = (lazy.history << 1) | (scene ? 1 : 0);
     if (scene) {
         PUSH_GPU_SECTION("Scene")
@@ -7478,7 +7589,7 @@ static void render(ApplicationState* state) {
     }
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
     const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES;
-    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled;
+    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced;
 
     // The marks of the selection and the highlight: the selected and highlighted atoms drawn once, both, into a target
     // of the size of the image made, unjittered, each fragment marked in view or behind the scene (its depth, from the
@@ -7554,6 +7665,7 @@ static void render(ApplicationState* state) {
         const uint32_t total = MD_MAX(settle_frames(state), 1u);
         float fraction = screenshot_pending(state) ? 1.0f - (float)lazy.settle_frames / (float)total : 1.0f;
         if (!meshes_settled) fraction = MD_MIN(fraction, (float)iso_mesh_target.frame / (float)isomesh::MAX_FRAMES);
+        if (!lazy.traced) fraction = MD_MIN(fraction, (float)ray_tracing.traced.samples / (float)MD_MAX(state->visuals.ray_tracing.samples, 1));
         if (screenshot_pending(state)) ImGui::OpenPopup("Capturing Frame");
         ImVec2 size = ImGui::CalcTextSize("Capturing Frame");
         ImGui::SetNextWindowSize(size * ImVec2(2, 5), ImGuiCond_Always);
@@ -7865,6 +7977,8 @@ static void draw_representations_opaque(ApplicationState* state) {
 
     draw_batches(state, batches);
 
+    if (md_gl_capturing()) return;      // (capture_opaque)
+
     // The VdW surfaces, ray cast sphere by sphere, picking as the atoms (updated where the picking is reserved)
     for (size_t i = 0; i < num_representations; ++i) {
         const Representation& rep = state->representation.reps[i];
@@ -8134,6 +8248,20 @@ static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfac
         if (iso.count == 0) continue;
         volume::draw_isosurfaces_opaque(isosurface_desc(state, &rep.electronic_structure, iso), state->view.param, state->gbuffer);
     }
+}
+
+static void capture_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes, md_gl_capture_fn fn, void* user) {
+    // The splines as finely as they are drawn close by
+    constexpr float PIXELS_PER_ANGSTROM = 12.0f;
+    md_gl_capture_begin(PIXELS_PER_ANGSTROM, fn, user);
+    draw_representations_opaque(state);         // which adds to the list what it did for the image
+    draw_list(state, &state->gfx.world);
+    md_gl_capture_end();
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        const Representation& rep = state->representation.reps[i];
+        if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) vdw_surface_capture(rep.vdw, fn, user);
+    }
+    isomesh::capture(meshes.opaque, md_array_size(meshes.opaque), fn, user);
 }
 
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same

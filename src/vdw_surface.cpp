@@ -241,6 +241,25 @@ static void update_spheres(VdwSurfaceRepresentation* v, const md_system_t& sys, 
     d->version++;
 }
 
+void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn, void* user) {
+    const VdwSurfaceData* d = v.data;
+    if (!d || d->num_spheres == 0 || !d->buf[BUF_SPHERE]) return;
+    std::vector<float>    spheres(4 * (size_t)d->num_spheres);
+    std::vector<uint32_t> colors(d->num_spheres);
+    glBindBuffer(GL_COPY_READ_BUFFER, d->buf[BUF_SPHERE]);
+    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)(spheres.size() * sizeof(float)), spheres.data());
+    glBindBuffer(GL_COPY_READ_BUFFER, d->buf[BUF_SPHERE_COLOR]);
+    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)(colors.size() * sizeof(uint32_t)), colors.data());
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+
+    std::vector<md_gl_solid_t> solids(d->num_spheres);
+    for (size_t i = 0; i < solids.size(); ++i) {
+        const float* s = &spheres[4 * i];
+        solids[i] = {.p0 = {s[0], s[1], s[2]}, .radius = s[3], .p1 = {s[0], s[1], s[2]}, .color0 = colors[i], .p2 = {s[0], s[1], s[2]}, .color1 = colors[i]};
+    }
+    fn(user, solids.data(), solids.size());
+}
+
 // ---------------------------------------------------------------------------
 // The points
 // ---------------------------------------------------------------------------

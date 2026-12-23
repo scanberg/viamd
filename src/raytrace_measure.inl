@@ -1,0 +1,208 @@
+// MEASURING THE RAY TRACING (main.cpp). Off unless VIAMD_RT_MEASURE is set, then the application makes images and quits:
+//
+//   VIAMD_RT_MEASURE="outdir;name:key=value,key=value;name2:..."
+//
+// For each name an image (name.png), and what the light was at its pixels (name.light, name.visibility: rgba32f, as
+// md_gl_post_input_t::traced has them) with the size and the matrices in name.view, once it has its samples. Keys:
+//   rt        1: ray traced (default), 0: not
+//   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, denoise, prior (0: none of the screen space light)
+//   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, turned, the middle moved
+//   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
+//   quick     1: no anti-aliasing or other means over frames, so that it is done with the last sample
+//   time      1: the time of the tracing and filtering of a frame, waited for, is printed
+//   live      1: no image, but how it is in use: as many samples a frame as there is time for, and how long until the scene is
+//             left as it is (lazy rendering), and how many times it is drawn in the second after, which should be none
+//   gui       1: the image with the windows; mx, my: after a click there, to open a menu, and mx2, my2
+// Unlisted ones are as they are without a workspace.
+
+#include <map>
+#include <string>
+#include <vector>
+
+struct Measurement {
+    std::string name;
+    std::map<std::string, double> keys;
+    double get(const char* key, double value) const {
+        auto it = keys.find(key);
+        return it != keys.end() ? it->second : value;
+    }
+};
+
+static struct {
+    bool initialized = false, active = false;
+    std::string out;
+    std::vector<Measurement> list;
+    size_t next = 0;
+    double since = 0.0;
+    std::vector<double> ms;
+    double began = 0.0, settled = 0.0;      // live
+    int    drawn = 0, drawn_settled = 0;    // times the scene was
+    int    frames = 0;                      // of the application since it began
+} measuring;
+
+static const Measurement* measurement() {
+    return measuring.active ? &measuring.list[measuring.next] : nullptr;
+}
+
+static std::vector<std::string> measure_split(const std::string& s, char at) {
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i <= s.size()) {
+        const size_t e = MD_MIN(s.find(at, i), s.size());
+        if (e > i) parts.push_back(s.substr(i, e - i));
+        i = e + 1;
+    }
+    return parts;
+}
+
+// Between frames: begins the next one when the last is saved
+static void measure_update(ApplicationState* state) {
+    auto& m = measuring;
+    if (!m.initialized) {
+        m.initialized = true;
+        const char* env = getenv("VIAMD_RT_MEASURE");
+        const std::vector<std::string> parts = env ? measure_split(env, ';') : std::vector<std::string>{};
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i == 0) { m.out = parts[0]; continue; }
+            Measurement one;
+            const size_t colon = MD_MIN(parts[i].find(':'), parts[i].size());
+            one.name = parts[i].substr(0, colon);
+            if (colon < parts[i].size()) {
+                for (const std::string& kv : measure_split(parts[i].substr(colon + 1), ',')) {
+                    const size_t eq = kv.find('=');
+                    if (eq != std::string::npos) one.keys[kv.substr(0, eq)] = atof(kv.c_str() + eq + 1);
+                }
+            }
+            m.list.push_back(one);
+        }
+        m.since = ImGui::GetTime();
+    }
+    if (m.list.empty()) return;
+
+    if (m.active) {
+        const Measurement& current = m.list[m.next];
+        m.frames += 1;
+        const char* const click[2][2] = {{"mx", "my"}, {"mx2", "my2"}};
+        for (int i = 0; i < 2; ++i) {
+            if (!(current.get(click[i][0], 0) > 0.0)) continue;
+            const int frame = m.frames - 12 * i;
+            if (frame == 4)  ImGui::GetIO().AddMousePosEvent((float)current.get(click[i][0], 0), (float)current.get(click[i][1], 0));
+            if (frame == 8)  ImGui::GetIO().AddMouseButtonEvent(0, true);
+            if (frame == 10) ImGui::GetIO().AddMouseButtonEvent(0, false);
+        }
+        if (!md_str_empty(state->screenshot.path_to_file)) return;
+        if (m.list[m.next].get("live", 0) != 0.0) {
+            const auto& lazy = state->render;
+            const double now = ImGui::GetTime();
+            if (m.settled == 0.0) {
+                if (now - m.began > 60.0) { m.settled = now; printf("MEASURE %s: not settled in a minute\n", m.list[m.next].name.c_str()); }
+                else if (m.drawn > 4 && lazy.traced && lazy.image_valid && lazy.settle_frames == 0) m.settled = now;
+                m.drawn_settled = m.drawn;
+                return;
+            }
+            if (now - m.settled < 1.0) return;
+            printf("MEASURE %s: settled after %.2f s, %d samples, drawn %d times, then %d (%.1f ms a frame, %d samples per frame, in 1 of %d parts)\n", m.list[m.next].name.c_str(), m.settled - m.began,
+                   ray_tracing.traced.samples, m.drawn_settled, m.drawn - m.drawn_settled, 1000.0 * (m.settled - m.began) / m.drawn_settled, RAY_TRACING_PACES[ray_tracing.pace].samples, RAY_TRACING_PACES[ray_tracing.pace].parts);
+            fflush(stdout);
+        }
+        if (!m.ms.empty()) {
+            std::sort(m.ms.begin(), m.ms.end());
+            printf("MEASURE %s: %.2f ms (median of %zu, longest %.2f)\n", m.list[m.next].name.c_str(), m.ms[m.ms.size() / 2], m.ms.size(), m.ms.back());
+            fflush(stdout);
+        }
+        m.active = false;
+        m.next += 1;
+    }
+    // What is loaded has to be there first
+    if (!file_queue_empty(&state->file_queue)) m.since = ImGui::GetTime();
+    if (m.next == 0 && ImGui::GetTime() - m.since < 2.0) return;
+    if (m.next == m.list.size()) {
+        state->app.window.should_close = true;
+        return;
+    }
+
+    const Measurement& one = m.list[m.next];
+    m.active = true;
+    state->app.window.vsync = false;
+    m.ms.clear();
+    raytrace::restart();
+    auto& v = state->visuals;
+    v.ray_tracing.enabled = one.get("rt", 1) != 0.0;
+    v.ray_tracing.samples = (int)one.get("n", 256);
+    v.ray_tracing.bounces = (int)one.get("bounces", 3);
+    v.ray_tracing.denoise = one.get("denoise", 1) != 0.0;
+    const bool quick = one.get("quick", 0) != 0.0;
+    v.anti_aliasing.enabled = !quick;
+    v.occlusion_temporal    = !quick;
+    v.temporal_aa.jitter  = one.get("jitter", 0) != 0.0;
+    const bool live = one.get("live", 0) != 0.0;
+    ray_tracing.fixed_samples = live ? 0 : MD_MAX((int)one.get("spp", 1), 1);
+    ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);
+    ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
+    if (one.get("dist", 0) > 0.0 && state->mold.state.num_atoms > 0) {
+        md_float3_t c = md_float3_set((float)one.get("cx", 0), (float)one.get("cy", 0), (float)one.get("cz", 0));
+        const size_t n = state->mold.state.num_atoms;
+        for (size_t i = 0; i < n; ++i) c = c + state->mold.state.xyz[i] * (1.0f / (float)n);
+        c = md_float4x4_mul_float3(state->mold.unitcell_transform, c, 1.0f);
+        const float dist = (float)one.get("dist", 0), yaw = (float)MD_DEG_TO_RAD(one.get("yaw", 0));
+        auto& view = state->view.target;
+        view.orientation = md_quat_t{0.0f, sinf(yaw * 0.5f), 0.0f, cosf(yaw * 0.5f)};
+        view.distance = dist;
+        view.position = c + view.orientation * md_float3_set(0.0f, 0.0f, dist);
+    }
+    state->view.camera = state->view.target;
+    state->render.image_valid = false;
+    m.began = ImGui::GetTime();
+    m.settled = 0.0;
+    m.drawn = 0;
+    m.frames = 0;
+    if (live) return;
+    state->screenshot.hide_gui = one.get("gui", 0) == 0.0;
+    state->screenshot.res_x = 2720;
+    state->screenshot.res_y = 1332;
+    const std::string path = m.out + "/" + one.name + ".png";
+    state->screenshot.path_to_file = md_alloc_str(state->allocator.persistent, md_str_from_cstr(path.c_str()));
+}
+
+static void measure_save(const ApplicationState* state, const char* extension, uint32_t texture, GLenum format = GL_RGBA) {
+    std::vector<float> data((size_t)state->gbuffer.width * (size_t)state->gbuffer.height * (format == GL_RGBA ? 4 : 1));
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glGetTexImage(GL_TEXTURE_2D, 0, format, GL_FLOAT, data.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (FILE* f = fopen((measuring.out + "/" + measurement()->name + extension).c_str(), "wb")) {
+        fwrite(data.data(), sizeof(float), data.size(), f);
+        fclose(f);
+    }
+}
+
+static raytrace::Light measure_trace(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    const Measurement* one = measurement();
+    measuring.drawn += 1;
+    if (!one || one->get("live", 0) != 0.0) return trace_light(state, meshes);
+
+    const bool timed = one->get("time", 0) != 0.0;
+    if (timed) glFinish();
+    const md_tick_t t0 = md_tick_now();
+    const raytrace::Light light = trace_light(state, meshes);
+    if (timed) glFinish();
+    // Of the frames that trace, but the first, which gives the scene
+    if (timed && light.samples > ray_tracing.fixed_samples && !light.done) measuring.ms.push_back(md_tick_to_milliseconds(md_tick_now() - t0));
+
+    if (light.done && light.light && state->render.settle_frames <= 1) {
+        measure_save(state, ".light", light.light);
+        measure_save(state, ".visibility", light.visibility);
+        if (one->get("surface", 0) != 0.0) {
+            measure_save(state, ".normal", state->gbuffer.normal);
+            measure_save(state, ".depth", state->gbuffer.depth, GL_DEPTH_COMPONENT);
+        }
+        if (FILE* f = fopen((measuring.out + "/" + one->name + ".view").c_str(), "wb")) {
+            const auto& m = state->view.param.matrix.curr;
+            const int size[2] = {state->gbuffer.width, state->gbuffer.height};
+            fwrite(size, sizeof(size), 1, f);
+            fwrite(&m.view, sizeof(m.view), 1, f);
+            fwrite(&m.proj, sizeof(m.proj), 1, f);
+            fclose(f);
+        }
+    }
+    return light;
+}

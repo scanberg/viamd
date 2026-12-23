@@ -14,11 +14,14 @@
 #include <core/md_allocator.h>
 
 #include <gfx/gl.h>
-#define GLFW_EXPOSE_NATIVE_COCOA
 #include <GLFW/glfw3.h>
+
+#if MD_PLATFORM_OSX
+#define GLFW_EXPOSE_NATIVE_COCOA
 #include <GLFW/glfw3native.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#endif
 
 #if MD_PLATFORM_WINDOWS
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -236,8 +239,8 @@ static void APIENTRY gl_callback(GLenum source, GLenum type, GLuint id, GLenum s
     }
 }
 
-// VIAMD_BACKGROUND=1 (a benchmark beside other work): the application never made active (no Dock icon, no menu bar of
-// its own), its window shown unfocused and behind every other, and App Nap off, so that it is not throttled hidden
+// VIAMD_BACKGROUND=1: measuring beside other work (raytrace_measure.inl). The window is hidden; on macOS the application is
+// not made active either, has no icon in the Dock or menu bar, and is kept from App Nap, which would throttle it
 static bool background_mode() {
     const char* e = getenv("VIAMD_BACKGROUND");
     return e && e[0] && strcmp(e, "0") != 0;
@@ -252,6 +255,7 @@ static void background_app() {
     ((id (*)(id, SEL))objc_msgSend)(act, sel_registerName("retain"));      // (held for the process's life)
 }
 static void background_window(GLFWwindow* w) {
+    // Shown behind every other window: one that is not shown is not drawn into at full speed
     id win = (id)glfwGetCocoaWindow(w);
     if (win) ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("orderBack:"), (id)nullptr);
 }
@@ -265,8 +269,20 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
         return false;
     }
     glfwSetErrorCallback(error_callback);
-    if (background_mode()) { background_app(); glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE); glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE); glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE); }
+    if (background_mode()) {
+#if MD_PLATFORM_OSX
+        background_app();
+#endif
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+    }
 
+    if (width == 0 && height == 0 && background_mode()) {
+        // Whatever the screen, which is of no size while asleep
+        width  = 1600;
+        height = 900;
+    }
     if (width == 0 && height == 0) {
         int count;
         GLFWmonitor** monitors = glfwGetMonitors(&count);
@@ -294,7 +310,9 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
         return false;
     }
 
+#if MD_PLATFORM_OSX
     if (background_mode()) background_window(window);
+#endif
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
     if (gl3wInit() != GL3W_OK) {

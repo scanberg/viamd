@@ -29,6 +29,7 @@
 // The caller's jitter moves the edges of the opaque scene as well, and what goes over it has to be of the frames with the same
 // surface behind: the mean is of those alone, and has that surface's distance beside it (isomesh_accumulate.frag).
 
+#include <md_gl.h>
 #include <core/md_vec.h>
 #include <md_gl_post.h>
 #include <gfx/isolines.h>
@@ -175,5 +176,9 @@ bool render(Target* target, const RenderDesc& desc, bool* converged = nullptr);
 // Opaque surfaces, into the G-buffer: lit and shadowed with the opaque geometry, whatever their alpha, and in front of
 // it or behind it as their depth has it. Before render, whose surfaces are over what the G-buffer holds.
 void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer);
+
+// Their triangles in the world, for ray tracing (md_gl_capture_begin): flat, as fine as the mesh is, each surface in its color
+// whatever it is coloured by. Read back from the GPU: not for every frame
+void capture(const Surface* surfaces, size_t num_surfaces, md_gl_capture_fn fn, void* user);
 
 }  // namespace isomesh

@@ -6,6 +6,7 @@
 #include <system/md_attributes.h>
 #include <color_scale.h>
 #include <gfx/isolines.h>
+#include <md_gl.h>
 
 struct md_system_t;
 struct md_system_state_t;
@@ -86,6 +87,10 @@ ColorScaleSpan vdw_surface_span(const VdwSurfaceRepresentation& v);
 
 // A hash of what the image depends on, for the lazy rendering
 uint64_t vdw_surface_hash(const VdwSurfaceRepresentation& v);
+
+// Its spheres, for ray tracing (md_gl_capture_begin), in the colours of the atoms whatever it is coloured by. Read back from the
+// GPU: not for every frame
+void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn, void* user);
 
 // Into the G-buffer, picking as the atoms (atom_base + the atom's index), with
 // the isolines of the colour's quantity (color_scale_isoline_desc of v.isolines). Coloured by the points, in two

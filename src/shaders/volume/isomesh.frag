@@ -80,7 +80,6 @@ in vec3 v_view_nrm;
 in float v_value;
 in vec3  v_grad;                    // the gradient of the field along the surface, view space, per world unit
 
-uniform int   u_proto_seed;
 uniform vec4  u_color;              // the surface's colour, alpha = coverage
 uniform int   u_coloring;           // 0: u_color, 1: times the colour volume, 2: the field through its colour map,
                                     // 3: the value of the vertices (v_value) through the colour map
@@ -357,11 +356,7 @@ void main() {
 
 #if ISOMESH_PASS == PASS_OPAQUE
     vec4 c = surface_paint(N).lines;
-    if (u_proto_seed != 0) {    // PROTO: a translucent surface in a shadow map, there or not at random
-        uvec3 h = uvec3(gl_FragCoord.xy, floatBitsToUint(gl_FragCoord.z)) + uint(u_proto_seed) * 7919u;
-        h = h * 1664525u + 1013904223u; h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y; h ^= h >> 16u; h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
-        if (float(h.z >> 8u) / 16777216.0 >= u_color.a) discard;
-    } else if (c.a < 0.5) discard;     // the colour volume has no colour to give there (no atom near): cut out
+    if (c.a < 0.5) discard;     // the colour volume has no colour to give there (no atom near): cut out
     write_gbuffer(v_view_pos, vec3(0.0), N, vec4(c.rgb, 1.0), 0xFFFFFFFFu);
 #else
     ivec2 px = ivec2(gl_FragCoord.xy);

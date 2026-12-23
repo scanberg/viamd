@@ -36,6 +36,7 @@
 #include <md_gl_mol.h>
 #include <md_gl_post.h>
 #include <gfx/view_param.h>
+#include <gfx/raytrace.h>
 
 #include <task_system.h>
 #include <surface_field.h>
@@ -1827,6 +1828,9 @@ struct ApplicationState {
 
         bool occlusion_temporal = true; // accumulate the shadows and the ambient occlusion over frames
 
+        // In place of both, and with the light the surfaces pass on to each other, once the view stands still
+        raytrace::Settings ray_tracing;
+
 #if EXPERIMENTAL_CONE_TRACED_AO == 1
         struct {
             bool enabled = true;
@@ -2122,6 +2126,7 @@ struct ApplicationState {
         uint64_t scene_key = 0;         // of the image kept
         uint64_t marks_key = 0;         // of the marks kept, 0 for none
         uint32_t settle_frames = 0;     // still to make after the last change
+        bool traced = true;             // the ray traced light has all its samples (or there is none): it takes far more frames
         bool image_valid = false;       // image holds the scene (not after it is made anew)
         uint64_t version = 0;           // render_invalidate()
 
