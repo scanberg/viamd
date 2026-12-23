@@ -118,7 +118,7 @@ Light trace(const Desc& desc);
 void shade_layers(const Light& light, uint32_t radiance);
 
 // Forgets the samples there are
-void restart();
+void restart(int first_sample = 0);     // Of the sequence of random numbers
 
 // Frees all it has, the scene too, for as long as it is not used
 void shutdown();

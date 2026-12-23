@@ -37,6 +37,8 @@ void main() {
 
 // Extinction per world unit (Ångström) of unit optical density, as the raycaster's (ISO_OPTICAL_SCALE)
 static constexpr float OPTICAL_SCALE = 150.0f;
+static constexpr uint32_t SMOOTH_FRAMES = 4;    // the first ones of a view are smoothed (isomesh_accumulate.frag): few of the
+static constexpr int   SMOOTH_RADIUS = 2;       // MAX_FRAMES, so the mean of all is as sharp as without
 static constexpr int   BLUE_NOISE_SIZE = 64;    // BLUE_NOISE_SIZE in isomesh.frag
 
 enum Pass {     // isomesh.frag, in the order they are drawn
@@ -68,7 +70,7 @@ struct MeshProgram {
 // (ISOMESH_COMPOSITE)
 struct MeanProgram {
     GLuint program = 0;
-    GLint tex_color, tex_t, tex_history_color, tex_history_t, weight;
+    GLint tex_color, tex_behind, smooth, tex_t, tex_history_color, tex_history_t, weight;
     GLint tex_depth, use_depth, proj_zw, pixel_size;
 };
 
@@ -232,7 +234,7 @@ static void mesh_locations(MeshProgram* mp) {
 static void mean_locations(MeanProgram* ap) {
     auto& a = *ap;
     const GLuint p = a.program;
-    a.tex_color = LOC(p, "u_tex_color"); a.tex_t = LOC(p, "u_tex_t");
+    a.tex_color = LOC(p, "u_tex_color"); a.tex_behind = LOC(p, "u_tex_behind"); a.smooth = LOC(p, "u_smooth"); a.tex_t = LOC(p, "u_tex_t");
     a.tex_history_color = LOC(p, "u_tex_history_color"); a.tex_history_t = LOC(p, "u_tex_history_t"); a.weight = LOC(p, "u_weight");
     a.tex_depth = LOC(p, "u_tex_depth"); a.use_depth = LOC(p, "u_use_depth");
     a.proj_zw = LOC(p, "u_proj_zw"); a.pixel_size = LOC(p, "u_pixel_size");
@@ -457,7 +459,7 @@ void target_free(Target* t) {
     for (GLuint* f : fbos) {
         if (*f) glDeleteFramebuffers(1, f);
     }
-    GLuint* textures[] = {&t->tex_frame_color, &t->tex_frame_t, &t->tex_frame_od, &t->tex_frame_depth, &t->tex_frame_z, &t->tex_frame_medium[0], &t->tex_frame_medium[1],
+    GLuint* textures[] = {&t->tex_frame_color, &t->tex_frame_behind, &t->tex_frame_t, &t->tex_frame_od, &t->tex_frame_depth, &t->tex_frame_z, &t->tex_frame_medium[0], &t->tex_frame_medium[1],
                           &t->tex_peel_depth[0], &t->tex_peel_depth[1],
                           &t->tex_peel_opacity, &t->tex_history_color[0], &t->tex_history_color[1],
                           &t->tex_history_t[0], &t->tex_history_t[1]};
@@ -511,6 +513,7 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
 
     const GLenum target = GL_TEXTURE_2D;
     t->tex_frame_color = texture_frame(GL_RGBA16F, width, height);
+    t->tex_frame_behind = texture_frame(GL_RGBA16F, width, height);
     t->tex_frame_t     = texture_frame(GL_R16F, width, height);
     t->tex_frame_od    = texture_frame(GL_RGBA16F, width, height);
     t->tex_frame_depth = texture_frame(GL_DEPTH_COMPONENT24, width, height);
@@ -524,6 +527,7 @@ static bool target_init(Target* t, uint32_t width, uint32_t height) {
     glGenFramebuffers(1, &t->fbo_color);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_color);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, t->tex_frame_color, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, target, t->tex_frame_behind, 0);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,  target, t->tex_frame_depth, 0);
     glGenFramebuffers(1, &t->fbo_depth);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_depth);
@@ -896,6 +900,7 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     const uint64_t hash = desc_hash(desc);
     if (hash != t->hash) {
         t->hash  = hash;
+        t->first += t->frame;   // other thresholds than the last view had: the same ones would stand still on a scene that moves
         t->frame = 0;
     }
 
@@ -1014,7 +1019,7 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glUniform3fv(m.bounds_max, 1, hi.elem);
             glUniformMatrix4fv(m.inv_view, 1, GL_FALSE, inv_view.elem[0]);
             glUniform1i(m.use_depth, use_depth ? 1 : 0);
-            glUniform1ui(m.frame, t->frame);
+            glUniform1ui(m.frame, t->first + t->frame);
             glUniformMatrix4fv(m.view, 1, GL_FALSE, V.elem[0]);
             glUniformMatrix4fv(m.proj, 1, GL_FALSE, P.elem[0]);
             glUniformMatrix4fv(m.inv_proj, 1, GL_FALSE, inv_proj.elem[0]);
@@ -1104,8 +1109,9 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         // that is
         PUSH_GPU_SECTION("Accumulate")
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo_color);
-        draw_buffers(1);
+        draw_buffers(2);
         clear_color(0);
+        clear_color(1);
         if (eye_outside) glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         bind_texture(1, GL_TEXTURE_2D, t->tex_frame_od);
@@ -1148,10 +1154,13 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         bind_texture(4, GL_TEXTURE_2D, t->tex_frame_t);
         glUniform1i(a.tex_color, 3);
         glUniform1i(a.tex_t, 4);
+        bind_texture(5, GL_TEXTURE_2D, t->tex_frame_behind);
+        glUniform1i(a.tex_behind, 5);
+        glUniform1i(a.smooth, t->frame < SMOOTH_FRAMES ? SMOOTH_RADIUS : 0);
         glUniform1f(a.weight, 1.0f / (float)(MD_MIN(t->frame, MAX_FRAMES - 1) + 1));   // past MAX_FRAMES: keep_drawing
         glBindVertexArray(gl.vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        for (int unit = 0; unit < 5; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
+        for (int unit = 0; unit < 6; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_SCISSOR_TEST);
         if (composited) {
             glDisable(GL_BLEND);

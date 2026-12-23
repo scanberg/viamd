@@ -7622,7 +7622,7 @@ static void render(ApplicationState* state) {
         if (lazy.settle_frames > 0) lazy.settle_frames -= 1;
     }
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
-    const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES;
+    const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES || measure_quick();
     const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced;
 
     // The marks of the selection and the highlight: the selected and highlighted atoms drawn once, both, into a target

@@ -140,6 +140,10 @@ layout(location = 1) out vec4 out_first;    // the depth of the first fragment o
 #else
 layout(location = 0) out vec4 out_color;    // PASS_ACCUMULATE: radiance, and what it is the radiance of: the part of the view that
                                             // the surfaces and what they enclose hide. PASS_PEEL*: the opacity. PASS_DEPTH: the depth.
+#if ISOMESH_PASS == PASS_ACCUMULATE
+layout(location = 1) out vec4 out_behind;   // the same of what is estimated: the layer at the stochastic depth, and the media. The two
+                                            // nearest layers, which are exact, are in out_color
+#endif
 #endif
 
 // A fragment at most this far behind a peeled depth is that layer: the same rasterized depth, within rounding
@@ -309,9 +313,12 @@ bool media_turn(ivec2 px) {
     return int(turn % uint(max(u_medium_count, 1))) == u_medium_id;
 }
 
-// The integral of the transmittance over a length of the ray with an even optical density, from optical depth od0 to od1
+// The integral of the transmittance over a length of the ray with an even optical density, from optical depth od0 to od1. All of the
+// length is inside of this surface, so its density times the length is no more than that. At an outline the back of a surface may be
+// at the depth of its front, not a layer of its own: the length is then to whatever is behind, and nothing is enclosed
 float medium_integral(float len, float od0, float od1) {
     float x = max(od1 - od0, 0.0);
+    len = min(len, (x + 0.002) / max(u_tau, 1.0e-6));     // half floats
     return exp(-max(od0, 0.0)) * max(len, 0.0) * ((x < 1.0e-3) ? 1.0 - 0.5 * x : (1.0 - exp(-x)) / x);
 }
 
@@ -424,12 +431,13 @@ void main() {
     float opacity;
     shade_surface(paint.lines.rgb, paint.lines.a, N, V, L, opacity);
     opacity = min(opacity, MAX_OPACITY);
-    out_color = vec4(L, opacity) * (is2 ? seen / max(opacity, 1.0e-4) : seen);
+    out_color  = is2 ? vec4(0.0) : vec4(L, opacity) * seen;
+    out_behind = is2 ? vec4(L, opacity) * (seen / max(opacity, 1.0e-4)) : vec4(0.0);
 
     // A surface the ray starts in has the colour there (that of the fragment, where the vertices have it), as if it faced the eye
     if (medium > 0.0) {
         vec3 M = gl_FrontFacing ? medium_radiance(paint.color, N, V) : medium_radiance(surface_color(ray_start()).rgb, V, V);
-        out_color += vec4(M, 1.0) * medium;
+        out_behind += vec4(M, 1.0) * medium;
     }
 #endif
 }

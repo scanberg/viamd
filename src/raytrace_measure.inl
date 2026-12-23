@@ -17,11 +17,13 @@
 //             n 0, with quick: the last frame that turns
 //   surface   1: the G-buffer's normals and depth too (name.normal: rgba32f, as encoded there, name.depth: r32f)
 //   jitter    1: the frames are jittered, as in use (default 0)
-//   quick     1: no anti-aliasing or other means over frames, so that it is done with the last sample
+//   seed      Other random numbers: what differs between two of them is noise
+//   quick     1: no anti-aliasing or other means over frames, isosurface meshes neither, so that it is done with the last sample
 //   time      1: the time of the tracing and filtering of a frame, waited for, is printed
 //   live      1: no image, but how it is in use: as many samples a frame as there is time for, and how long until the scene is
 //             left as it is (lazy rendering), and how many times it is drawn in the second after, which should be none. With steps:
 //             the time of the frames in which the view turns too, and how long from there on
+//   profile   1: the times of the sections (gfx/profiler.h) in the last frames of the turn too, in name.csv. Of 100 steps or more
 //   gui       1: the image with the windows; mx, my: after a click there, to open a menu, and mx2, my2
 // Unlisted ones are as they are without a workspace.
 
@@ -126,6 +128,7 @@ static void measure_update(ApplicationState* state) {
                 m.began = ImGui::GetTime();
                 m.drawn = 0;
             }
+            if (m.turned == steps && current.get("profile", 0) != 0.0) profiler_export_csv(state, md_str_from_cstr((m.out + "/" + current.name + ".csv").c_str()));
             if (m.turned == steps) state->visuals.ray_tracing.samples = (int)current.get("n", 256);
             state->render.image_valid = false;
         }
@@ -165,7 +168,7 @@ static void measure_update(ApplicationState* state) {
     m.active = true;
     state->app.window.vsync = false;
     m.ms.clear();
-    raytrace::restart();
+    raytrace::restart((int)one.get("seed", 0) * 10007);
     ray_tracing.traced = {};        // Else the view has only moved, and goes on with what the last one had
     auto& v = state->visuals;
     v.ray_tracing.enabled = one.get("rt", 1) != 0.0;
@@ -212,6 +215,12 @@ static void measure_save(const ApplicationState* state, const char* extension, u
         fwrite(data.data(), sizeof(float), data.size(), f);
         fclose(f);
     }
+}
+
+// The image is of the frame that is done, and does not wait for the mean of the isosurface meshes: that would be of later ones
+static bool measure_quick() {
+    const Measurement* one = measurement();
+    return one && one->get("quick", 0) != 0.0;
 }
 
 static raytrace::Light measure_trace(ApplicationState* state, const IsoMeshSurfaces& meshes) {

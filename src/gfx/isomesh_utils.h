@@ -83,6 +83,7 @@ void mesh_free(Mesh* mesh);
 struct Target {
     uint32_t width = 0, height = 0;
     uint32_t tex_frame_color = 0;      // radiance, and how much of the view it hides (RGBA16F)
+    uint32_t tex_frame_behind = 0;     // the same of what is estimated: behind the two nearest layers (RGBA16F)
     uint32_t tex_frame_t     = 0;      // log transmittance of all (R16F)
     uint32_t tex_frame_od    = 0;      // optical depth of what the surfaces enclose, in front of four distances (RGBA16F)
     uint32_t tex_frame_depth = 0;      // the stochastic depth, to test against
@@ -91,7 +92,7 @@ struct Target {
                                        // RG32F and R32F: blended, which not every GPU does with RGBA32F
     uint32_t tex_peel_depth[2] = {};   // the depths of the two nearest layers (32F)
     uint32_t tex_peel_opacity  = 0;    // and their opacities (RG16F)
-    uint32_t fbo_color = 0;         // tex_frame_color + tex_frame_depth
+    uint32_t fbo_color = 0;         // tex_frame_color, tex_frame_behind + tex_frame_depth
     uint32_t fbo_depth = 0;         // tex_frame_z + tex_frame_depth
     uint32_t fbo_medium = 0;        // tex_frame_medium[0], [1]
     uint32_t fbo_t     = 0;         // tex_frame_t, tex_frame_od
@@ -101,6 +102,7 @@ struct Target {
     uint32_t tex_history_t[2]     = {};     // and the distance of the opaque scene it is over (RG16F)
     uint32_t cur = 0;           // which history holds the mean
     uint32_t frame = 0;         // frames in the mean
+    uint32_t first = 0;         // the first of them in the sequence of thresholds: goes on from one view to the next
     uint64_t hash = 0;          // of what the mean is of
     uint64_t triangles = 0;     // of all the surfaces, before they are divided
 };

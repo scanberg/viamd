@@ -13,6 +13,10 @@
 // The mean is kept in half floats, whose steps are about as large as what a late frame changes it by: rounded the same way
 // every time it would drift, by up to 3/255 over 128 frames. It is rounded up or down at random instead, right on average.
 //
+// The first frames of a view, all there are of one that moves, are smoothed where they are estimated (u_tex_behind): the thresholds
+// are blue noise, which a mean of the pixels around takes away. How much of the scene reaches the eye is exact and changes at the
+// edge of every surface, however many lie before it: the mean is of the pixels where it is about the same.
+//
 // out_color:     the radiance of the surfaces and of what they enclose, and how much of the view the estimates of it hide
 // out_t:         how much of the scene behind reaches the eye, which is exact, and how far away that scene is
 // out_composite: the new mean over the caller's target, blended there (ONE, ONE_MINUS_SRC_ALPHA): in the same pass, so the
@@ -28,7 +32,9 @@ uniform float       u_pixel_size;       // the height of a pixel where w is 1
 #if defined(ISOMESH_COMPOSITE)
 layout(location = 0) out vec4 out_composite;
 #else
-uniform sampler2D   u_tex_color;
+uniform sampler2D   u_tex_color;        // of the frame: what is exact, and what is estimated
+uniform sampler2D   u_tex_behind;
+uniform int         u_smooth;           // the radius in pixels, 0: as it is
 uniform sampler2D   u_tex_t;
 uniform float       u_weight;           // 1 / (n + 1); 1 discards the history
 
@@ -82,6 +88,29 @@ void mean_beside(ivec2 px, float z, inout vec4 color, inout float t) {
     }
 }
 
+#if !defined(ISOMESH_COMPOSITE)
+// What is estimated in this frame, as a mean of the pixels around that see the same surfaces
+vec4 behind(ivec2 px, float z) {
+    vec4 here = texelFetch(u_tex_behind, px, 0);
+    if (u_smooth == 0) return here;
+    float t      = exp(texelFetch(u_tex_t, px, 0).r);
+    float spread = 2.0 / float(u_smooth * u_smooth);
+    ivec2 last   = textureSize(u_tex_t, 0) - 1;
+    vec4  sum    = vec4(0.0);
+    float weight = 0.0;
+    for (int y = -u_smooth; y <= u_smooth; ++y) for (int x = -u_smooth; x <= u_smooth; ++x) {
+        ivec2 p = px + ivec2(x, y);
+        if (any(lessThan(p, ivec2(0))) || any(greaterThan(p, last))) continue;
+        float d = (exp(texelFetch(u_tex_t, p, 0).r) - t) / (0.02 + 0.1 * t);
+        float w = exp(-float(x * x + y * y) * spread - d * d);
+        if (w < 0.01 || other_surface(scene_distance(p), z)) continue;
+        sum    += texelFetch(u_tex_behind, p, 0) * w;
+        weight += w;
+    }
+    return (weight > 0.0) ? sum / weight : here;
+}
+#endif
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     float z  = scene_distance(px);
@@ -91,7 +120,7 @@ void main() {
     float t     = h.x;
     if (other_surface(z, h.y)) mean_beside(px, z, color, t);
 #else
-    vec4  color = texelFetch(u_tex_color, px, 0);
+    vec4  color = texelFetch(u_tex_color, px, 0) + behind(px, z);
     float t     = min(exp(texelFetch(u_tex_t, px, 0).r), 1.0);
     vec4  mean  = color;
     vec2  h     = vec2(t, z);

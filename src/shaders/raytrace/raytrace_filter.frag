@@ -565,7 +565,7 @@ void main() {
     // Where one surface ends before another a pixel has some of each, and is like none beside it. Its light is between theirs by as
     // much as its normal is: from all close by then
     Fit alike = Fit(0.0, vec2(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0.0), close = alike;
-    float r = float(u_radius), spread = 1.0 / (0.72 * r * r);
+    float r = float(u_radius), spread = 1.0 / (0.72 * r * r), pixels = 0.0;
     for (int y = -u_radius; y <= u_radius; ++y) for (int x = -u_radius; x <= u_radius; ++x) {
         float d2 = float(x * x + y * y);
         ivec2 q  = pixel + ivec2(x, y);
@@ -579,13 +579,14 @@ void main() {
             float d = texelFetch(u_guide, q, 0).x - guide.x;
             w *= exp(-max(d * d - 2.0 * noise, 0.0) * guard);
         }
-        fit_add(alike, w, f.xy - here.xy, l, p.rgb);
-        if (d2 <= 5.0) fit_add(close, exp(-0.4 * d2), f.xy - here.xy, l, p.rgb);
+        pixels += w;
+        fit_add(alike, w * p.w, f.xy - here.xy, l, p.rgb);
+        if (d2 <= 5.0) fit_add(close, exp(-0.4 * d2) * p.w, f.xy - here.xy, l, p.rgb);
     }
     vec3  fit_light, fit_reference;
     float variance;
     fit_solve(alike, fit_light, fit_reference, variance);
-    float few = 1.0 - smoothstep(FEW, 3.0 * FEW, alike.s1);
+    float few = 1.0 - smoothstep(FEW, 3.0 * FEW, pixels);
     if (few > 0.0) {
         vec3  close_light, close_reference;
         float close_variance;
