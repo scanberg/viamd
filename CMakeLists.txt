@@ -318,6 +318,8 @@ set(SHADER_FILES
     src/shaders/volume/block_proxy.frag
     src/shaders/volume/splat_color.comp
     src/shaders/volume/isomesh.vert
+    src/shaders/volume/isomesh.tesc
+    src/shaders/volume/isomesh.tese
     src/shaders/volume/isomesh.frag
     src/shaders/volume/isomesh_accumulate.frag
     src/shaders/vdw/vdw_surface.vert

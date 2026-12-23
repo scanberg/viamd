@@ -23,6 +23,9 @@
 // antialiases the edges: it is of the caller's jittered projections, or when there are none (proj as proj_no_jitter) of a
 // jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 24 for the history.
 //
+// The triangles are drawn as curved patches, divided until they are smooth at the size they are seen (isomesh.tesc, isomesh.tese):
+// the vertices, their normals and values are all that takes.
+//
 // The caller's jitter moves the edges of the opaque scene as well, and what goes over it has to be of the frames with the same
 // surface behind: the mean is of those alone, and has that surface's distance beside it (isomesh_accumulate.frag).
 
@@ -54,7 +57,7 @@ struct Mesh {
     uint32_t vbo_value = 0;     // a scalar per vertex and its gradient (mesh_upload_values), 0 until there are any
     uint32_t vertex_count = 0;
     uint32_t index_count  = 0;
-    md_float3_t   bounds_min = {0, 0, 0};    // of the vertices, in the mesh's own coordinates
+    md_float3_t   bounds_min = {0, 0, 0};    // of the curved surface, in the mesh's own coordinates
     md_float3_t   bounds_max = {0, 0, 0};
     uint64_t version = 0;   // bumped on every upload
 };
@@ -63,9 +66,9 @@ struct Mesh {
 bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t stride, uint32_t vertex_count, const uint32_t* index, uint32_t index_count);
 
 // A scalar per vertex (a field evaluated at the vertices), for Coloring_VertexField: vertex_count values,
-// interpolated across the triangles, and optionally its gradient along the surface (packed float3 per vertex, per
-// unit of the mesh's coordinates; mesh_field_gradient), which the isolines take their width from. NULL values drop
-// them; NULL gradients are zero. A new upload of the mesh drops them too.
+// interpolated across the triangles, and its gradient along the surface (packed float3 per vertex, per unit of the
+// mesh's coordinates; mesh_field_gradient), which shapes them between the vertices (isomesh.tese) and which the isolines
+// take their width from. NULL values drop them. A new upload of the mesh drops them too.
 bool mesh_upload_values(Mesh* mesh, const float* values, const float* gradients, uint32_t count);
 
 // The gradient along the surface of a scalar given at the vertices of triangles (xyz packed float3, index three per
@@ -97,7 +100,7 @@ struct Target {
     uint32_t cur = 0;           // which history holds the mean
     uint32_t frame = 0;         // frames in the mean
     uint64_t hash = 0;          // of what the mean is of
-    uint64_t triangles = 0;     // drawn in its last frame, of all the surfaces
+    uint64_t triangles = 0;     // of all the surfaces, before they are divided
 };
 
 void target_free(Target* target);

@@ -12,6 +12,7 @@
 #include <core/md_log.h>
 #include <core/md_vec_math.h>
 
+#include <initializer_list>
 #include <math.h>
 #include <float.h>
 #include <string.h>
@@ -169,20 +170,29 @@ static void blue_noise_generate(float* out, int n) {
     md_free(md_get_heap_allocator(), energy0, sizeof(float) * N);
 }
 
-static GLuint link(md_str_t v_src, md_str_t f_src, const char* name, md_str_t f_defines = {}) {
-    GLuint v = gl::compile_shader_from_source(v_src, GL_VERTEX_SHADER);
-    GLuint f = gl::compile_shader_from_source(f_src, GL_FRAGMENT_SHADER, f_defines);
+struct Stage {
+    GLenum   type;
+    md_str_t src;
+    md_str_t defines = {};
+};
+
+static GLuint link(std::initializer_list<Stage> stages, const char* name) {
+    GLuint shaders[4] = {};
+    int  n  = 0;
+    bool ok = true;
+    for (const Stage& s : stages) {
+        shaders[n] = gl::compile_shader_from_source(s.src, s.type, s.defines);
+        ok = ok && shaders[n++];
+    }
     GLuint p = 0;
-    if (v && f) {
+    if (ok) {
         p = glCreateProgram();
-        const GLuint shaders[] = {v, f};
-        if (!gl::attach_link_detach(p, shaders, 2)) {
+        if (!gl::attach_link_detach(p, shaders, n)) {
             glDeleteProgram(p);
             p = 0;
         }
     }
-    if (v) glDeleteShader(v);
-    if (f) glDeleteShader(f);
+    for (GLuint s : shaders) glDeleteShader(s);     // 0 is ignored
     if (!p) MD_LOG_ERROR("Isosurface meshes: the %s program failed to build", name);
     return p;
 }
@@ -227,6 +237,8 @@ static void mean_locations(MeanProgram* ap) {
 
 void initialize() {
     const md_str_t vert = {(const char*)isomesh_vert, isomesh_vert_size};
+    const md_str_t tesc = {(const char*)isomesh_tesc, isomesh_tesc_size};
+    const md_str_t tese = {(const char*)isomesh_tese, isomesh_tese_size};
     const md_str_t frag = {(const char*)isomesh_frag, isomesh_frag_size};
     const md_str_t acc  = {(const char*)isomesh_accumulate_frag, isomesh_accumulate_frag_size};
 
@@ -239,11 +251,11 @@ void initialize() {
         md_temp_scope_t temp = md_temp_begin();
         const md_str_t output  = p == Pass_Count ? md_gl_gbuffer_glsl() : md_str_t{};
         const md_str_t defines = md_alloc_printf(md_temp_allocator(temp), "#define ISOMESH_PASS %d\n" MD_STR_FMT "\n" MD_STR_FMT, p, MD_STR_ARG(output), MD_STR_ARG(shared));
-        (p == Pass_Count ? gl.opaque : gl.pass[p]).program = link(vert, frag, pass_names[p], defines);
+        (p == Pass_Count ? gl.opaque : gl.pass[p]).program = link({{GL_VERTEX_SHADER, vert}, {GL_TESS_CONTROL_SHADER, tesc}, {GL_TESS_EVALUATION_SHADER, tese}, {GL_FRAGMENT_SHADER, frag, defines}}, pass_names[p]);
         md_temp_end(temp);
     }
-    gl.accumulate.program = link(v_shader_src_fs_triangle, acc, "accumulate");
-    gl.composite.program  = link(v_shader_src_fs_triangle, acc, "composite", MD_STR_LIT("#define ISOMESH_COMPOSITE"));
+    gl.accumulate.program = link({{GL_VERTEX_SHADER, v_shader_src_fs_triangle}, {GL_FRAGMENT_SHADER, acc}}, "accumulate");
+    gl.composite.program  = link({{GL_VERTEX_SHADER, v_shader_src_fs_triangle}, {GL_FRAGMENT_SHADER, acc, MD_STR_LIT("#define ISOMESH_COMPOSITE")}}, "composite");
     gl.ok = gl.opaque.program && gl.accumulate.program && gl.composite.program;
     for (const MeshProgram& m : gl.pass) gl.ok = gl.ok && m.program;
     if (!gl.ok) return;
@@ -309,8 +321,22 @@ bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t 
             hi.elem[k] = MD_MAX(hi.elem[k], x);
         }
     }
-    mesh->bounds_min = vertex_count ? lo : md_float3_t{0, 0, 0};
-    mesh->bounds_max = vertex_count ? hi : md_float3_t{0, 0, 0};
+    // The patches reach beyond their corners, by at most half of the most an end of an edge is off the plane of the other (the
+    // control points of isomesh.tese)
+    float reach = 0.0f;
+    for (uint32_t t = 0; t + 2 < index_count; t += 3) {
+        for (int k = 0; k < 3; ++k) {
+            const float* a = interleaved + 6 * (size_t)index[t + k];
+            const float* b = interleaved + 6 * (size_t)index[t + (k + 1) % 3];
+            const md_float3_t e  = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const md_float3_t na = {a[3], a[4], a[5]}, nb = {b[3], b[4], b[5]};
+            if (md_float3_dot(na, nb) < -0.5f) continue;    // straight
+            reach = MD_MAX(reach, MD_MAX(fabsf(md_float3_dot(e, na)), fabsf(md_float3_dot(e, nb))));
+        }
+    }
+    const md_float3_t r = {0.5f * reach, 0.5f * reach, 0.5f * reach};
+    mesh->bounds_min = vertex_count ? lo - r : md_float3_t{0, 0, 0};
+    mesh->bounds_max = vertex_count ? hi + r : md_float3_t{0, 0, 0};
 
     glBindVertexArray(mesh->vao);
     glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo);
@@ -339,7 +365,7 @@ bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t 
 bool mesh_upload_values(Mesh* mesh, const float* values, const float* gradients, uint32_t count) {
     MD_ASSERT(mesh);
     if (!mesh->vao) return false;
-    if (values && count != mesh->vertex_count) return false;
+    if (values && (!gradients || count != mesh->vertex_count)) return false;
     glBindVertexArray(mesh->vao);
     if (!values) {
         glDisableVertexAttribArray(2);
@@ -351,9 +377,9 @@ bool mesh_upload_values(Mesh* mesh, const float* values, const float* gradients,
         float* data = (float*)md_alloc(md_get_heap_allocator(), sizeof(float) * 4 * MD_MAX(count, 1u));
         for (uint32_t i = 0; i < count; ++i) {
             data[4 * i + 0] = values[i];
-            data[4 * i + 1] = gradients ? gradients[3 * i + 0] : 0.0f;
-            data[4 * i + 2] = gradients ? gradients[3 * i + 1] : 0.0f;
-            data[4 * i + 3] = gradients ? gradients[3 * i + 2] : 0.0f;
+            data[4 * i + 1] = gradients[3 * i + 0];
+            data[4 * i + 2] = gradients[3 * i + 1];
+            data[4 * i + 3] = gradients[3 * i + 2];
         }
         if (!mesh->vbo_value) glGenBuffers(1, &mesh->vbo_value);
         glBindBuffer(GL_ARRAY_BUFFER, mesh->vbo_value);
@@ -670,6 +696,7 @@ static bool drawable(const Surface& s) {
 
 // The surfaces, by the program in use: what differs between them, their textures at units 2 to 4
 static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t num_surfaces) {
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
     GLint medium = 0;
     for (size_t i = 0; i < num_surfaces; ++i) {
         const Surface& s = surfaces[i];
@@ -705,7 +732,7 @@ static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t 
         glUniform1f(m.isoline_hover_value, s.isolines.hover_value);
         glUniform1f(m.isoline_width, MD_MAX(s.isolines.width, 0.0f));
         glBindVertexArray(s.mesh->vao);
-        glDrawElements(GL_TRIANGLES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
+        glDrawElements(GL_PATCHES, (GLsizei)s.index_count, GL_UNSIGNED_INT, (const void*)(sizeof(uint32_t) * s.index_offset));
     }
 }
 

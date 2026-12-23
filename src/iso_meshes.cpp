@@ -20,9 +20,11 @@
 #include <mutex>
 #include <vector>
 
-// Newton steps onto the surface and tangential relaxation passes: display quality (md_gto_iso_mesh_desc_t)
+// Newton steps onto the surface, tangential relaxation passes, and how far the surface may be from an edge's middle, in
+// cells, before the edge is split: display quality (md_gto_iso_mesh_desc_t)
 static constexpr uint32_t PROJECT_ITERATIONS = 8;
 static constexpr uint32_t RELAX_ITERATIONS   = 3;
+static constexpr double   SPLIT_CELLS        = 0.05;
 
 md_float4x4_t iso_meshes_model_matrix() {
     const float s = (float)BOHR_TO_ANGSTROM;
@@ -625,6 +627,7 @@ static bool job_start(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* 
     desc.cell_size = cell_size;
     desc.project_iterations = PROJECT_ITERATIONS;
     desc.relax_iterations = RELAX_ITERATIONS;
+    desc.split_tol = SPLIT_CELLS * cell_size;
     desc.read_back = true;      // the mesh comes to the host with the job, for GL
     for (uint32_t k = 0; k < n; ++k) {
         desc.iso[k] = slots[k].iso;
@@ -759,6 +762,7 @@ static bool extract_cpu(IsoMeshes* m, const IsoMeshSlot* slots, uint32_t n, doub
         desc.sheets = slots[k].sheets;
         desc.project_iterations = PROJECT_ITERATIONS;
         desc.relax_iterations = RELAX_ITERATIONS;
+        desc.split_tol = SPLIT_CELLS * cell_size;
         ok = cache && md_gto_iso_mesh_extract(&meshes[k], cache, &desc, md_get_heap_allocator());
         if (ok) {
             for (int s = 0; s < 2; ++s) {
