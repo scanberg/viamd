@@ -49,6 +49,8 @@ static struct {
 
     struct {
         GLuint dvr = 0;
+        GLuint tf_shown = 0;
+        GLuint enlarge = 0;
         GLuint splat_color = 0;
     } program;
 
@@ -57,8 +59,17 @@ static struct {
         GLint tex_depth = -1;
         GLint tex_tf = -1;
         GLint tex_slices = -1;
+        GLint tex_minmax = -1;
+        GLint tex_tf_shown = -1;
+        GLint block_size = -1;
+        GLint scale = -1;
         GLint block_index = -1;
     } dvr_loc;
+
+    GLuint tf_shown = 0;        // R32F, as wide as the transfer function: how many of its entries up to each have an opacity
+    int    tf_shown_size = 0;
+    GLuint half = 0;            // RGBA16F, what is drawn at half the resolution
+    int    half_width = 0, half_height = 0;
 
     struct {
         int major = 0;
@@ -928,6 +939,46 @@ bool draw_isosurfaces_opaque(const IsoRenderDesc& desc, const ViewParam& view, c
     return isosurfaces(desc, &view, &gbuffer);
 }
 
+static const char* tf_shown_frag = R"(#version 410 core
+uniform sampler2D u_tex_tf;
+layout(location = 0) out float out_count;
+void main() {
+    float count = 0.0;
+    for (int i = 0; i <= int(gl_FragCoord.x); ++i) count += texelFetch(u_tex_tf, ivec2(i, 0), 0).a > 0.0 ? 1.0 : 0.0;
+    out_count = count;
+}
+)";
+
+// Of the four about a pixel, those that are of about its depth (dvr.frag: which pixel each is of)
+static const char* enlarge_frag = R"(#version 410 core
+uniform sampler2D u_tex_half;
+uniform sampler2D u_tex_depth;
+uniform vec4 u_proj_zw;     // (P22, P32, P23, P33)
+layout(location = 0) out vec4 out_color;
+
+float distance_of(float depth) {
+    float z = depth * 2.0 - 1.0;
+    return abs((u_proj_zw.w * z - u_proj_zw.y) / (u_proj_zw.x - u_proj_zw.z * z));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy), last = textureSize(u_tex_half, 0) - 1, last_px = textureSize(u_tex_depth, 0) - 1;
+    float z  = distance_of(texelFetch(u_tex_depth, px, 0).r);
+    vec2  at = gl_FragCoord.xy * 0.5 - 0.5, f = fract(at);
+    ivec2 base = ivec2(floor(at));
+    vec4  sum = vec4(0.0);
+    float weights = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1), p = clamp(base + o, ivec2(0), last), q = min(p * 2 + ((p.x + p.y) & 1), last_px);
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        w /= 1.0e-3 + abs(distance_of(texelFetch(u_tex_depth, q, 0).r) - z) / z;
+        sum     += w * texelFetch(u_tex_half, p, 0);
+        weights += w;
+    }
+    out_color = sum / weights;
+}
+)";
+
 void initialize() {
     iso_initialize();
 
@@ -945,9 +996,23 @@ void initialize() {
             gl.dvr_loc.tex_depth   = glGetUniformLocation(gl.program.dvr, "u_tex_depth");
             gl.dvr_loc.tex_tf      = glGetUniformLocation(gl.program.dvr, "u_tex_tf");
             gl.dvr_loc.tex_slices  = glGetUniformLocation(gl.program.dvr, "u_tex_slices[0]");
+            gl.dvr_loc.tex_minmax   = glGetUniformLocation(gl.program.dvr, "u_tex_minmax");
+            gl.dvr_loc.tex_tf_shown = glGetUniformLocation(gl.program.dvr, "u_tex_tf_shown");
+            gl.dvr_loc.block_size   = glGetUniformLocation(gl.program.dvr, "u_block_size");
+            gl.dvr_loc.scale        = glGetUniformLocation(gl.program.dvr, "u_scale");
             gl.dvr_loc.block_index = glGetUniformBlockIndex(gl.program.dvr, "DvrUniforms");
         } else {
             MD_LOG_ERROR("DVR shader compilation failed, the DVR program will not be updated");
+        }
+        struct { GLuint* program; const char* source; } others[] = {{&gl.program.tf_shown, tf_shown_frag}, {&gl.program.enlarge, enlarge_frag}};
+        for (auto [program, source] : others) {
+            const GLuint shader = gl::compile_shader_from_source({source, strlen(source)}, GL_FRAGMENT_SHADER);
+            if (v_shader && shader) {
+                if (!*program) *program = glCreateProgram();
+                const GLuint shaders[] = {v_shader, shader};
+                gl::attach_link_detach(*program, shaders, (int)MD_COUNTOF(shaders));
+            }
+            if (shader) glDeleteShader(shader);
         }
         if (v_shader) glDeleteShader(v_shader);
         if (f_shader) glDeleteShader(f_shader);
@@ -1438,6 +1503,49 @@ const float* histogram(uint32_t volume_texture, float lo, float hi, int bins) {
     return ok ? hist.counts : nullptr;
 }
 
+// What the volume is passed over by: the blocks it has, and which values the transfer function shows. NULL: it can not be
+static const BlockGrid* dvr_blocks(uint32_t volume, uint32_t transfer) {
+    if (!gl.program.tf_shown) return NULL;
+    int dim[3] = {0, 0, 0}, size = 0;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_3D, volume);
+    glGetTexLevelParameteriv(GL_TEXTURE_3D, 0, GL_TEXTURE_WIDTH,  &dim[0]);
+    glGetTexLevelParameteriv(GL_TEXTURE_3D, 0, GL_TEXTURE_HEIGHT, &dim[1]);
+    glGetTexLevelParameteriv(GL_TEXTURE_3D, 0, GL_TEXTURE_DEPTH,  &dim[2]);
+    glBindTexture(GL_TEXTURE_3D, 0);
+    glBindTexture(GL_TEXTURE_2D, transfer);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &size);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (dim[0] <= 0 || dim[1] <= 0 || dim[2] <= 0 || size <= 0) return NULL;
+
+    const BlockGrid* grid = block_grid_update(volume, dim);
+    if (!grid || !grid->minmax) return NULL;
+
+    if (gl.tf_shown_size != size) {
+        if (!gl.tf_shown) glGenTextures(1, &gl.tf_shown);
+        glBindTexture(GL_TEXTURE_2D, gl.tf_shown);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, size, 1, 0, GL_RED, GL_FLOAT, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        gl.tf_shown_size = size;
+    }
+    if (!bind_color_target(gl.fbo, gl.tf_shown, (uint32_t)size, 1, false)) return NULL;
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glBindTexture(GL_TEXTURE_2D, transfer);
+    glUseProgram(gl.program.tf_shown);
+    glUniform1i(glGetUniformLocation(gl.program.tf_shown, "u_tex_tf"), 0);
+    glBindVertexArray(gl.vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return grid;
+}
+
 void render_dvr(const DvrRenderDesc& desc) {
     const bool slices = desc.slice && desc.slice_rect_from_model;
     const bool images = slices && desc.slice_images;
@@ -1482,8 +1590,25 @@ void render_dvr(const DvrRenderDesc& desc) {
 
     const SavedState saved = save_state();
 
+    // Drawn beside the target, then over it
+    const uint32_t width = desc.render_target.width, height = desc.render_target.height;
+    const bool half = desc.quickly && !desc.slice && desc.render_target.depth && desc.render_target.color && gl.program.enlarge;
+    const int  half_width = (int)(width + 1) / 2, half_height = (int)(height + 1) / 2;
+    if (half && (gl.half_width != half_width || gl.half_height != half_height)) {
+        if (!gl.half) glGenTextures(1, &gl.half);
+        glBindTexture(GL_TEXTURE_2D, gl.half);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, half_width, half_height, 0, GL_RGBA, GL_FLOAT, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        gl.half_width  = half_width;
+        gl.half_height = half_height;
+    }
+
     PUSH_GPU_SECTION("DVR")
-    if (bind_color_target(gl.fbo, desc.render_target.color, desc.render_target.width, desc.render_target.height, desc.render_target.clear_color)) {
+    const BlockGrid* blocks = desc.slice ? NULL : dvr_blocks(desc.texture.density_volume, desc.texture.transfer_function);
+    if (half ? bind_color_target(gl.fbo, gl.half, (uint32_t)half_width, (uint32_t)half_height, true)
+             : bind_color_target(gl.fbo, desc.render_target.color, width, height, desc.render_target.clear_color)) {
         glBindBuffer(GL_UNIFORM_BUFFER, gl.ubo);
         glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(DvrUniformData), &data);
         glBindBuffer(GL_UNIFORM_BUFFER, 0);
@@ -1502,9 +1627,17 @@ void render_dvr(const DvrRenderDesc& desc) {
             glActiveTexture(GL_TEXTURE3 + i);
             glBindTexture(GL_TEXTURE_3D, img ? img : desc.texture.density_volume);
         }
+        glActiveTexture(GL_TEXTURE11);
+        glBindTexture(GL_TEXTURE_3D, blocks ? blocks->minmax : desc.texture.density_volume);
+        glActiveTexture(GL_TEXTURE12);
+        glBindTexture(GL_TEXTURE_2D, blocks ? gl.tf_shown : desc.texture.transfer_function);
         glActiveTexture(GL_TEXTURE0);
 
         glUseProgram(gl.program.dvr);
+        glUniform1i(gl.dvr_loc.tex_minmax, 11);
+        glUniform1i(gl.dvr_loc.tex_tf_shown, 12);
+        glUniform1i(gl.dvr_loc.scale, half ? 2 : 1);
+        glUniform1f(gl.dvr_loc.block_size, blocks ? (float)blocks->block_size : 0.0f);
         glUniformBlockBinding(gl.program.dvr, gl.dvr_loc.block_index, 0);
         glUniform1i(gl.dvr_loc.tex_volume, 0);
         glUniform1i(gl.dvr_loc.tex_depth, 1);
@@ -1524,12 +1657,27 @@ void render_dvr(const DvrRenderDesc& desc) {
         PUSH_GPU_SECTION("Raycast");
         glDrawArrays(GL_TRIANGLES, 0, 3);
         POP_GPU_SECTION();
+        if (half && bind_color_target(gl.fbo, desc.render_target.color, width, height, desc.render_target.clear_color)) {
+            const md_float4x4_t& P = desc.matrix.proj;
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gl.half);
+            glUseProgram(gl.program.enlarge);
+            glUniform1i(glGetUniformLocation(gl.program.enlarge, "u_tex_half"), 0);
+            glUniform1i(glGetUniformLocation(gl.program.enlarge, "u_tex_depth"), 1);
+            glUniform4f(glGetUniformLocation(gl.program.enlarge, "u_proj_zw"), P.elem[2][2], P.elem[3][2], P.elem[2][3], P.elem[3][3]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
         glBindVertexArray(0);
         glUseProgram(0);
         for (int i = 0; i < 8; ++i) {
             glActiveTexture(GL_TEXTURE3 + i);
             glBindTexture(GL_TEXTURE_3D, 0);
         }
+        glActiveTexture(GL_TEXTURE11);
+        glBindTexture(GL_TEXTURE_3D, 0);
+        glActiveTexture(GL_TEXTURE12);
+        glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE0);
     }
     POP_GPU_SECTION()

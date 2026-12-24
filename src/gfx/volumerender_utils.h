@@ -192,6 +192,8 @@ struct DvrRenderDesc {
         const md_float4_t* equations = NULL;
     } planes;
 
+    // At half the resolution, for a view that moves: enlarged without crossing the edges of the depth. Not of slices
+    bool quickly = false;
     // The transfer function's colours decoded from sRGB to linear radiance: for an HDR target (the isosurfaces')
     bool linear_output = false;
     // The volume on the planes instead of through their cut (slices): where each ray meets each plane in front of the

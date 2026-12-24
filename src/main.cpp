@@ -7328,11 +7328,19 @@ static bool input_activity() {
     return false;
 }
 
+static bool drawn_as_volume(const ApplicationState* state, const Representation& rep);
+
+// Volumes are drawn at half the resolution until they, and the view, have been the same for so many frames
+static constexpr int VOLUMES_STILL_FRAMES = 2;
+
 // The frames the image takes to settle after a change: the TAA's history to within a percent of the new image (by its
 // feedback on a still view) and twice through the jitter, the shadows and the ambient occlusion likewise when they are
-// filtered over time; else the one frame
+// filtered over time, volumes until they are drawn at the full resolution; else the one frame
 static uint32_t settle_frames(const ApplicationState* state) {
     uint32_t n = 1;
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        if (drawn_as_volume(state, state->representation.reps[i])) n = VOLUMES_STILL_FRAMES + 1;
+    }
     if (taa_active(state)) {
         const double feedback = MD_CLAMP((double)state->visuals.temporal_aa.feedback_max, 0.5, 0.99);
         n = (uint32_t)ceil(log(0.01) / log(feedback));
@@ -8758,6 +8766,18 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
 // each, cut by its planes; a planes display as the field on its planes through the colour map, each of its opacity. True when anything was
 // drawn.
 static bool draw_representations_volumes(ApplicationState* state, bool target_written) {
+    // At half the resolution while anything about them moves or changes
+    static uint64_t last_seen = 0;
+    static int      still = 0;
+    if (!lens.on) {
+        const auto& m = state->view.param.matrix.curr;
+        uint64_t seen = md_hash64(&m.view, sizeof(m.view), volumes_hash(state));
+        seen  = md_hash64(&m.proj_no_jitter, sizeof(m.proj_no_jitter), seen);
+        still = seen == last_seen && !state->render.atoms_moved ? still + 1 : 0;
+        last_seen = seen;
+    }
+    const bool quickly = !lens.on && still < VOLUMES_STILL_FRAMES;
+
     bool written = false;
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
@@ -8811,6 +8831,7 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
         desc.planes.count = num_planes;
         desc.planes.equations = planes;
         desc.linear_output = true;
+        desc.quickly = quickly;
         desc.slice = slice;
         desc.slice_opacity = slice ? slice_opacity : nullptr;
         desc.slice_images = slice && on_planes ? images : nullptr;
