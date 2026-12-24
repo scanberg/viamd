@@ -140,9 +140,29 @@ struct Box {
     }
 };
 
+// As a Box, in the form that processors take
+struct Extent {
+    float min[4] = {FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX};
+    float max[4] = {-FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX};
+
+    void add(const Extent& e) {
+        for (int k = 0; k < 4; ++k) min[k] = MD_MIN(min[k], e.min[k]);
+        for (int k = 0; k < 4; ++k) max[k] = MD_MAX(max[k], e.max[k]);
+    }
+    void add(const float p[4]) {
+        for (int k = 0; k < 4; ++k) min[k] = MD_MIN(min[k], p[k]);
+        for (int k = 0; k < 4; ++k) max[k] = MD_MAX(max[k], p[k]);
+    }
+    float half_area() const {
+        const float x = max[0] - min[0], y = max[1] - min[1], z = max[2] - min[2];
+        return x < 0.0f ? 0.0f : x * y + y * z + z * x;
+    }
+    Box box() const { return {{min[0], min[1], min[2]}, {max[0], max[1], max[2]}}; }
+};
+
 struct Item {
-    Box      box;
-    float    center[3];
+    Extent   box;
+    float    center[4];
     uint32_t solid;
 };
 
@@ -153,82 +173,111 @@ struct Node {
 
 static constexpr uint32_t LEAF_SIZE = 2;
 static constexpr uint32_t LEAF_SIZE_MAX = 8;            // What the code of a leaf holds
-static constexpr uint32_t THREAD_ITEMS = 20000;         // Half of a node with more is built on another thread
-static constexpr int      THREAD_DEPTH = 4;
+static constexpr uint32_t THREAD_ITEMS = 6000;          // Half of a node with more is built on another thread
+static constexpr int      THREAD_DEPTH = 5;
 static constexpr int      STACK_SIZE = 48;              // As raytrace.frag
 
 static int leaf_code(uint32_t first, uint32_t count) {
     return ~(int)(first << 3 | (count - 1));
 }
 
-// Of the items [first, first + count), whose box is given: appends its nodes and returns its code. By the surface area heuristic
-// over bins (Wald 2007). A node comes before what is below it
-static int build(std::vector<Node>& nodes, Item* items, uint32_t first, uint32_t count, const Box& box, int depth) {
+// Of items next to each other: the box about them, and about their centers
+struct Group {
+    Extent   box, centers;
+    uint32_t count = 0;
+
+    void add(const Item& item) {
+        box.add(item.box);
+        centers.add(item.center);
+        ++count;
+    }
+    void add(const Group& r) {
+        box.add(r.box);
+        centers.add(r.centers);
+        count += r.count;
+    }
+};
+
+// Of the items from first on, which are those of all: appends its nodes and returns its code. By the surface area heuristic over
+// bins (Wald 2007), along the longest axis alone where there are many. A node comes before what is below it
+static int build(std::vector<Node>& nodes, Item* items, uint32_t first, const Group& all, int depth) {
+    const uint32_t count = all.count;
     if (count <= LEAF_SIZE) return leaf_code(first, count);
 
-    Box centers;
-    for (uint32_t i = first; i < first + count; ++i) {
-        for (int k = 0; k < 3; ++k) {
-            centers.min[k] = MD_MIN(centers.min[k], items[i].center[k]);
-            centers.max[k] = MD_MAX(centers.max[k], items[i].center[k]);
-        }
-    }
-
-    constexpr int BINS = 16;
-    auto bin_of = [&](const Item& item, int axis) {
-        const float extent = centers.max[axis] - centers.min[axis];
-        return MD_CLAMP((int)((item.center[axis] - centers.min[axis]) * ((float)BINS * 0.9999f / extent)), 0, BINS - 1);
+    constexpr int      BINS = 16;
+    constexpr uint32_t FEW = 32, MANY = 128, PART = 16384;
+    const int bins = count < FEW ? BINS / 2 : BINS;
+    const auto bin_of = [&](const Item& item, int axis, float scale) {
+        return MD_CLAMP((int)((item.center[axis] - all.centers.min[axis]) * scale), 0, bins - 1);
     };
+
+    float extent[3];
+    int   longest = 0;
+    for (int k = 0; k < 3; ++k) {
+        extent[k] = all.centers.max[k] - all.centers.min[k];
+        if (extent[k] > extent[longest]) longest = k;
+    }
 
     float best = FLT_MAX;
     int   axis = -1, split = 0;
+    Group half[2];
     for (int k = 0; k < 3; ++k) {
-        if (centers.max[k] - centers.min[k] < 1.0e-6f) continue;
-        Box      bin[BINS];
-        uint32_t bin_count[BINS] = {};
-        for (uint32_t i = first; i < first + count; ++i) {
-            const int b = bin_of(items[i], k);
-            bin[b].add(items[i].box);
-            bin_count[b] += 1;
+        if (extent[k] < 1.0e-6f || (count > MANY && k != longest)) continue;
+        const float scale = (float)bins * 0.9999f / extent[k];
+        Group bin[BINS];
+        if (count < 2 * PART) {
+            for (uint32_t i = first; i < first + count; ++i) bin[bin_of(items[i], k, scale)].add(items[i]);
+        } else {
+            std::mutex mutex;
+            in_parts(count, PART, [&](size_t beg, size_t end) {
+                Group some[BINS];
+                for (size_t i = first + beg; i < first + end; ++i) some[bin_of(items[i], k, scale)].add(items[i]);
+                const std::lock_guard<std::mutex> lock(mutex);
+                for (int b = 0; b < bins; ++b) bin[b].add(some[b]);
+            });
         }
-        float    cost_above[BINS] = {};
-        Box      above, below;
-        uint32_t n = 0;
-        for (int b = BINS - 1; b > 0; --b) {
-            above.add(bin[b]);
-            n += bin_count[b];
-            cost_above[b] = above.half_area() * (float)n;
+        Group above[BINS], below;       // above: from this one on
+        above[bins - 1] = bin[bins - 1];
+        for (int b = bins - 2; b > 0; --b) {
+            above[b] = bin[b];
+            above[b].add(above[b + 1]);
         }
-        n = 0;
-        for (int b = 0; b < BINS - 1; ++b) {
+        for (int b = 0; b < bins - 1; ++b) {
             below.add(bin[b]);
-            n += bin_count[b];
-            if (n == 0 || n == count) continue;
-            const float cost = below.half_area() * (float)n + cost_above[b + 1];
+            if (below.count == 0 || below.count == count) continue;
+            const float cost = below.box.half_area() * (float)below.count + above[b + 1].box.half_area() * (float)above[b + 1].count;
             if (cost < best) {
                 best = cost;
                 axis = k;
                 split = b;
+                half[0] = below;
+                half[1] = above[b + 1];
             }
         }
     }
 
-    uint32_t mid = first + count / 2;       // All centers in one place: any half
     if (axis >= 0) {
-        if (count <= LEAF_SIZE_MAX && best + box.half_area() >= box.half_area() * (float)count) return leaf_code(first, count);
-        mid = (uint32_t)(std::partition(items + first, items + first + count, [&](const Item& item) { return bin_of(item, axis) <= split; }) - items);
+        const float whole = all.box.half_area();
+        if (count <= LEAF_SIZE_MAX && best + whole >= whole * (float)count) return leaf_code(first, count);
+        const float scale = (float)bins * 0.9999f / extent[axis];
+        std::partition(items + first, items + first + count, [&](const Item& item) { return bin_of(item, axis, scale) <= split; });
+    } else {
+        // All centers in one place: any half
+        for (uint32_t i = 0; i < count; ++i) half[i >= count / 2].add(items[first + i]);
     }
 
-    Node node;
-    for (uint32_t i = first; i < first + count; ++i) node.box[i >= mid].add(items[i].box);
     const size_t self = nodes.size();
+    const uint32_t mid = first + half[0].count;
+    Node node = {{half[0].box.box(), half[1].box.box()}};
     nodes.push_back(node);
 
-    const uint32_t count_0 = mid - first, count_1 = count - count_0;
     if (depth < THREAD_DEPTH && count > THREAD_ITEMS) {
         std::vector<Node> other;
-        auto second = std::async(std::launch::async, [&] { return build(other, items, mid, count_1, node.box[1], depth + 1); });
-        node.child[0] = build(nodes, items, first, count_0, node.box[0], depth + 1);
+        auto second = std::async(std::launch::async, [&] {
+            other.reserve(half[1].count);
+            return build(other, items, mid, half[1], depth + 1);
+        });
+        node.child[0] = build(nodes, items, first, half[0], depth + 1);
         node.child[1] = second.get();
         const int base = (int)nodes.size();
         for (Node& n : other) {
@@ -237,8 +286,8 @@ static int build(std::vector<Node>& nodes, Item* items, uint32_t first, uint32_t
         node.child[1] += node.child[1] >= 0 ? base : 0;
         nodes.insert(nodes.end(), other.begin(), other.end());
     } else {
-        node.child[0] = build(nodes, items, first, count_0, node.box[0], depth + 1);
-        node.child[1] = build(nodes, items, mid, count_1, node.box[1], depth + 1);
+        node.child[0] = build(nodes, items, first, half[0], depth + 1);
+        node.child[1] = build(nodes, items, mid, half[1], depth + 1);
     }
     nodes[self] = node;
     return (int)self;
@@ -338,19 +387,30 @@ static Box solid_box(const md_gl_solid_t& s) {
 static Hierarchy group(const std::vector<md_gl_solid_t>& solids) {
     const size_t count = solids.size();
     std::vector<Item> items(count);
-    Box all;
-    for (size_t i = 0; i < count; ++i) {
-        Item& item = items[i];
-        item.box   = solid_box(solids[i]);
-        item.solid = (uint32_t)i;
-        for (int k = 0; k < 3; ++k) item.center[k] = 0.5f * (item.box.min[k] + item.box.max[k]);
-        all.add(item.box);
-    }
+    Group all;
+    std::mutex mutex;
+    in_parts(count, 16384, [&](size_t first, size_t last) {
+        Group some;
+        for (size_t i = first; i < last; ++i) {
+            const Box box = solid_box(solids[i]);
+            Item& item = items[i];
+            for (int k = 0; k < 3; ++k) {
+                item.box.min[k] = box.min[k];
+                item.box.max[k] = box.max[k];
+                item.center[k]  = 0.5f * (box.min[k] + box.max[k]);
+            }
+            item.center[3] = 0.0f;
+            item.solid = (uint32_t)i;
+            some.add(item);
+        }
+        const std::lock_guard<std::mutex> lock(mutex);
+        all.add(some);
+    });
     std::vector<WideNode> nodes;
     {
         std::vector<Node> narrow;
         narrow.reserve(count);
-        const int root = build(narrow, items.data(), 0, (uint32_t)count, all, 0);
+        const int root = build(narrow, items.data(), 0, all, 0);
         if (root >= 0) {
             nodes.reserve(narrow.size() / 2 + 1);
             const int depth = widen(nodes, narrow, root);
@@ -1012,18 +1072,23 @@ void scene_take() {
 }
 
 // Solids that jump, from one side of the box to the other, would have the nodes they are in reach across it, and as many rays go through
-// those: they are put into nodes of their own, beside all others. Whether any did
+// those: they are put into nodes of their own, beside all others. So are those there are more of than before, as splines have a few more or
+// less of them from frame to frame: those after them go by what the one before them was, which is next to it. Whether any did. Not all of
+// them are in it if there are not as many as before and it is false: then there are too many of those
 static bool set_aside(Hierarchy& h, const std::vector<md_gl_solid_t>& was, const std::vector<md_gl_solid_t>& solids) {
     constexpr float JUMP = 10.0f;       // Å
-    if (was.size() != solids.size()) return false;
+    if (was.empty()) return false;
     const auto jumped = [&](uint32_t k) {
-        return md_float3_distance_squared(md_float3_load(was[k].p0), md_float3_load(solids[k].p0)) > JUMP * JUMP;
+        return k >= was.size() || k >= solids.size() || md_float3_distance_squared(md_float3_load(was[k].p0), md_float3_load(solids[k].p0)) > JUMP * JUMP;
     };
+    const auto gone = [&](uint32_t k) { return k >= solids.size(); };
     const size_t count = h.nodes ? h.count : h.order.size();
     std::vector<uint32_t> aside(h.order.begin() + (ptrdiff_t)count, h.order.end());
     const size_t before = aside.size();
     for (size_t i = 0; i < count; ++i) if (jumped(h.order[i])) aside.push_back(h.order[i]);
+    for (size_t k = was.size(); k < solids.size(); ++k) aside.push_back((uint32_t)k);
     if (aside.size() == before && std::none_of(aside.begin(), aside.end(), jumped)) return false;
+    aside.erase(std::remove_if(aside.begin(), aside.end(), gone), aside.end());
     if (aside.size() > solids.size() / 8 + 64) return false;    // Rather all of it anew
 
     // In their place the one before is there twice, or the first that stays
@@ -1035,6 +1100,13 @@ static bool set_aside(Hierarchy& h, const std::vector<md_gl_solid_t>& was, const
     // which jump twice then
     std::sort(aside.begin(), aside.end());
     aside.erase(std::unique(aside.begin(), aside.end()), aside.end());
+    if (aside.empty()) {
+        if (h.nodes == 0) return true;
+        h.order.resize(h.count);
+        h.children.resize(h.nodes * 4);
+        h.children[1] = WideNode::NOTHING;
+        return true;
+    }
     if (h.nodes == 0) {
         // A node above all, for both
         for (int& child : h.children) if (child >= 0 && child != WideNode::NOTHING) child += 1;
@@ -1060,7 +1132,9 @@ void meshes_follow(std::function<void()> give) {
         meshes_given = &meshes;
         give();
         meshes_given = nullptr;
-        if (!meshes.make(true)) meshes = {};
+        // There is about a frame for it, in which the GPU is at the last one
+        constexpr size_t WELL_MOST = 150000;
+        if (!meshes.make(meshes.solids.size() > WELL_MOST)) meshes = {};
         return std::move(meshes);
     });
 }
@@ -1072,16 +1146,15 @@ bool scene_wants_meshes() {
 bool scene_follow(const Tolerance& tolerance) {
     constexpr float  WORN = 1.25f;      // It is grouped anew when a ray takes so much longer. Until then it goes on as it is,
     constexpr float  BROKEN = 2.5f;     // unless that is as long as it takes to
-    constexpr size_t BROKEN_MOST = 150000;
+    constexpr size_t BROKEN_MOST = 150000;  // More are grouped quickly, and well meanwhile
     if (!scene.valid || (scene.together && !followed.meshes.valid())) return false;
     std::vector<md_gl_solid_t>& solids = next.solids;
     stand_in(solids);
-    const bool as_many = solids.size() == (hierarchy.nodes ? hierarchy.count : hierarchy.order.size());
 
     bool grouped = false;
     if (ready(followed.grouping)) {
         auto g = followed.grouping.get();
-        if (g.hierarchy.order.size() == solids.size() && as_many && !followed.other) {
+        if (!followed.other && !g.hierarchy.order.empty()) {
             std::swap(hierarchy, g.hierarchy);
             std::swap(followed.solids, g.solids);
             grouped = true;
@@ -1089,16 +1162,20 @@ bool scene_follow(const Tolerance& tolerance) {
         followed.other = false;
     }
     float cost = 0.0f;
-    if (as_many) {
-        grouped |= set_aside(hierarchy, followed.solids, solids);
+    // Where they were is not known of a scene just taken, which has none aside
+    bool all = solids.size() == (followed.solids.empty() ? hierarchy.order.size() : followed.solids.size());
+    if (set_aside(hierarchy, followed.solids, solids)) all = grouped = true;
+    if (all) {
         cost = fit(followed.texels, hierarchy, solids, {});
         if (hierarchy.cost == 0.0f) hierarchy.cost = cost;
     }
-    if (!as_many || (cost > BROKEN * hierarchy.cost && solids.size() <= BROKEN_MOST)) {
-        Hierarchy h = group(solids);
+    if (!all || (cost > BROKEN * hierarchy.cost && solids.size() <= BROKEN_MOST)) {
+        const bool quickly = solids.size() > BROKEN_MOST;
+        Hierarchy h = quickly ? group_quickly(solids) : group(solids);
         if (h.order.empty()) return false;
         std::swap(hierarchy, h);
-        hierarchy.cost = cost = fit(followed.texels, hierarchy, solids, {});
+        cost = fit(followed.texels, hierarchy, solids, {});
+        hierarchy.cost = quickly ? 0.5f * cost / WORN : cost;
         grouped = true;
         followed.other = followed.grouping.valid();
     }
@@ -1789,6 +1866,10 @@ static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float
         .samples    = samples,
         .done       = true,
     };
+}
+
+void drop_beside() {
+    if (gl.of_beside.fbo) pair_free(&gl.of_beside);
 }
 
 void restart(int first_sample) {

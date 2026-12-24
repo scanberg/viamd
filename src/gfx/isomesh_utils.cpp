@@ -915,29 +915,42 @@ static void draw_surfaces(const MeshProgram& m, const Surface* surfaces, size_t 
     }
 }
 
+constexpr float FLAT_TOLERANCE = 0.25f;             // pixels, as in isomesh.tesc
+constexpr float FLAT_TOLERANCE_MOVING = 1.0f;
+constexpr float FLAT_TOLERANCE_PASSING = 2.0f;
+
+// How far its edges are off the curve on the screen, pixels: the most of any. Moving: of next to all, that is where their middle is
+static float bend_on_screen(const Mesh& mesh, const md_float4x4_t& model, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height, bool moving) {
+    const md_float4x4_t M = proj * view * model;
+    const md_float3_t lo = mesh.bounds_min, hi = mesh.bounds_max;
+    float nearest = FLT_MAX, middle = 0.0f;     // w: the depth, 1 in an orthographic view
+    for (int c = 0; c < 8; ++c) {
+        const float w = (M * md_float4_t{(c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z, 1.0f}).w;
+        nearest = MD_MIN(nearest, w);
+        middle += w / 8.0f;
+    }
+    const float w     = MD_MAX(moving ? MD_MAX(nearest, 0.5f * middle) : nearest, 1.0e-3f);
+    const float scale = md_float3_length({model.elem[0][0], model.elem[0][1], model.elem[0][2]});
+    return (moving ? mesh.bend : mesh.bend_most) * scale * 0.5f * proj.elem[1][1] * (float)height / w;
+}
+
+double coarser_moving(const Mesh& mesh, const md_float4x4_t& model, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height) {
+    // It goes with the square of how far they are apart. With some room, as those of the next one are not quite the same
+    const float bend = bend_on_screen(mesh, model, view, proj, height, true);
+    return bend > 0.0f ? sqrt(0.8 * FLAT_TOLERANCE_PASSING / bend) : 1.0;
+}
+
 // Whether the surfaces can be drawn without curving them. The tessellation takes most of the time of a pass, even where it divides
 // nothing. In a view that stands still: where no edge would be divided. In one that moves: where next to none is off by more than a
-// pixel, that is where their middle is, and near the eye by no more than two.
+// pixel, and near the eye by no more than two. Twice that for a mesh that is gone in the next frames.
 static bool draw_flat(const Surface* surfaces, size_t num_surfaces, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height, bool moving) {
-    constexpr float TOLERANCE = 0.25f;      // pixels, as in isomesh.tesc
-    constexpr float TOLERANCE_MOVING = 1.0f;
     for (size_t i = 0; i < num_surfaces; ++i) {
         const Surface& s = surfaces[i];
         if (!drawable(s)) continue;
         // Curved by the field too, along its lines
         if (!moving && s.coloring == Coloring_VertexField && isolines_active(s.isolines)) return false;
-        const md_float4x4_t M = proj * view * s.model;
-        const md_float3_t lo = s.mesh->bounds_min, hi = s.mesh->bounds_max;
-        float nearest = FLT_MAX, middle = 0.0f;     // w: the depth, 1 in an orthographic view
-        for (int c = 0; c < 8; ++c) {
-            const float w = (M * md_float4_t{(c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z, 1.0f}).w;
-            nearest = MD_MIN(nearest, w);
-            middle += w / 8.0f;
-        }
-        const float w     = MD_MAX(moving ? MD_MAX(nearest, 0.5f * middle) : nearest, 1.0e-3f);
-        const float scale = md_float3_length({s.model.elem[0][0], s.model.elem[0][1], s.model.elem[0][2]});
-        const float bend  = (moving ? s.mesh->bend : s.mesh->bend_most) * scale * 0.5f * proj.elem[1][1] * (float)height / w;
-        if (bend > (moving ? TOLERANCE_MOVING : TOLERANCE)) return false;
+        const float tolerance = !moving ? FLAT_TOLERANCE : s.mesh->passing ? FLAT_TOLERANCE_PASSING : FLAT_TOLERANCE_MOVING;
+        if (bend_on_screen(*s.mesh, s.model, view, proj, height, moving) > tolerance) return false;
     }
     return true;
 }

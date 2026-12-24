@@ -7096,6 +7096,7 @@ static void update_md_buffers(ApplicationState* data) {
     md_unitcell_diag_extract_float(pbc_ext.elem, &state.unitcell);
     const bool   moved = (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) && !(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity);
     data->render.atoms_moved = moved;
+    data->render.atoms_moving = moved ? data->render.atoms_moving + 1 : 0;
     const float* atoms_from  = moved ? pbc_ext.elem : nullptr;
     const float* glyphs_from = moved && glyphs.positions_valid ? pbc_ext.elem : nullptr;
 
@@ -7651,8 +7652,7 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
     }
     if (!rt.follows) rt.follows_ms = 0.0f;
     if (!rt.follows || ray_tracing_detail_off(tolerance)) rt.detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
-    raytrace::scene_begin(rt.detail.solids);
-    capture_scene(state, meshes, rt.detail, true);
+    // First, as OpenGL on macOS waits for the GPU where a capture begins: they are grouped meanwhile
     if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || raytrace::scene_wants_meshes()) {
         isomesh::Surface* all = nullptr;
         for (const isomesh::Surface* some : {meshes.opaque, meshes.translucent}) {
@@ -7661,6 +7661,8 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
         raytrace::meshes_follow(isomesh::capture_begin(all, md_array_size(all), raytrace::scene_add_mesh));
         rt.meshes = key;
     }
+    raytrace::scene_begin(rt.detail.solids);
+    capture_scene(state, meshes, rt.detail, true);
     if (rt.captured) glDeleteSync(rt.captured);
     rt.captured = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     glFlush();
@@ -7852,11 +7854,12 @@ static void render_scene(ApplicationState* state) {
     draw_list(state, &state->gfx.world);
     POP_GPU_SECTION()
 
+    // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance. Before the light, so
+    // that the GPU has something to do while what it is traced through is made to follow the atoms
+    const bool radiance_written = draw_representations_transparent(state, iso_meshes);
+
     ray_tracing.traced = measure_trace(state, iso_meshes);
     state->render.traced = ray_tracing.traced.done;
-
-    // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance
-    const bool radiance_written = draw_representations_transparent(state, iso_meshes);
     if (radiance_written) raytrace::shade_layers(ray_tracing.traced, state->gbuffer.radiance);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderTransparent, viamd::EventPayloadType_ApplicationState, state);
 
@@ -7982,7 +7985,10 @@ static void render(ApplicationState* state) {
     lens.still = by_lens && !changed && lazy.traced ? lens.still + 1 : 0;
     const bool lens_view = lens.still > LENS_STILL_FRAMES && (!lens_settled(state) || !state->settings.lazy_rendering);
     if (lens.still > LENS_STILL_FRAMES) lazy.settle_frames = 0;
-    if (!by_lens) lens_mean::shutdown();
+    if (!by_lens) {
+        lens_mean::shutdown();
+        raytrace::drop_beside();
+    }
 
     const bool scene = lens_view || (lens.count == 0 && (!state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged || !lazy.traced));
     lazy.history = (lazy.history << 1) | (scene ? 1 : 0);

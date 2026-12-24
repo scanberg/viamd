@@ -65,6 +65,7 @@ struct Mesh {
     md_float3_t   bounds_max = {0, 0, 0};
     float    bend_most = 0.0f;      // how far the curved edges are off straight ones, at most and all but one in a thousand
     float    bend      = 0.0f;
+    bool     passing   = false;     // the next one takes its place within a few frames: it is drawn faster
     uint64_t version = 0;   // bumped on every upload
 };
 
@@ -184,6 +185,10 @@ bool render(Target* target, const RenderDesc& desc, bool* converged = nullptr);
 // Opaque surfaces, into the G-buffer: lit and shadowed with the opaque geometry, whatever their alpha, and in front of
 // it or behind it as their depth has it. Before render, whose surfaces are over what the G-buffer holds.
 void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer);
+
+// How much larger the cells of the mesh could be for one that is passing to be drawn without curving it: less than 1 where they are
+// too large for that already
+double coarser_moving(const Mesh& mesh, const md_float4x4_t& model, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height);
 
 // The triangles of the surfaces in world space, the opaque and the translucent, each with the color at its middle and what it
 // encloses, for ray tracing (raytrace::scene_add_mesh). Read back from the GPU

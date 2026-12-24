@@ -153,6 +153,9 @@ void shade_layers(const Light& light, uint32_t radiance);
 // Forgets the samples there are
 void restart(int first_sample = 0);     // Of the sequence of random numbers
 
+// Frees what views beside are made in (Desc::beside), for as long as there are none
+void drop_beside();
+
 // Frees all it has, the scene too, for as long as it is not used
 void shutdown();
 

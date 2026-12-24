@@ -2129,6 +2129,7 @@ struct ApplicationState {
         bool image_valid = false;       // image holds the scene (not after it is made anew)
         uint64_t version = 0;           // render_invalidate()
         bool atoms_moved = false;       // in this frame, from where they were in the last: what motion blur is of
+        uint32_t atoms_moving = 0;      // in so many frames, one after the other, up to this one
 
         // Of the main loop's: for the keys
         uint64_t selection_hash = 0;
