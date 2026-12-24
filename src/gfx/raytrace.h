@@ -54,7 +54,8 @@ struct Tolerance {
 // The solids of all that is drawn (md_gl_capture_begin), given again whenever any of it changes. From the end on it is made into a
 // hierarchy, on another thread: what there was before is traced until it is taken in its place
 void scene_begin(size_t solid_count = 0);   // About so many
-void scene_add(void* unused, const md_gl_solid_t* solids, size_t count);    // md_gl_capture_fn
+// md_gl_capture_fn. What is in copies is kept once, with where these are (md_gl_capture_desc_t copies)
+void scene_add(void* unused, const md_gl_solid_t* solids, size_t count, const md_gl_copies_t* copies);
 // Triangles in world space, counter-clockwise seen from outside
 struct Mesh {
     const float*    positions = nullptr;    // xyz
@@ -83,9 +84,9 @@ void scene_end(const Tolerance& tolerance = {});
 bool scene_made(bool wait = false);         // Whether it can be taken
 void scene_take();
 void scene_drop();                          // Or not
-// In place of the end, from frame to frame as the atoms move: the solids given (scene_add) are those traced, but elsewhere by now. They
-// stay grouped as they are, where they are as many, which takes a fraction of the time. The meshes and the volumes stay, and are not
-// given again. False when there is no scene yet: then it has to be made
+// In place of the end, from frame to frame as the atoms move: the solids given (scene_add) are those traced, but elsewhere by now, and
+// so may their copies be. They stay grouped as they are, where they are as many, which takes a fraction of the time. The meshes and the
+// volumes stay, and are not given again. False when there is no scene yet: then it has to be made
 bool scene_follow(const Tolerance& tolerance = {});
 // Before that: other meshes in the place of those there are, by scene_add_mesh from give, which is called on another thread. They are
 // made there too, more quickly than those of the end and slower to trace. scene_follow waits for them
@@ -97,10 +98,11 @@ bool scene_wants_meshes();
 struct SceneInfo {
     size_t spheres = 0, capsules = 0, triangles = 0;
     size_t translucent = 0;     // Of the triangles
+    size_t copies = 0;          // Of what is in any, which is counted once
     size_t volumes = 0;
     size_t bytes = 0;           // On the GPU
     float  build_ms = 0;        // From the begin to when it was made
-    md_float3_t box[2] = {};    // Around the solids
+    md_float3_t box[2] = {};    // Around the solids, in all copies
 };
 const SceneInfo& scene_info();  // Of what is traced
 

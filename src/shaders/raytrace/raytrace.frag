@@ -22,6 +22,12 @@
 // same with nothing in the way of the light, which is how it is drawn (isosurface.glsl, dvr.frag): the image of them is scaled by
 // the one over the other. So it stays as it was where nothing is in the way, and all of its detail is its own.
 
+// COPIES: solids that are drawn in many places are in the hierarchy once, where they were given, and what is above has a door for each
+// of these places: a node that takes the ray to where they are.
+
+#ifndef COPIES
+#define COPIES 0
+#endif
 #ifndef TRANSLUCENT
 #define TRANSLUCENT 0
 #endif
@@ -35,7 +41,9 @@
 uniform sampler2D      u_depth;
 uniform sampler2D      u_normal;
 uniform samplerBuffer  u_nodes;         // Six texels each: the least x of the boxes of its four children, the most, those of y, of z
-uniform isamplerBuffer u_children;      // Each a node, or ~(first solid << 3 | count - 1), or NO_CHILD
+uniform isamplerBuffer u_children;      // Each a node, or ~(first solid << 3 | count - 1), or ~(door << 3 | DOOR), or NO_CHILD. A door is a
+                                        // node too: its first child is where to go on, its first three boxes the rows of the transform
+uniform int            u_root;
 uniform samplerBuffer  u_solids;        // Three texels each: (p0, r), (p1, color), (p2, color): md_gl_solid_t. The last of a
                                         // triangle is no color: 0, or of a translucent one: opacity * 255 | medium << 8
 #if TRANSLUCENT
@@ -96,8 +104,13 @@ const float PI       = 3.14159265;
 const float NOTHING  = 1.0e20;
 // The most a ray takes: a loop that did not end would hang the GPU, and with it the machine
 const int   MAX_STEPS  = 512;
+#if COPIES
+const int   STACK_SIZE = 64;
+#else
 const int   STACK_SIZE = 48;
+#endif
 const int   NO_CHILD   = 0x7FFFFFFF;
+const int   DOOR       = 7;
 
 // Off the surface, against meeting it again: what the geometry is from how it is drawn, and what the depth resolves
 const float OFFSET       = 0.01;
@@ -245,6 +258,17 @@ vec4 medium_of(int solid) {
 }
 #endif
 
+#if COPIES
+int copy;                   // The door to the one that the solid found is in, -1: none
+
+// Rows of a transform, as a door has them
+struct Rows { vec4 x, y, z; };
+Rows rows_of(int door) {
+    return Rows(texelFetch(u_nodes, door * 6), texelFetch(u_nodes, door * 6 + 1), texelFetch(u_nodes, door * 6 + 2));
+}
+vec3 transform(Rows m, vec4 v) { return vec3(dot(m.x, v), dot(m.y, v), dot(m.z, v)); }
+#endif
+
 // How far (from no farther than t, and no farther) and which it is. Returns whether there is one
 bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
     vec3 inv = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1.0e-9);
@@ -257,9 +281,15 @@ bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
     crossings = 0;
 #endif
 
+#if COPIES
+    vec3 o_all = o, d_all = d;
+    int  door = -1;         // That it is behind
+    copy = -1;
+#endif
+
     int stack[STACK_SIZE];
     int depth = 0;
-    int node  = 0;
+    int node  = u_root;
     for (int i = 0; i < MAX_STEPS; ++i) {
         if (node >= 0) {
             ivec4 child = texelFetch(u_children, node);
@@ -282,6 +312,21 @@ bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
                 if (aside != NO_CHILD && depth < STACK_SIZE) stack[depth++] = aside;
             }
             if (next != NO_CHILD) { node = next; continue; }
+#if COPIES
+        } else if ((~node & 7) == DOOR) {
+            // Nothing in a copy is translucent
+            if (depth < STACK_SIZE && what != FACES && what != WITHIN) {
+                stack[depth++] = NO_CHILD;      // From there on it is back
+                door = ~node >> 3;
+                Rows m = rows_of(door);
+                o    = transform(m, vec4(o_all, 1.0));
+                d    = transform(m, vec4(d_all, 0.0));
+                inv  = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1.0e-9);
+                oi   = o * inv;
+                node = texelFetch(u_children, door).x;
+                continue;
+            }
+#endif
         } else {
             int first = ~node >> 3, last = first + (~node & 7);
             for (int s = first; s <= last; ++s) {
@@ -321,11 +366,25 @@ bool trace(vec3 o, vec3 d, int what, inout float t, out int solid) {
 #endif
                 t = ts;
                 solid = s;
+#if COPIES
+                copy = door;
+#endif
                 if (what == LIGHT) return true;
             }
         }
         if (depth == 0) break;
         node = stack[--depth];
+#if COPIES
+        if (node == NO_CHILD) {
+            if (depth == 0) break;
+            node = stack[--depth];
+            door = -1;
+            o    = o_all;
+            d    = d_all;
+            inv  = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1.0e-9);
+            oi   = o * inv;
+        }
+#endif
     }
 #if TRANSLUCENT
     through *= exp(-max(depth_within, 0.0));
@@ -445,8 +504,16 @@ float volumes_through(vec3 o, vec3 d) {
 
 // ### WHAT A PATH MEETS ###
 
-// The normal of a solid at p, on the side the ray d comes from, and what it reflects
+// The normal of the solid found (trace) at p, on the side the ray d comes from, and what it reflects
 void surface(int i, vec3 p, vec3 d, out vec3 n, out vec3 albedo) {
+#if COPIES
+    Rows m;
+    if (copy >= 0) {
+        m = rows_of(copy);
+        p = transform(m, vec4(p, 1.0));
+        d = transform(m, vec4(d, 0.0));
+    }
+#endif
     vec4  a = texelFetch(u_solids, i * 3), b = texelFetch(u_solids, i * 3 + 1), c = texelFetch(u_solids, i * 3 + 2);
     float color = b.w;
     if (a.w > 0.0) {
@@ -460,6 +527,9 @@ void surface(int i, vec3 p, vec3 d, out vec3 n, out vec3 albedo) {
         n = normalize(cross(b.xyz - a.xyz, c.xyz - a.xyz));
         if (dot(n, d) > 0.0) n = -n;
     }
+#if COPIES
+    if (copy >= 0) n = normalize(m.x.xyz * n.x + m.y.xyz * n.y + m.z.xyz * n.z);
+#endif
     // 1 - F0 of the material: the rest is its highlight, which is not followed
     albedo = unpack_color(color) * 0.96;
 }
@@ -555,6 +625,9 @@ int meet(vec3 o, vec3 d, inout vec4 media, out vec3 p, out vec3 n, out vec3 albe
                 if (inner >= 0) {       // At the face it came in by
                     t     = inner_t;
                     solid = inner;
+#if COPIES
+                    copy  = -1;
+#endif
                     media = outside;
                     met   = SURFACE;
                 } else {

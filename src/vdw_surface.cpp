@@ -257,7 +257,7 @@ void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn,
         const float* s = &spheres[4 * i];
         solids[i] = {.p0 = {s[0], s[1], s[2]}, .radius = s[3], .p1 = {s[0], s[1], s[2]}, .color0 = colors[i], .p2 = {s[0], s[1], s[2]}, .color1 = colors[i]};
     }
-    fn(user, solids.data(), solids.size());
+    fn(user, solids.data(), solids.size(), nullptr);
 }
 
 // ---------------------------------------------------------------------------

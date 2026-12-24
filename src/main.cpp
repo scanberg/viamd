@@ -2183,8 +2183,8 @@ static void draw_main_menu(ApplicationState* data) {
                     if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
                     else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : "waits for the view to stand still");
                     const raytrace::SceneInfo& info = raytrace::scene_info();
-                    ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
-                                          (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
+                    ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
+                                          info.copies, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
                 }
 
                 if (shadows_on || ao_on) {
@@ -8715,6 +8715,7 @@ static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrac
         .error = tolerance.error,
         .error_distance = tolerance.error_distance,
         .eye = {tolerance.eye.x, tolerance.eye.y, tolerance.eye.z},
+        .copies = true,
         .later = later,
     };
     md_gl_capture_begin(&desc);
