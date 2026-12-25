@@ -738,12 +738,24 @@ vec3 path(vec3 o, vec3 d, vec4 media, float offset, out float open) {
     return sum;
 }
 
-// The first directions follow a sequence even over all four numbers (R4, Roberts 2018), from another start in each pixel: their
+// The first directions follow a sequence even over all of their numbers (R4, Roberts 2018), from another start in each pixel: their
 // error falls faster than that of random ones. What comes after the first surface is random
-vec4 first_numbers(ivec2 pixel, uint k) {
-    uvec4 start = uvec4(hash(uvec2(pixel)), hash(uvec2(pixel) + 7919u), hash(uvec2(pixel) + 104729u), hash(uvec2(pixel) + 1299709u));
-    return vec4((start + k * uvec4(3679390609u, 3152041523u, 2700274806u, 2313257605u)) >> 8u) / 16777216.0;
+uvec4 first_start(ivec2 pixel) {
+    return uvec4(hash(uvec2(pixel)), hash(uvec2(pixel) + 7919u), hash(uvec2(pixel) + 104729u), hash(uvec2(pixel) + 1299709u));
 }
+
+#if !LAYERS
+vec4 first_numbers(ivec2 pixel, uint k) {
+    return vec4((first_start(pixel) + k * uvec4(3679390609u, 3152041523u, 2700274806u, 2313257605u)) >> 8u) / 16777216.0;
+}
+#else
+// Two more for a layer (R6): which of them it is, and by which of the two ways it is lit
+vec4 first_numbers(ivec2 pixel, uint k, out vec2 choices) {
+    uvec2 start = uvec2(hash(uvec2(pixel) + 15485863u), hash(uvec2(pixel) + 32452843u));
+    choices = vec2((start + k * uvec2(3859688306u, 3468523226u)) >> 8u) / 16777216.0;
+    return vec4((first_start(pixel) + k * uvec4(3117001274u, 2801104767u, 2517223199u, 2262111973u)) >> 8u) / 16777216.0;
+}
+#endif
 
 vec3 to_world(vec2 pixel, float depth) {
     vec4 p = u_clip_to_world * vec4(vec3(pixel * u_inv_size, depth) * 2.0 - 1.0, 1.0);
@@ -985,7 +997,8 @@ void main() {
     float square = 0.0;
     for (int s = 0; s < u_samples; ++s) {
         uint k = uint(u_first_sample + s);
-        vec4 u = first_numbers(pixel + 4099, k);
+        vec2 choices;
+        vec4 u = first_numbers(pixel + 4099, k, choices);
         rng = hash(uvec2(pixel) + uvec2(k * 6151u, k * 98317u));
 
         float t_volume = reach, in_volume = 0.0, total = 0.0;
@@ -1003,7 +1016,7 @@ void main() {
         if (total <= 0.0) continue;
 
         // One of them, by what it makes of the pixel: a face, what one encloses, or else the volume
-        float r = random() * total;
+        float r = choices.x * total;
         int   chosen = -1;
         bool  medium = false;
 #if TRANSLUCENT
@@ -1064,7 +1077,7 @@ void main() {
                 change = direct * (key - 1.0);
                 // Of what comes from around, by one of the two ways it is reflected
                 float p_mirror = mirror / (mirror + max(luminance(diffuse), 1.0e-4));
-                bool  mirrored = random() < p_mirror;
+                bool  mirrored = choices.y < p_mirror;
                 vec3  w = mirrored ? mirror_direction(N, V, u.xy) : cosine_direction(N, u.xy);
                 change += (path(P, w, media, offset, open) - environment(w)) * (mirrored ? vec3(mirror / p_mirror) : diffuse / (1.0 - p_mirror));
                 plain  /= opacity;
