@@ -95,6 +95,7 @@ static struct {
     GLuint layers_mean = 0;
     GLuint layers_fit = 0;
     GLuint layers_apply = 0;
+    GLuint layers_enlarge = 0;
     GLuint layers_carry = 0;
     GLuint layers_begin = 0;
     GLuint beside = 0;
@@ -1407,7 +1408,8 @@ static bool ensure_programs() {
     gl.layers_carry = program_create(filter, "#define PASS 10\n", "carry of the layers");
     gl.layers_begin = program_create(filter, "#define PASS 11\n", "begin of the layers");
     gl.beside  = program_create(filter, "#define PASS 12\n", "beside");
-    gl.failed  = !(gl.mean && gl.fit && gl.resolve && gl.carry && gl.begin && gl.shrink && gl.enlarge && gl.layers_mean && gl.layers_fit && gl.layers_apply && gl.layers_carry && gl.layers_begin && gl.beside);
+    gl.layers_enlarge = program_create(filter, "#define PASS 13\n", "enlarge of the layers");
+    gl.failed  = !(gl.layers_enlarge && gl.mean && gl.fit && gl.resolve && gl.carry && gl.begin && gl.shrink && gl.enlarge && gl.layers_mean && gl.layers_fit && gl.layers_apply && gl.layers_carry && gl.layers_begin && gl.beside);
     return !gl.failed;
 }
 
@@ -1549,7 +1551,7 @@ void shutdown() {
     followed = {};
     models   = {};
     if (!gl.vao && !gl.nodes.buf) return;
-    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_carry, gl.layers_begin, gl.beside}) glDeleteProgram(p);
+    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_enlarge, gl.layers_carry, gl.layers_begin, gl.beside}) glDeleteProgram(p);
     for (auto& translucent : gl.trace) for (auto& volumes : translucent) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
     for (Buffer* b : {&gl.nodes, &gl.children, &gl.solids, &gl.normals}) {
         glDeleteTextures(1, &b->tex);
@@ -2186,6 +2188,16 @@ Light trace(const Desc& desc) {
     };
 }
 
+// Into the target that is bound
+static void enlarge_layers(GLuint layers, int scale, GLuint radiance) {
+    Program p(gl.layers_enlarge);
+    p.texture("u_light",    GL_TEXTURE_2D, layers);
+    p.texture("u_radiance", GL_TEXTURE_2D, radiance);
+    p.set("u_scale", scale);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindTexture(GL_TEXTURE_2D, 0);        // The last, the other is bound over
+}
+
 void shade_layers(const Light& light, uint32_t radiance) {
     if (!light.layers || !radiance) return;
     GLint fbo = 0, viewport[4] = {};
@@ -2194,20 +2206,26 @@ void shade_layers(const Light& light, uint32_t radiance) {
     PUSH_GPU_SECTION("Light layers")
     if (!gl.fbo) glGenFramebuffers(1, &gl.fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, radiance, 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
     glBindVertexArray(gl.vao);
     glViewport(0, 0, gl.width, gl.height);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    uint32_t layers = light.layers;
+    if (light.layers_scale > 1) {
+        layers = gl.grids[0].guide.visibility;      // Of no use after its pass
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, layers, 0);
+        enlarge_layers(light.layers, light.layers_scale, radiance);
+    }
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, radiance, 0);
     // What is there and as much of it as the texture says, which may be less than nothing. The coverage stays
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
     glBlendFuncSeparate(GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE);
     {
         Program p(gl.layers_apply);
-        p.texture("u_light", GL_TEXTURE_2D, light.layers);
-        p.set("u_scale", (float)light.layers_scale);
+        p.texture("u_light", GL_TEXTURE_2D, layers);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindTexture(GL_TEXTURE_2D, 0);
     }

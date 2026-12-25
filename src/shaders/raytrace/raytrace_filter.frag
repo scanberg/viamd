@@ -44,6 +44,7 @@
 #define PASS_LAYERS_CARRY 10
 #define PASS_LAYERS_BEGIN 11
 #define PASS_BESIDE  12
+#define PASS_LAYERS_ENLARGE 13
 
 #if PASS < PASS_LAYERS_MEAN || PASS == PASS_BESIDE
 
@@ -532,7 +533,7 @@ void main() {
 #elif PASS == PASS_LAYERS_FIT
 
 // u_output 0, for a guide: the luminance of the one over the other and its variance. 1: the one over the other less 1, by how
-// much of it to use
+// much of it to use, and how opaque they are
 layout(location = 0) out vec4 out_ratio;
 
 uniform sampler2D u_guide;
@@ -662,22 +663,49 @@ void main() {
         fit_light  = mix(fit_light, min(fit_light, most), beside);
     }
     write(fit_light, fit_reference, variance);
+    if (u_output != 0) out_ratio.a = here.w;
 }
 
 #elif PASS == PASS_LAYERS_APPLY
 
 layout(location = 0) out vec4 out_ratio;
 
-uniform float u_scale;              // Pixels to one of the grid, along either side
+void main() { out_ratio = texelFetch(u_light, ivec2(gl_FragCoord.xy), 0); }
+
+#elif PASS == PASS_LAYERS_ENLARGE
+
+// That of the grid for all pixels, from those with what is drawn here: alike in the image to be scaled, or one surface would have the
+// light of another along its outline, and as opaque there as the rays found it. Along an outline these may pass by what is drawn, as a
+// surface is curved as it is drawn (isomesh.tese) and flat between its vertices for them
+layout(location = 0) out vec4 out_ratio;
+
+uniform sampler2D u_radiance;       // What is to be scaled, of all pixels
+uniform int u_scale;                // Pixels to one of the grid, along either side, which is the first of them
 
 void main() {
-    vec2  at = (gl_FragCoord.xy - 0.5) / u_scale, f = fract(at);
-    ivec2 q  = ivec2(at), last = textureSize(u_light, 0) - 1;
-    out_ratio = texelFetch(u_light, min(q, last), 0);
-    if (u_scale > 1.0) {
-        vec4 right = texelFetch(u_light, min(q + ivec2(1, 0), last), 0), above = texelFetch(u_light, min(q + ivec2(0, 1), last), 0);
-        out_ratio = mix(mix(out_ratio, right, f.x), mix(above, texelFetch(u_light, min(q + 1, last), 0), f.x), f.y);
+    ivec2 pixel = ivec2(gl_FragCoord.xy), corner = pixel / u_scale, last = textureSize(u_light, 0) - 1, last_pixel = textureSize(u_radiance, 0) - 1;
+    vec4  here = texelFetch(u_radiance, pixel, 0);
+    out_ratio = vec4(0.0);
+    if (here.a <= 0.0) return;
+    vec2  f = vec2(pixel - corner * u_scale) / float(u_scale);
+    float sum = 0.0;
+    // Between the four about it, as PASS_ENLARGE; where none of them is of this, any of the sixteen
+    for (int ring = 0; ring < 2 && sum < 0.01; ++ring) {
+        out_ratio = vec4(0.0);
+        sum = 0.0;
+        for (int y = -ring; y <= 1 + ring; ++y) for (int x = -ring; x <= 1 + ring; ++x) {
+            ivec2 q = clamp(corner + ivec2(x, y), ivec2(0), last);
+            vec4  there = texelFetch(u_radiance, min(q * u_scale, last_pixel), 0), ratio = texelFetch(u_light, q, 0);
+            vec4  d = here - there, s = here + there;
+            float unlike = dot(d, d) / dot(s, s), off = log((1.001 - there.a) / (1.001 - ratio.a));     // Of what they let through
+            vec2  a = abs(vec2(x, y) - f);
+            float w = ring == 0 ? (1.0 - a.x) * (1.0 - a.y) : exp(-dot(a, a));
+            w *= exp(-400.0 * unlike - 50.0 * off * off) + 1.0e-4;
+            out_ratio += w * ratio;
+            sum += w;
+        }
     }
+    out_ratio /= sum;
 }
 
 #else
