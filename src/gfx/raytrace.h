@@ -35,8 +35,7 @@ constexpr int GRID_SCALE_MAX = 4;           // Desc::moving_scale
 struct Settings {
     bool  enabled = false;
     int   bounces = 3;          // Surfaces a path may meet, 0: shadows and ambient occlusion alone
-    float bounce_light = 0.7f;  // How much they pass on of the light that their color reflects. At 1 what lies between surfaces of a
-                                // bright color is flooded with it, and glows
+    float bounce_light = 1.0f;  // How much they pass on of the light that their color reflects
     int   samples = 512;        // Per pixel, then it is done
     float frame_ms = 30.0f;     // The frames are to take: as many samples in each as fit
     bool  denoise = true;
