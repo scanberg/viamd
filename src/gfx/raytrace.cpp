@@ -81,24 +81,14 @@ struct Grid {
     } last;                     // That view
 };
 
+// Of raytrace_filter.frag
+enum FilterPass { MEAN, FIT, CARRY, BEGIN, SHRINK, ENLARGE, BESIDE, LAYERS_MEAN, LAYERS_FIT, LAYERS_CARRY, LAYERS_BEGIN, LAYERS_ENLARGE, LAYERS_APPLY, FILTER_PASSES };
+
 static struct {
     bool   failed = false;
     GLuint vao = 0;
     GLuint trace[2][2][VOLUMES_MAX + 1][3] = {};    // With copies, translucent faces, so many volumes, of the layers, only what these are: made when first used
-    GLuint mean = 0;
-    GLuint fit = 0;
-    GLuint resolve = 0;
-    GLuint carry = 0;
-    GLuint begin = 0;
-    GLuint shrink = 0;
-    GLuint enlarge = 0;
-    GLuint layers_mean = 0;
-    GLuint layers_fit = 0;
-    GLuint layers_apply = 0;
-    GLuint layers_enlarge = 0;
-    GLuint layers_carry = 0;
-    GLuint layers_begin = 0;
-    GLuint beside = 0;
+    GLuint filter[FILTER_PASSES] = {};
     GLuint fbo = 0;             // Of a target of others
     bool   rehearsing = false;  // Draws beside the targets (rehearse)
     bool   rehearsed[2][2][VOLUMES_MAX + 1] = {};   // For scenes of the kinds of 'trace'
@@ -1080,24 +1070,15 @@ static GLuint program_create(md_str_t frag, const char* defines, const char* nam
 
 static bool ensure_programs() {
     if (gl.failed) return false;
-    if (gl.mean) return true;
+    if (gl.vao) return true;
     glGenVertexArrays(1, &gl.vao);
-    const md_str_t filter = {(const char*)raytrace_filter_frag, raytrace_filter_frag_size};
-    gl.mean    = program_create(filter, "#define PASS 0\n", "mean");
-    gl.fit     = program_create(filter, "#define PASS 1\n", "fit");
-    gl.resolve = program_create(filter, "#define PASS 2\n", "resolve");
-    gl.carry   = program_create(filter, "#define PASS 3\n", "carry");
-    gl.begin   = program_create(filter, "#define PASS 4\n", "begin");
-    gl.shrink  = program_create(filter, "#define PASS 5\n", "shrink");
-    gl.enlarge = program_create(filter, "#define PASS 6\n", "enlarge");
-    gl.layers_mean  = program_create(filter, "#define PASS 7\n", "mean of the layers");
-    gl.layers_fit   = program_create(filter, "#define PASS 8\n", "fit of the layers");
-    gl.layers_apply = program_create(filter, "#define PASS 9\n", "light of the layers");
-    gl.layers_carry = program_create(filter, "#define PASS 10\n", "carry of the layers");
-    gl.layers_begin = program_create(filter, "#define PASS 11\n", "begin of the layers");
-    gl.beside  = program_create(filter, "#define PASS 12\n", "beside");
-    gl.layers_enlarge = program_create(filter, "#define PASS 13\n", "enlarge of the layers");
-    gl.failed  = !(gl.layers_enlarge && gl.mean && gl.fit && gl.resolve && gl.carry && gl.begin && gl.shrink && gl.enlarge && gl.layers_mean && gl.layers_fit && gl.layers_apply && gl.layers_carry && gl.layers_begin && gl.beside);
+    for (int i = 0; i < FILTER_PASSES; ++i) {
+        char defines[32], name[32];
+        snprintf(defines, sizeof(defines), "#define PASS %i\n", i);
+        snprintf(name, sizeof(name), "filter %i", i);
+        gl.filter[i] = program_create({(const char*)raytrace_filter_frag, raytrace_filter_frag_size}, defines, name);
+        gl.failed = gl.failed || !gl.filter[i];
+    }
     return !gl.failed;
 }
 
@@ -1237,7 +1218,7 @@ void shutdown() {
     if (followed.making.valid()) followed.making.wait();
     followed = {};
     if (!gl.vao && !gl.nodes.buf) return;
-    for (GLuint p : {gl.mean, gl.fit, gl.resolve, gl.carry, gl.begin, gl.shrink, gl.enlarge, gl.layers_mean, gl.layers_fit, gl.layers_apply, gl.layers_enlarge, gl.layers_carry, gl.layers_begin, gl.beside}) glDeleteProgram(p);
+    for (GLuint p : gl.filter) glDeleteProgram(p);
     for (auto& translucent : gl.trace) for (auto& volumes : translucent) for (auto& programs : volumes) for (GLuint p : programs) glDeleteProgram(p);
     for (Buffer* b : {&gl.nodes, &gl.children, &gl.solids, &gl.normals}) {
         glDeleteTextures(1, &b->tex);
@@ -1258,6 +1239,7 @@ struct Program {
     int    units = 0;
 
     explicit Program(GLuint p) : id(p) { glUseProgram(p); }
+    explicit Program(FilterPass pass) : Program(gl.filter[pass]) {}
     GLint at(const char* name) const { return glGetUniformLocation(id, name); }
     void set(const char* name, int v)           const { glUniform1i(at(name), v); }
     void set(const char* name, float v)         const { glUniform1f(at(name), v); }
@@ -1285,9 +1267,10 @@ static void draw_into(const Pair& target) {
 
 constexpr float LAYERS_ROUGHNESS = 0.3f;
 constexpr float LAYERS_F0 = 0.04f;
-// The light of the translucent is not carried far (CARRY_LAYERS), so while the view moves there is little of it in a pixel: a path in
-// each frame where there is less than one. That costs about a millisecond in a fast turn, so not where the parts are as many as this
-// already, for want of time
+// The samples a pixel is to have while the view moves, else it gets some whichever part it is in. More of the translucent, whose light is
+// not carried far (CARRY_LAYERS). That costs about a millisecond in a fast turn, so not where the parts are as many as this already, for
+// want of time
+constexpr float NEEDED = 0.5f;
 constexpr float LAYERS_NEEDED = 1.0f;
 constexpr int   PARTS_HURRIED = 8;
 static int units_used = 6;              // Of the textures
@@ -1348,7 +1331,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_parts", gl.parts);
     p.set("u_part", gl.part);
     p.texture("u_carried_light", GL_TEXTURE_2D, g.means.light);
-    p.set("u_needed", desc.moving ? MD_MAX(layers && gl.parts < PARTS_HURRIED ? MD_MAX(desc.needed, LAYERS_NEEDED) : desc.needed, 1.0e-3f) : 0.0f);
+    p.set("u_needed", !desc.moving ? 0.0f : layers && gl.parts < PARTS_HURRIED ? LAYERS_NEEDED : NEEDED);
     p.set("u_key_samples", key_samples(desc));
     p.set("u_key_everywhere", desc.moving && !desc.beside ? 1 : 0);
     if (scene.info.translucent) {
@@ -1460,7 +1443,7 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
     PUSH_GPU_SECTION("Carry")
     if (from) {
         const Turned keep = turned(desc, light_dir, *from);
-        Program p(gl.carry);
+        Program p(CARRY);
         set_input(p, desc, g, from->sum);
         p.texture("u_last_surface", GL_TEXTURE_2D, from->surface);
         p.set("u_to_last", md_float4x4_mul(from->last.view, md_float4x4_inverse(m.view)));
@@ -1476,7 +1459,7 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
         p.set("u_scale", g.scale);
         draw_into(g.means);
     }
-    Program p(gl.begin);
+    Program p(BEGIN);
     set_input(p, desc, g, g.means);
     p.set("u_any", from ? 1.0f : 0.0f);
     draw_into(g.fbo_begin);
@@ -1491,7 +1474,7 @@ static void begin_layers(const Desc& desc, const md_gl_lighting_t& light, float 
         add_samples(desc, light, environment, true, true);
         const md_float4x4_t to_last = md_float4x4_mul(from->last.view, md_float4x4_inverse(m.view));
         const md_float3_t middle = md_float3_set(0.5f * (scene.layers.min[0] + scene.layers.max[0]), 0.5f * (scene.layers.min[1] + scene.layers.max[1]), 0.5f * (scene.layers.min[2] + scene.layers.max[2]));
-        Program p(gl.layers_carry);
+        Program p(LAYERS_CARRY);
         p.texture("u_light",     GL_TEXTURE_2D, from->layers.light);
         p.texture("u_reference", GL_TEXTURE_2D, from->layers.reference);
         p.texture("u_features",  GL_TEXTURE_2D, from->layers.features);
@@ -1509,7 +1492,7 @@ static void begin_layers(const Desc& desc, const md_gl_lighting_t& light, float 
         p.set("u_worth", worth(g, *from));
         draw_into(g.layers.fbo_carry);
     }
-    Program p(gl.layers_begin);
+    Program p(LAYERS_BEGIN);
     p.texture("u_light",     GL_TEXTURE_2D, g.means.light);
     p.texture("u_reference", GL_TEXTURE_2D, g.means.visibility);
     p.texture("u_features",  GL_TEXTURE_2D, g.guide.visibility);
@@ -1525,28 +1508,20 @@ static void resolve(const Desc& desc) {
     constexpr float SCREEN_SPACE_ERROR = 0.12f;
     auto set_resolve = [&](const Program& p, bool on) {
         p.set("u_output", on ? 1 : 0);
-        p.set("u_expected", desc.prior ? SCREEN_SPACE_ERROR * SCREEN_SPACE_ERROR : 0.0f);
+        p.set("u_expected", SCREEN_SPACE_ERROR * SCREEN_SPACE_ERROR);
         p.set("u_strength", desc.occlusion_power);
         p.set("u_shadows", desc.shadows ? 1.0f : 0.0f);
     };
 
     {
-        Program p(gl.mean);
+        Program p(MEAN);
         set_input(p, desc, g, g.sum);
         p.set("u_even", 0.2f);
         draw_into(g.means);
     }
-    if (!desc.denoise) {
-        Program p(gl.resolve);
-        set_input(p, desc, g, g.means);
-        set_resolve(p, true);
-        draw_into(g.result);
-        return;
-    }
-
     PUSH_GPU_SECTION("Denoise")
     {
-        Program p(gl.fit);
+        Program p(FIT);
         set_input(p, desc, g, g.means);
         set_resolve(p, false);
         // There is none yet, but something has to be bound
@@ -1558,7 +1533,7 @@ static void resolve(const Desc& desc) {
         draw_into(g.guide);
     }
     {
-        Program p(gl.fit);
+        Program p(FIT);
         set_input(p, desc, g, g.means);
         set_resolve(p, true);
         p.texture("u_guide",          GL_TEXTURE_2D, g.guide.light);
@@ -1575,7 +1550,7 @@ static void resolve(const Desc& desc) {
 // The surfaces for the coarse grid
 static void shrink_surfaces(const Desc& desc) {
     const Grid& g = *gl.grid;
-    Program p(gl.shrink);
+    Program p(SHRINK);
     p.texture("u_depth",  GL_TEXTURE_2D, desc.gbuffer->depth);
     p.texture("u_normal", GL_TEXTURE_2D, desc.gbuffer->normal);
     p.set("u_scale", g.scale);
@@ -1588,7 +1563,7 @@ static void enlarge(const Desc& desc) {
     const Grid& all = gl.grids[0];
     PUSH_GPU_SECTION("Enlarge")
     glViewport(0, 0, gl.width, gl.height);
-    Program p(desc.beside ? gl.beside : gl.enlarge);
+    Program p(desc.beside ? BESIDE : ENLARGE);
     if (desc.beside) {
         p.texture("u_still_light",      GL_TEXTURE_2D, all.result.light);
         p.texture("u_still_visibility", GL_TEXTURE_2D, all.result.visibility);
@@ -1611,7 +1586,7 @@ static void resolve_layers(const Desc& desc) {
     const Grid& g = *gl.grid;
     PUSH_GPU_SECTION("Layers")
     {
-        Program p(gl.layers_mean);
+        Program p(LAYERS_MEAN);
         p.texture("u_light",     GL_TEXTURE_2D, g.layers.light);
         p.texture("u_reference", GL_TEXTURE_2D, g.layers.reference);
         p.texture("u_features",  GL_TEXTURE_2D, g.layers.features);
@@ -1619,7 +1594,7 @@ static void resolve_layers(const Desc& desc) {
         draw_into(g.means);
     }
     auto fit = [&](GLuint fbo, bool guided, int radius, bool output) {
-        Program p(gl.layers_fit);
+        Program p(LAYERS_FIT);
         p.texture("u_light",     GL_TEXTURE_2D, g.means.light);
         p.texture("u_reference", GL_TEXTURE_2D, g.means.visibility);
         p.texture("u_features",  GL_TEXTURE_2D, g.layers.features);
@@ -1630,15 +1605,11 @@ static void resolve_layers(const Desc& desc) {
         p.set("u_output", output ? 1 : 0);
         // The image has no shadows at all of its own
         constexpr float UNLIT_ERROR = 0.25f;
-        p.set("u_expected", desc.prior ? UNLIT_ERROR * UNLIT_ERROR : 0.0f);
+        p.set("u_expected", UNLIT_ERROR * UNLIT_ERROR);
         draw_into(fbo);
     };
-    if (desc.denoise) {
-        fit(g.guide.fbo, false, 2, false);
-        fit(g.layers.fbo_result, true, 6, true);
-    } else {
-        fit(g.layers.fbo_result, false, 0, true);
-    }
+    fit(g.guide.fbo, false, 2, false);
+    fit(g.layers.fbo_result, true, 6, true);
     POP_GPU_SECTION()
 }
 
@@ -1783,7 +1754,7 @@ Light trace(const Desc& desc) {
     }
 
     const bool other = key != gl.key || &g != gl.grid || desc.moving;               // than the last frame's
-    const bool carry = other && desc.carry && gl.key && (lit_key == gl.lit_key || desc.followed);   // what is seen, but from elsewhere, or as it moves
+    const bool carry = other && gl.key && (lit_key == gl.lit_key || desc.followed);   // what is seen, but from elsewhere, or as it moves
     // A view that stops is shown as it was while it moved, until each of its pixels has a sample: with those of some parts only, the parts
     // would be seen. Should it go on before that, then so does the light from there, which has more samples to it
     const bool stopped = other && !desc.moving && key == gl.key && gl.lit;
@@ -1802,7 +1773,7 @@ Light trace(const Desc& desc) {
     // Only between the parts are the sums of as many samples everywhere, but for what was carried over. The result stays until there
     // are a fifth more samples than it is of, or all of them: filtering takes as long as a few samples, and what so few add to many
     // is not seen
-    const float how[4] = {desc.denoise ? 1.0f : 0.0f, desc.prior ? 1.0f : 0.0f, desc.shadows ? 1.0f : 0.0f, desc.occlusion_power};
+    const float how[2] = {desc.shadows ? 1.0f : 0.0f, desc.occlusion_power};
     const uint64_t of = md_hash64(how, sizeof(how), key);
     const auto all = [&]() { return gl.samples >= desc.samples_max && !desc.moving; };
     const auto due = [&]() {
@@ -1838,7 +1809,7 @@ Light trace(const Desc& desc) {
             gl.part = 0;
             gl.samples += gl.part_samples;
         }
-        trace = desc.more && desc.more(desc.user) && !all() && !due();
+        trace = desc.more && desc.more() && !all() && !due();
     }
     if (other) {
         gl.key     = key;
@@ -1858,7 +1829,7 @@ Light trace(const Desc& desc) {
     }
 
     bool& rehearsed = gl.rehearsed[scene.info.copies > 0][scene.info.translucent > 0][scene.info.volumes];
-    if (!rehearsed && desc.carry && !desc.moving && gl.shown == &g) {
+    if (!rehearsed && !desc.moving && gl.shown == &g) {
         rehearse(desc, light, environment, light_dir);
         rehearsed = true;
     }
@@ -1876,7 +1847,7 @@ Light trace(const Desc& desc) {
 
 // Into the target that is bound
 static void enlarge_layers(GLuint layers, int scale, GLuint radiance) {
-    Program p(gl.layers_enlarge);
+    Program p(LAYERS_ENLARGE);
     p.texture("u_light",    GL_TEXTURE_2D, layers);
     p.texture("u_radiance", GL_TEXTURE_2D, radiance);
     p.set("u_scale", scale);
@@ -1910,7 +1881,7 @@ void shade_layers(const Light& light, uint32_t radiance) {
     glBlendEquation(GL_FUNC_ADD);
     glBlendFuncSeparate(GL_DST_COLOR, GL_ONE, GL_ZERO, GL_ONE);
     {
-        Program p(gl.layers_apply);
+        Program p(LAYERS_APPLY);
         p.texture("u_light", GL_TEXTURE_2D, layers);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindTexture(GL_TEXTURE_2D, 0);

@@ -22,7 +22,7 @@ struct ViewParam;
 // (md_gl_post_input_t::traced), and its noise is filtered until there is none (raytrace_filter.frag).
 //
 // When the view moves the samples go along with the surfaces they were found at, for as long as they are worth something: the lights
-// turn with the view (Desc::carry, raytrace.cpp).
+// turn with the view (raytrace.cpp).
 //
 // What light passes through (translucent surfaces and what they enclose, volumes through a transfer function) takes part as all
 // else does. It is not in the G-buffer but drawn over it, into its radiance, and what it is lit by is put there once it has been
@@ -38,8 +38,6 @@ struct Settings {
     float bounce_light = 1.0f;  // How much they pass on of the light that their color reflects
     int   samples = 512;        // Per pixel, then it is done
     float frame_ms = 30.0f;     // The frames are to take: as many samples in each as fit
-    bool  denoise = true;
-    bool  carry = true;         // The samples go along when the view moves
 };
 
 // ### THE SCENE ###
@@ -117,19 +115,15 @@ struct Desc {
     float bounce_light = 1.0f;      // As Settings
     int   samples = 1;              // Per pixel,
     int   parts   = 1;              // over so many: one part of the image each time
-    bool (*more)(void* user) = nullptr;     // Asked after those, of a view that stands still: whether there is time for as many again,
-    void* user = nullptr;                   // in this frame too. They are filtered once, at the end
+    bool (*more)() = nullptr;       // Asked after those, of a view that stands still: whether there is time for as many again, in this
+                                    // frame too. They are filtered once, at the end
     int   samples_max = 1024;
-    bool  denoise = true;
-    bool  prior = true;             // Screen space until it is certain; else all of it from the start
-    bool  carry = false;            // From another view of the same: with what was found from it, where that is in this one
-    int   carry_most = 24;          // Samples that is worth, at most: they stay among those of this view
+    int   carry_most = 24;          // Samples that what was found from the last view is worth, at most: they stay among those of this one
     bool  followed = false;         // The scene is another one than the last frame's, but the same elsewhere: with what was found all the same
     float moved = 0.0f;             // About how far, Å
     bool  moving = false;           // Another view is to come: samples for one part of the image and for what was not seen before,
                                     // and a quicker filter
     int   moving_scale = 2;         // While it moves: all of it for one pixel in so many along either side,
-    float needed = 0.5f;            // the samples a pixel has to have, else it has one whichever part it is in,
     int   key_samples = 1;          // and those of the key light, of all pixels: little of what was found before is still true
     bool  beside = false;           // Seen from a point beside that of the last view, which stands still and stays the last: the light is
                                     // what was found for that one, and samples are only of what it did not see

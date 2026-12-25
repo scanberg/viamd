@@ -521,7 +521,6 @@ static struct {
     int   fixed_parts = 1;
     int   fixed_pace_moving = 0;
     int   fixed_scale_moving = 0;       // 0: that of the pace
-    bool  no_prior = false;
 } ray_tracing;
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static void measure_frame_end();
@@ -785,8 +784,6 @@ int main(int argc, char** argv) {
     app_settings::bind(MD_STR_LIT("ray_tracing_bounce_light"), &state.visuals.ray_tracing.bounce_light);
     app_settings::bind(MD_STR_LIT("ray_tracing_samples"), &state.visuals.ray_tracing.samples);
     app_settings::bind(MD_STR_LIT("ray_tracing_frame_ms"), &state.visuals.ray_tracing.frame_ms);
-    app_settings::bind(MD_STR_LIT("ray_tracing_denoise"), &state.visuals.ray_tracing.denoise);
-    app_settings::bind(MD_STR_LIT("ray_tracing_carry"), &state.visuals.ray_tracing.carry);
     app_settings::bind(MD_STR_LIT("anti_aliasing"), &state.visuals.anti_aliasing.enabled);
     app_settings::bind_enum(MD_STR_LIT("anti_aliasing_mode"), &state.visuals.anti_aliasing.mode);
     app_settings::bind(MD_STR_LIT("taa_jitter_samples"), &state.visuals.temporal_aa.jitter_samples);
@@ -2212,11 +2209,6 @@ static void draw_main_menu(ApplicationState* data) {
                 machine_dirty |= ImGui::SliderInt("##samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
                 prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
                 machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
-                prop::row("denoise", "Filter the noise of the traced light, less the more samples there are.");
-                machine_dirty |= ImGui::Checkbox("##denoise", &rt.denoise);
-                prop::row("keep while moving", "The light found so far goes along with the surfaces when the view moves, and new light is traced for what comes into view.\n"
-                                               "Off: it starts over once the view stands still.");
-                machine_dirty |= ImGui::Checkbox("##carry", &rt.carry);
                 prop::row("progress");
                 if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
                 else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : "waits for the view to stand still");
@@ -7551,7 +7543,7 @@ static constexpr int    RAY_TRACING_PACE_FIRST = 2;         // of a view: what t
 
 // Between the slices of a view that stands still (raytrace::Desc::more): one at a time on the GPU, so that a frame ends when its time
 // is up, or as soon as someone wants another view. What was asked of the GPU can not be taken back
-static bool ray_tracing_more(void*) {
+static bool ray_tracing_more() {
     auto& v = ray_tracing.still_view;
     glFinish();
     const md_tick_t now = md_tick_now();
@@ -7659,7 +7651,7 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
         rt.follows_late = false;
         if (!rt.follows) return false;      // Else this may be the frame in which they come to rest, somewhere else (playback_stride)
     }
-    if (rt.follows_late || !ray_tracing_on(state) || !state->visuals.ray_tracing.carry) return false;
+    if (rt.follows_late || !ray_tracing_on(state)) return false;
     if (volumes_hash(state) != rt.volumes) return false;
     const uint64_t scene = ray_tracing_scene(state, meshes);
     if (scene == rt.scene) return false;
@@ -7739,9 +7731,6 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .scene_key = scene,
         .bounces = settings.bounces,
         .bounce_light = settings.bounce_light,
-        .denoise = settings.denoise,
-        .prior = !rt.no_prior,
-        .carry = settings.carry,
     };
     if (lens.on) {
         // By that of the view from the middle, which has all of its samples
@@ -7796,7 +7785,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     }
     if (scene != rt.scene) return {};
     // While the view moves the light goes along, once there is some
-    const bool goes_on = settings.carry && (rt.traced.light || follows);
+    const bool goes_on = rt.traced.light || follows;
     const bool moving  = goes_on && rt.still < STILL_FRAMES;
     if (rt.still < STILL_FRAMES && !goes_on) return {};
 

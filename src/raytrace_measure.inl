@@ -7,13 +7,12 @@
 // size and the matrices in name.view, once it has its samples. Keys:
 //   rt        1: ray traced (default), 0: not
 //   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, blight (of the light those
-//             pass on, 0 to 1), denoise,
-//             prior (0: none of the screen space light)
+//             pass on, 0 to 1)
 //   shadows, ao   0: without the one or the other
 //   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, or with `frame` of the box, turned, the middle moved
 //   ortho     1: without perspective
 //   turn      Degrees the camera turns in each of `steps` frames, to yaw, before n samples are taken there: after `before` samples of
-//             where it began. zoom, pan: likewise closer by so much of the distance, and to the side by so many Å. carry: 0, nothing goes along; mpace: which of RAY_TRACING_PACES_MOVING, mscale:
+//             where it began. zoom, pan: likewise closer by so much of the distance, and to the side by so many Å. mpace: which of RAY_TRACING_PACES_MOVING, mscale:
 //             pixels to one of the grid.
 //             n 0, with quick: the last frame that turns
 //   play      The trajectory plays in each of the `steps` frames, so many of its frames in a second of 60 of them, from `frame` on. In use
@@ -257,14 +256,12 @@ static void measure_update(ApplicationState* state) {
     const int steps = (int)one.get("steps", 0);
     m.turned = steps > 0 ? -1 : 0;
     v.ray_tracing.samples = steps > 0 ? 100000 : (int)one.get("n", 256);
-    v.ray_tracing.carry = one.get("carry", 1) != 0.0;
     v.ray_tracing.bounces = (int)one.get("bounces", 3);
     v.ray_tracing.bounce_light = (float)one.get("blight", raytrace::Settings{}.bounce_light);
     v.dof.enabled  = one.get("dof", 0) != 0.0;
     v.dof.aperture = (float)one.get("aperture", 1.0);
     state->view.lens = {(float)one.get("lx", 0), (float)one.get("ly", 0)};
     lens.off = one.get("post", 0) != 0.0;
-    v.ray_tracing.denoise = one.get("denoise", 1) != 0.0;
     v.shadows.enabled = one.get("shadows", 1) != 0.0;
     v.ssao.enabled = one.get("ao", 1) != 0.0;
     const bool quick = one.get("quick", 0) != 0.0;
@@ -277,7 +274,6 @@ static void measure_update(ApplicationState* state) {
     ray_tracing.fixed_parts   = MD_MAX((int)one.get("parts", 1), 1);
     ray_tracing.fixed_pace_moving = MD_CLAMP((int)one.get("mpace", 4), 0, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING) - 1);
     ray_tracing.fixed_scale_moving = (int)one.get("mscale", 0);
-    ray_tracing.no_prior  = one.get("prior", 0) == 0.0;
     if (one.keys.count("frame")) state->animation.frame = one.get("frame", 0);
     measure_view(state, one, steps);
     state->view.camera = state->view.target;

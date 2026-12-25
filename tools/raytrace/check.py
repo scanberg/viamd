@@ -3,7 +3,7 @@
 
     check.py <viamd> [<viamd of before>] [--out <dir>] [--only <scene>,...] [--keys <key=value>,...]
 
-Each scene is drawn from a few samples, filtered as in use, and from many and unfiltered, which is right but for a little noise:
+Each scene is drawn from a few samples and from many, of which the filters leave next to all as it is, right but for a little noise:
 their root mean square difference (of 255, where something is drawn) is to be below the limit of the scene. That finds coarse errors
 of the filters, and none that both have. The finer check is another application to compare with, as of before a change: what is not to
 change the images is to be below the limit there. What is to change them can be switched off for it by further keys, of
@@ -50,7 +50,7 @@ def draw(app, name, out, keys="", few_only=False):
     sections += [f"[Representation]\nName=r{i}\nFilter=\nEnabled=1\n{r}" for i, r in enumerate(representations)]
     workspace.write_text("\n\n".join(sections) + "\n")
     view = f"dist={distance},yaw=20" + (f",{keys}" if keys else "")
-    images = [f"few:n=4,quick=1,{view}"] + ([] if few_only else [f"many:n=160,denoise=0,quick=1,{view}"])
+    images = [f"few:n=4,quick=1,{view}"] + ([] if few_only else [f"many:n=400,quick=1,{view}"])
     subprocess.run([HERE / "measure.sh", app, workspace, out / name, *images], capture_output=True, env={**os.environ, "T": "90"})
     log = (out / name / "run/log.txt").read_text(errors="replace")
     errors = [line[:160] for line in log.splitlines() if "GPU Hang" in line or "GL_INVALID" in line or "Failed to" in line]

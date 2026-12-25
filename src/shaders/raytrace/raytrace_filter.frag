@@ -11,8 +11,7 @@
 //                  al., "Nonlinearly Weighted First-order Regression for Denoising Monte Carlo Renderings", 2016). Run twice:
 //                  a small one of all that is around is the guide; it tells a wide one what differs by more than the noise
 //                  explains (the distance of non-local means, less what the noise has in it), as over the edge of a shadow.
-//   PASS_RESOLVE   How much of it takes the place of what screen space gave: the more, the less uncertain it is. Within the wide
-//                  fit, or alone where nothing is filtered.
+//                  This comes with how much of it takes the place of what screen space gave: the more, the less uncertain it is.
 //
 //   PASS_CARRY     What was found from the last view, at the surfaces of this one: where they were on screen, if they were. As means
 //                  and the samples they are worth: fewer the more the light has turned with the view, and what was seen at a
@@ -31,25 +30,25 @@
 // As the samples add up the uncertainty goes to zero, and with it both what is taken from other pixels and what is left of screen
 // space: it converges to the traced light itself.
 
+// As raytrace.cpp
 #define PASS_MEAN    0
 #define PASS_FIT     1
-#define PASS_RESOLVE 2
-#define PASS_CARRY   3
-#define PASS_BEGIN   4
-#define PASS_SHRINK  5
-#define PASS_ENLARGE 6
-#define PASS_LAYERS_MEAN  7
-#define PASS_LAYERS_FIT   8
-#define PASS_LAYERS_APPLY 9
-#define PASS_LAYERS_CARRY 10
-#define PASS_LAYERS_BEGIN 11
-#define PASS_BESIDE  12
-#define PASS_LAYERS_ENLARGE 13
+#define PASS_CARRY   2
+#define PASS_BEGIN   3
+#define PASS_SHRINK  4
+#define PASS_ENLARGE 5
+#define PASS_BESIDE  6
+#define PASS_LAYERS_MEAN    7
+#define PASS_LAYERS_FIT     8
+#define PASS_LAYERS_CARRY   9
+#define PASS_LAYERS_BEGIN   10
+#define PASS_LAYERS_ENLARGE 11
+#define PASS_LAYERS_APPLY   12
 
-#if PASS < PASS_LAYERS_MEAN || PASS == PASS_BESIDE
+#if PASS < PASS_LAYERS_MEAN
 
 // Of either: the light (RGB), the variance of its luminance, negative without a sample; the visibility of the surroundings, that
-// of the key light, the variance of each. After PASS_RESOLVE md_gl_post_input_t::traced
+// of the key light, the variance of each. At last md_gl_post_input_t::traced
 layout(location = 0) out vec4 out_light;
 layout(location = 1) out vec4 out_visibility;
 
@@ -101,10 +100,39 @@ float same_surface(Surface a, Surface b, float reach, float power) {
     return pow(max(dot(a.N, b.N), 0.0), power) * exp(-abs(dot(a.N, b.P - a.P)) / reach);
 }
 
+#if PASS == PASS_CARRY || PASS == PASS_BESIDE
+uniform usampler2D u_last_surface;  // PASS_BEGIN
+uniform vec4  u_last_unproject;     // As u_unproject
+
+// What two textures of the last view have at a pixel of it, of the surface at P there: between the four about it, those that are of this
+// surface. Returns how much of the four that is, which the sums are of. away: how far off it the surface may be, by itself
+float last_view(sampler2D light_of, sampler2D seen_of, vec2 at, vec3 P, vec3 N, float away, out vec4 light, out vec4 seen) {
+    ivec2 corner = ivec2(floor(at)), last = textureSize(light_of, 0) - 1;
+    vec2  f = at - vec2(corner);
+    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective) + away, found = 0.0;
+    light = seen = vec4(0.0);
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
+        uvec2 surface = texelFetch(u_last_surface, q, 0).xy;
+        float z = uintBitsToFloat(surface.x);
+        if (z == 0.0) continue;
+        vec3  Q = vec3(((vec2(q) + 0.5) * u_last_unproject.xy + u_last_unproject.zw) * mix(1.0, -z, u_perspective), z);
+        if (abs(dot(N, Q - P)) > reach || dot(N, decode_normal(vec2(surface.y & 0xFFFFu, surface.y >> 16u) / 65535.0)) < 0.8) continue;
+        vec2  a = mix(1.0 - f, f, vec2(o));
+        float w = a.x * a.y;
+        light += w * texelFetch(light_of, q, 0);
+        seen  += w * texelFetch(seen_of, q, 0);
+        found += w;
+    }
+    return found;
+}
+#endif
+
 // ### ###
 
-#if PASS == PASS_FIT || PASS == PASS_RESOLVE
-uniform float u_expected;       // The variance screen space has: how far off it is, squared. 0: none of it is kept
+#if PASS == PASS_FIT
+uniform float u_expected;       // The variance screen space has: how far off it is, squared
 uniform float u_strength;       // The power of the ambient occlusion
 uniform float u_shadows;        // 0: the key light is left as it is
 uniform int   u_output;         // What is written: 0, for a guide, the luminance of the light, the visibilities and the depth along
@@ -116,7 +144,7 @@ void write(vec4 light, vec4 seen, float z) {
         seen  = vec4(light.w, seen.zw, 0.0);
         light = values;
     } else {
-        vec3  share = light.w < 0.0 ? vec3(0.0) : u_expected > 0.0 ? u_expected / (u_expected + vec3(light.w, seen.zw)) : vec3(1.0);
+        vec3  share = light.w < 0.0 ? vec3(0.0) : u_expected / (u_expected + vec3(light.w, seen.zw));
         float ao    = clamp(seen.x, 0.0, 1.0);
         light = vec4(light.rgb * (u_strength == 1.0 ? 1.0 : pow(max(ao, 1.0e-3), u_strength - 1.0)), share.x);
         seen  = vec4(pow(ao, u_strength), seen.y, share.y, share.z * u_shadows);
@@ -271,11 +299,9 @@ void main() {
 
 #elif PASS == PASS_CARRY
 
-uniform usampler2D u_last_surface;  // PASS_BEGIN
 uniform mat4  u_to_last;            // View space to that of the last view
 uniform mat4  u_last_proj;          // From there, without the jitter
 uniform mat4  u_proj;               // Of this view, likewise
-uniform vec4  u_last_unproject;     // As u_unproject
 uniform float u_most;               // Samples it may be worth
 uniform vec2  u_keep;               // How much of them is still true: of the light, of the visibility of the key light
 uniform float u_worth;              // Samples of this grid to one of the last
@@ -283,8 +309,6 @@ uniform int   u_followed;           // 1: the surfaces moved by themselves too
 uniform float u_moved;              // about so far (raytrace::Desc::moved)
 uniform sampler2D u_velocity;       // of the G-buffer, of which is
 uniform int   u_scale;              // one pixel in so many here
-
-vec2 unpack_normal(uint e) { return vec2(e & 0xFFFFu, e >> 16u) / 65535.0; }
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
@@ -301,7 +325,7 @@ void main() {
     vec2  size = vec2(textureSize(u_light, 0)), ratio = size / vec2(textureSize(u_depth, 0));
     vec2  at = (to.xy / to.w * 0.5 + 0.5) * size - 0.5;
     at += (vec2(pixel) + 0.5) * ratio - (from.xy / from.w * 0.5 + 0.5) * size;
-    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective);
+    float away = 0.0;
     if (u_followed != 0) {
         // The same, but as it was drawn: across the view it is known how it moved, and along it about how far it may have
         vec2 v = texelFetch(u_velocity, min(pixel * u_scale, textureSize(u_velocity, 0) - 1), 0).xy;
@@ -309,27 +333,10 @@ void main() {
         vec2 across = (by - at) * abs(u_last_unproject.xy) * mix(1.0, -P.z, u_perspective);
         at = by;
         P.xy += across;
-        reach += max(length(across), 2.0 * u_moved);
+        away  = max(length(across), 2.0 * u_moved);
     }
-    ivec2 corner = ivec2(floor(at)), last = textureSize(u_light, 0) - 1;
-    vec2  f = at - vec2(corner);
-
-    vec4  light = vec4(0.0), seen = vec4(0.0);
-    float found = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
-        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
-        uvec2 surface = texelFetch(u_last_surface, q, 0).xy;
-        float z = uintBitsToFloat(surface.x);
-        if (z == 0.0) continue;
-        vec3  Q = vec3(((vec2(q) + 0.5) * u_last_unproject.xy + u_last_unproject.zw) * mix(1.0, -z, u_perspective), z);
-        if (abs(dot(N, Q - P)) > reach || dot(N, decode_normal(unpack_normal(surface.y))) < 0.8) continue;
-        vec2  a = mix(1.0 - f, f, vec2(o));
-        float w = a.x * a.y;
-        light += w * texelFetch(u_light, q, 0);
-        seen  += w * texelFetch(u_visibility, q, 0);
-        found += w;
-    }
+    vec4  light, seen;
+    float found = last_view(u_light, u_visibility, at, P, N, away, light, seen);
     if (found < 0.01 || light.w <= 0.0) return;
 
     float before = abs(dot(N, u_perspective > 0.5 ? normalize(P) : vec3(0.0, 0.0, 1.0)));
@@ -389,35 +396,15 @@ Surface coarse_surface_at(ivec2 q) {
 
 #if PASS == PASS_BESIDE
 
-uniform sampler2D  u_still_light;       // Its result, of all pixels
-uniform sampler2D  u_still_visibility;
-uniform usampler2D u_last_surface;      // As PASS_CARRY
-uniform mat4  u_to_last;
+uniform sampler2D u_still_light;        // Its result, of all pixels
+uniform sampler2D u_still_visibility;
+uniform mat4  u_to_last;                // As PASS_CARRY
 uniform mat4  u_last_proj;
-uniform vec4  u_last_unproject;
 
-void beside(ivec2 pixel, Surface here) {
-    vec3  P = (u_to_last * vec4(here.P, 1.0)).xyz, N = mat3(u_to_last) * here.N;
-    vec4  to = u_last_proj * vec4(P, 1.0);
-    vec2  at = (to.xy / to.w * 0.5 + 0.5) * vec2(textureSize(u_still_light, 0)) - 0.5;
-    ivec2 corner = ivec2(floor(at)), last = textureSize(u_still_light, 0) - 1;
-    vec2  f = at - vec2(corner);
-    float reach = 1.5 * abs(u_last_unproject.y) * mix(1.0, -P.z, u_perspective), found = 0.0;
-    vec4  light = vec4(0.0), seen = vec4(0.0);
-    for (int i = 0; i < 4; ++i) {
-        ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
-        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
-        uvec2 surface = texelFetch(u_last_surface, q, 0).xy;
-        float z = uintBitsToFloat(surface.x);
-        if (z == 0.0) continue;
-        vec3  Q = vec3(((vec2(q) + 0.5) * u_last_unproject.xy + u_last_unproject.zw) * mix(1.0, -z, u_perspective), z);
-        if (abs(dot(N, Q - P)) > reach || dot(N, decode_normal(vec2(surface.y & 0xFFFFu, surface.y >> 16u) / 65535.0)) < 0.8) continue;
-        vec2  a = mix(1.0 - f, f, vec2(o));
-        float w = a.x * a.y;
-        light += w * texelFetch(u_still_light, q, 0);
-        seen  += w * texelFetch(u_still_visibility, q, 0);
-        found += w;
-    }
+void beside(Surface here) {
+    vec3 P = (u_to_last * vec4(here.P, 1.0)).xyz, N = mat3(u_to_last) * here.N;
+    vec4 to = u_last_proj * vec4(P, 1.0), light, seen;
+    float found = last_view(u_still_light, u_still_visibility, (to.xy / to.w * 0.5 + 0.5) * vec2(textureSize(u_still_light, 0)) - 0.5, P, N, 0.0, light, seen);
     if (found <= 0.0) return;
     float share = smoothstep(0.0, 0.5, found);
     out_light      = mix(out_light, light / found, share);
@@ -459,15 +446,8 @@ void main() {
         out_visibility = seen / sum * vec4(1.0, 1.0, sure, sure);
     }
 #if PASS == PASS_BESIDE
-    beside(pixel, here);
+    beside(here);
 #endif
-}
-
-#elif PASS == PASS_RESOLVE
-
-void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    write(texelFetch(u_light, pixel, 0), texelFetch(u_visibility, pixel, 0), 0.0);
 }
 
 #endif
@@ -538,10 +518,10 @@ layout(location = 0) out vec4 out_ratio;
 
 uniform sampler2D u_guide;
 uniform int   u_guided;
-uniform int   u_radius;             // 0: the pixel alone
+uniform int   u_radius;
 uniform int   u_sparse;             // As PASS_FIT
 uniform int   u_output;
-uniform float u_expected;           // How far off the image is without, squared. 0: none of it is kept
+uniform float u_expected;           // How far off the image is without, squared
 
 const float FEW = 2.0;              // Pixels alike, itself among them
 
@@ -549,7 +529,7 @@ void write(vec3 light, vec3 reference, float variance) {
     if (u_output == 0) {
         out_ratio = vec4(luminance(light) / max(luminance(reference), DARK), variance, 0.0, 0.0);
     } else {
-        float share = u_expected > 0.0 ? u_expected / (u_expected + variance) : 1.0;
+        float share = u_expected / (u_expected + variance);
         // A channel with nothing in it has nothing to be scaled either
         vec3  ratio = max(light, 0.0) / max(reference, vec3(DARK));
         out_ratio = vec4((min(ratio, 8.0) - 1.0) * share * smoothstep(vec3(0.0), vec3(4.0 * DARK), reference), 0.0);
@@ -609,10 +589,6 @@ void main() {
         }
         if (sum.w >= 0.0) write(sum.rgb, reference.rgb, sum.w);
         else              out_ratio = u_output == 0 ? vec4(1.0, -1.0, 0.0, 0.0) : vec4(0.0);
-        return;
-    }
-    if (u_radius == 0) {
-        write(light.rgb, reference.rgb, light.w);
         return;
     }
 
