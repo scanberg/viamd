@@ -36,10 +36,15 @@ struct VdwSurfaceData {
     uint64_t colors_version = 0;
     uint64_t sphere_hash = 0;
     uint32_t num_spheres = 0;
+    std::vector<float>    spheres;          // xyz and radius, as they are on the GPU
+    std::vector<uint32_t> sphere_colors;
 
     // The points colouring it, sorted by the cell of the grid they are in
     uint64_t point_hash = 0;
     uint32_t num_points = 0;
+    std::vector<float>    points;           // xyz and value, area and exponent, and the cells, as they are on the GPU
+    std::vector<float>    point_weights;
+    std::vector<uint32_t> cells;
     ColorScaleSpan span = {};
     float grid_origin[3] = {};
     float grid_cell = 1.0f;
@@ -238,24 +243,49 @@ static void update_spheres(VdwSurfaceRepresentation* v, const md_system_t& sys, 
     upload_buffer(d, BUF_SPHERE,       GL_RGBA32F, s.data(),    s.size() * sizeof(float));
     upload_buffer(d, BUF_SPHERE_COLOR, GL_RGBA8,   col.data(),  col.size() * sizeof(uint32_t));
     upload_buffer(d, BUF_SPHERE_ATOM,  GL_R32UI,   atom.data(), atom.size() * sizeof(uint32_t));
+    d->spheres       = std::move(s);
+    d->sphere_colors = std::move(col);
     d->version++;
+}
+
+// The colour of a sphere as a whole, coloured by the points: the mean of theirs, each by how much its Gaussian has of the sphere's
+// surface. fallback: of one that none reaches
+static uint32_t mean_color(const VdwSurfaceRepresentation& v, const float sphere[4], uint32_t fallback) {
+    const VdwSurfaceData* d = v.data;
+    int lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) {
+        const float reach = sphere[3] + d->grid_cell;
+        lo[k] = MD_CLAMP((int)floorf((sphere[k] - reach - d->grid_origin[k]) / d->grid_cell), 0, d->grid_dim[k] - 1);
+        hi[k] = MD_CLAMP((int)floorf((sphere[k] + reach - d->grid_origin[k]) / d->grid_cell), 0, d->grid_dim[k] - 1);
+    }
+    const float beg = v.color_scale.range_beg, ext = v.color_scale.range_end - beg;
+    float sum[3] = {}, weight = 0.0f;
+    for (int z = lo[2]; z <= hi[2]; ++z) for (int y = lo[1]; y <= hi[1]; ++y) for (int x = lo[0]; x <= hi[0]; ++x) {
+        const uint32_t* cell = &d->cells[2 * (size_t)((z * d->grid_dim[1] + y) * d->grid_dim[0] + x)];
+        for (uint32_t o = cell[0]; o < cell[0] + cell[1]; ++o) {
+            const float* p = &d->points[4 * (size_t)o];
+            const float* w = &d->point_weights[2 * (size_t)o];
+            const float dx = p[0] - sphere[0], dy = p[1] - sphere[1], dz = p[2] - sphere[2];
+            const float off = sqrtf(dx * dx + dy * dy + dz * dz) - sphere[3];
+            const float g = w[0] * expf(-w[1] * off * off);
+            if (!(g > 0.0f)) continue;
+            const ImVec4 c = ImPlot::SampleColormap(ext != 0.0f ? MD_CLAMP((p[3] - beg) / ext, 0.0f, 1.0f) : 0.5f, v.color_scale.colormap);
+            sum[0] += g * c.x;  sum[1] += g * c.y;  sum[2] += g * c.z;
+            weight += g;
+        }
+    }
+    return weight > 0.0f ? ImGui::ColorConvertFloat4ToU32(ImVec4(sum[0] / weight, sum[1] / weight, sum[2] / weight, 1.0f)) : fallback;
 }
 
 void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn, void* user) {
     const VdwSurfaceData* d = v.data;
-    if (!d || d->num_spheres == 0 || !d->buf[BUF_SPHERE]) return;
-    std::vector<float>    spheres(4 * (size_t)d->num_spheres);
-    std::vector<uint32_t> colors(d->num_spheres);
-    glBindBuffer(GL_COPY_READ_BUFFER, d->buf[BUF_SPHERE]);
-    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)(spheres.size() * sizeof(float)), spheres.data());
-    glBindBuffer(GL_COPY_READ_BUFFER, d->buf[BUF_SPHERE_COLOR]);
-    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, (GLsizeiptr)(colors.size() * sizeof(uint32_t)), colors.data());
-    glBindBuffer(GL_COPY_READ_BUFFER, 0);
-
+    if (!d || d->num_spheres == 0) return;
+    const bool by_points = v.quantity != MD_ATTRIBUTE_INVALID && d->num_points > 0;
     std::vector<md_gl_solid_t> solids(d->num_spheres);
     for (size_t i = 0; i < solids.size(); ++i) {
-        const float* s = &spheres[4 * i];
-        solids[i] = {.p0 = {s[0], s[1], s[2]}, .radius = s[3], .p1 = {s[0], s[1], s[2]}, .color0 = colors[i], .p2 = {s[0], s[1], s[2]}, .color1 = colors[i]};
+        const float*   s = &d->spheres[4 * i];
+        const uint32_t c = by_points ? mean_color(v, s, d->sphere_colors[i]) : d->sphere_colors[i];
+        solids[i] = {.p0 = {s[0], s[1], s[2]}, .radius = s[3], .p1 = {s[0], s[1], s[2]}, .color0 = c, .p2 = {s[0], s[1], s[2]}, .color1 = c};
     }
     fn(user, solids.data(), solids.size(), nullptr);
 }
@@ -446,6 +476,9 @@ static void update_points(VdwSurfaceRepresentation* v, const md_system_t& sys, c
     for (int k = 0; k < 3; ++k) { d->grid_origin[k] = g.origin[k]; d->grid_dim[k] = g.dim[k]; }
     d->grid_cell = g.cell;
     d->num_points = (uint32_t)n;
+    d->points        = std::move(p);
+    d->point_weights = std::move(w);
+    d->cells         = std::move(cells);
 
     // the span of what is shown: of the values at the points (diffused), the 1st to 99th percentile
     if (!shown.empty()) {

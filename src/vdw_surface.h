@@ -88,8 +88,7 @@ ColorScaleSpan vdw_surface_span(const VdwSurfaceRepresentation& v);
 // A hash of what the image depends on, for the lazy rendering
 uint64_t vdw_surface_hash(const VdwSurfaceRepresentation& v);
 
-// Its spheres, for ray tracing (md_gl_capture_begin), in the colours of the atoms whatever it is coloured by. Read back from the
-// GPU: not for every frame
+// Its spheres, for ray tracing (md_gl_capture_begin): each of one colour, the atom's or the mean of the points on it
 void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn, void* user);
 
 // Into the G-buffer, picking as the atoms (atom_base + the atom's index), with
