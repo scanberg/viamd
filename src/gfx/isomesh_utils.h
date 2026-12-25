@@ -19,7 +19,7 @@
 // A frame is five passes over the meshes (isomesh.frag: two layers peeled exactly, the stochastic depth behind them, the
 // transmittance in front of each of those and where the ray entered what it is in there, the radiance times visibility), each a
 // program of its own, into a target of a sample per pixel, and one pass into the mean that also puts it over the caller's target
-// (once the mean is kept, or while it changes from frame to frame, that alone), all over the pixels the surfaces' bounds cover. The mean
+// (once the mean is kept, or in the first frame of a view, that alone), all over the pixels the surfaces' bounds cover. The mean
 // antialiases the edges: it is of the caller's jittered projections, or when there are none (proj as proj_no_jitter) of a
 // jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 24 for the history.
 //
@@ -109,7 +109,6 @@ struct Target {
     uint32_t frame = 0;         // frames in the mean
     uint32_t first = 0;         // the first of them in the sequence of thresholds: goes on from one view to the next
     uint64_t hash = 0;          // of what the mean is of
-    bool     changed = false;   // that was another one in the last frame than before
     uint64_t triangles = 0;     // of all the surfaces, before they are divided
 };
 

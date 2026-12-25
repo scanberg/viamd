@@ -232,11 +232,11 @@ float intersect_solid(int i, vec3 o, vec3 d, out int code, out float leaving, ou
     return t;
 }
 
-// 24 bits as a whole number, which a float holds exactly up to there: not to be rounded, as half more is not
 vec3 srgb_to_linear(vec3 s) {
     return mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), s));
 }
 
+// 24 bits as a whole number, which a float holds exactly up to there: not to be rounded, as half more is not
 vec3 unpack_color(float c) {
     uint u = uint(c);
     vec3 s = vec3(u & 255u, (u >> 8u) & 255u, u >> 16u) / 255.0;

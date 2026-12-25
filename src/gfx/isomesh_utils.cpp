@@ -87,7 +87,6 @@ static struct {
     GLuint fbo = 0;     // onto the caller's target
     bool   ok  = false;
     bool   rehearsed[Pass_Count][2] = {};   // drawn both flat and not, without media and with them (they have other targets)
-    bool   rehearsed_passing = false;       // the mean's program, onto the caller's target alone
 } gl;
 
 // A blue noise threshold map, n x n (a power of two), toroidal: the rank of each pixel in a void and cluster
@@ -318,7 +317,6 @@ void shutdown() {
     gl.tex_blue_noise = 0;
     gl.ok = false;
     memset(gl.rehearsed, 0, sizeof(gl.rehearsed));
-    gl.rehearsed_passing = false;
 }
 
 bool mesh_upload(Mesh* mesh, const float* position, const float* normal, size_t stride, uint32_t vertex_count, const uint32_t* index, uint32_t index_count) {
@@ -980,11 +978,9 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     }
 
     const uint64_t hash = desc_hash(desc);
-    const bool changed = hash != t->hash;
-    // One that has changed twice in a row goes on changing: its mean is not kept, as the next frame would not use it
-    const bool passing = changed && t->changed;
-    t->changed = changed;
-    if (changed) {
+    // The first frame of a view is not kept for the mean: while the view moves the next one would not use it
+    const bool passing = hash != t->hash;
+    if (passing) {
         t->hash  = hash;
         t->first += t->frame;   // other thresholds than the last view had: the same ones would stand still on a scene that moves
         t->frame = 0;
@@ -1224,14 +1220,13 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         PUSH_GPU_SECTION("Mean")
         const uint32_t next = 1 - t->cur;
         // Over the caller's target alone. The two of the mean are not even attached, or the GPU would load and store them
-        auto bind_passing = [&]() {
+        if (passing) {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
             glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, desc.render_target.color, 0);
             const GLenum last_of_three[3] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
             glDrawBuffers(3, last_of_three);
-            return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-        };
-        if (passing) composited = bind_passing();
+            composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
         const bool kept = !composited;
         if (kept) {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
@@ -1267,15 +1262,6 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         glBindVertexArray(gl.vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         if (composited) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-        if (composited && kept && !gl.rehearsed_passing) {
-            if (bind_passing()) {
-                glViewport(-2, -2, 1, 1);
-                glDrawArrays(GL_TRIANGLES, 0, 3);
-                glViewport(0, 0, (GLsizei)w, (GLsizei)h);
-            }
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-            gl.rehearsed_passing = true;
-        }
         for (int unit = 0; unit < 6; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_SCISSOR_TEST);
         if (composited) glDisable(GL_BLEND);
