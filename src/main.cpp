@@ -639,6 +639,7 @@ static void apply_visual_settings(void* user_data) {
     state->settings.render_scale = MD_CLAMP(state->settings.render_scale, RENDER_SCALE_MIN, 1.0f);
     v.shadows.softness = MD_CLAMP(v.shadows.softness, SHADOW_SOFTNESS_MIN, SHADOW_SOFTNESS_MAX);
     v.ray_tracing.bounces  = MD_CLAMP(v.ray_tracing.bounces, 0, RAY_TRACING_BOUNCES_MAX);
+    v.ray_tracing.bounce_light = MD_CLAMP(v.ray_tracing.bounce_light, 0.0f, 1.0f);
     v.ray_tracing.samples  = MD_CLAMP(v.ray_tracing.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX);
     v.ray_tracing.frame_ms = MD_CLAMP(v.ray_tracing.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX);
     if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < MD_GL_SHADING_COUNT)) look.shading.mode = factory.shading.mode;
@@ -776,6 +777,7 @@ int main(int argc, char** argv) {
     app_settings::bind(MD_STR_LIT("occlusion_temporal"), &state.visuals.occlusion_temporal);
     app_settings::bind(MD_STR_LIT("ray_tracing"), &state.visuals.ray_tracing.enabled);
     app_settings::bind(MD_STR_LIT("ray_tracing_bounces"), &state.visuals.ray_tracing.bounces);
+    app_settings::bind(MD_STR_LIT("ray_tracing_bounce_light"), &state.visuals.ray_tracing.bounce_light);
     app_settings::bind(MD_STR_LIT("ray_tracing_samples"), &state.visuals.ray_tracing.samples);
     app_settings::bind(MD_STR_LIT("ray_tracing_frame_ms"), &state.visuals.ray_tracing.frame_ms);
     app_settings::bind(MD_STR_LIT("ray_tracing_denoise"), &state.visuals.ray_tracing.denoise);
@@ -2170,6 +2172,15 @@ static void draw_main_menu(ApplicationState* data) {
                     ImGui::SetNextItemWidth(-FLT_MIN);
                     machine_dirty |= ImGui::SliderInt("##rt_bounces", &rt.bounces, 0, RAY_TRACING_BOUNCES_MAX, rt.bounces == 1 ? "%d bounce" : "%d bounces", ImGuiSliderFlags_AlwaysClamp);
                     ImGui::SetItemTooltip("How many surfaces the light may meet on its way. 0: shadows and ambient occlusion alone.");
+                    if (rt.bounces > 0) {
+                        prop::row("bounced light", "How much surfaces pass on to each other of the light that their colors reflect.\n"
+                                                   "The more, the brighter and the more colored what lies between them: with all of it, bright colors glow there.");
+                        float percent = 100.0f * rt.bounce_light;
+                        if (ImGui::SliderFloat("##rt_bounce_light", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+                            rt.bounce_light = 0.01f * percent;
+                            machine_dirty = true;
+                        }
+                    }
                     prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
                     machine_dirty |= ImGui::SliderInt("##rt_samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
                     prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
@@ -7716,6 +7727,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .occlusion_power = state->visuals.ssao.intensity * 0.2f,     // as ambient occlusion of the screen has it
         .scene_key = scene,
         .bounces = settings.bounces,
+        .bounce_light = settings.bounce_light,
         .denoise = settings.denoise,
         .prior = !rt.no_prior,
         .carry = settings.carry,

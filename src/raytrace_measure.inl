@@ -6,7 +6,8 @@
 // md_gl_post_input_t::traced has them; name.layers: what the image of the translucent is scaled by, less 1) with the
 // size and the matrices in name.view, once it has its samples. Keys:
 //   rt        1: ray traced (default), 0: not
-//   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, denoise,
+//   n         Samples per pixel in all, spp: of a frame, parts: of the image, one in each frame, bounces, blight (of the light those
+//             pass on, 0 to 1), denoise,
 //             prior (0: none of the screen space light)
 //   shadows, ao   0: without the one or the other
 //   dist, yaw, cx, cy, cz   The camera: this far from the middle of the atoms, or with `frame` of the box, turned, the middle moved
@@ -257,6 +258,7 @@ static void measure_update(ApplicationState* state) {
     v.ray_tracing.samples = steps > 0 ? 100000 : (int)one.get("n", 256);
     v.ray_tracing.carry = one.get("carry", 1) != 0.0;
     v.ray_tracing.bounces = (int)one.get("bounces", 3);
+    v.ray_tracing.bounce_light = (float)one.get("blight", raytrace::Settings{}.bounce_light);
     v.dof.enabled  = one.get("dof", 0) != 0.0;
     v.dof.aperture = (float)one.get("aperture", 1.0);
     state->view.lens = {(float)one.get("lx", 0), (float)one.get("ly", 0)};

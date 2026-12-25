@@ -35,6 +35,8 @@ constexpr int GRID_SCALE_MAX = 4;           // Desc::moving_scale
 struct Settings {
     bool  enabled = false;
     int   bounces = 3;          // Surfaces a path may meet, 0: shadows and ambient occlusion alone
+    float bounce_light = 0.7f;  // How much they pass on of the light that their color reflects. At 1 what lies between surfaces of a
+                                // bright color is flooded with it, and glows
     int   samples = 512;        // Per pixel, then it is done
     float frame_ms = 30.0f;     // The frames are to take: as many samples in each as fit
     bool  denoise = true;
@@ -117,6 +119,7 @@ struct Desc {
     float occlusion_power = 1.0f;   // Of the ambient occlusion, 1: as it is
     uint64_t scene_key = 0;         // Of the scene: another starts it over, as does another view or light
     int   bounces = 0;
+    float bounce_light = 1.0f;      // As Settings
     int   samples = 1;              // Per pixel,
     int   parts   = 1;              // over so many: one part of the image each time
     bool (*more)(void* user) = nullptr;     // Asked after those, of a view that stands still: whether there is time for as many again,

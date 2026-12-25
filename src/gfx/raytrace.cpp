@@ -1645,6 +1645,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_ground", light.ground_radiance * environment);
     p.set("u_linear_colors", desc.shading.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
     p.set("u_bounces", desc.bounces);
+    p.set("u_bounce_light", desc.bounce_light);
     p.set("u_samples", gl.part_samples);
     p.set("u_first_sample", gl.first + gl.samples);
     p.set("u_parts", gl.parts);
@@ -2042,7 +2043,7 @@ Light trace(const Desc& desc) {
     // What the samples are of
     const auto& m = desc.view->matrix.curr;
     uint64_t key = md_hash64(&light, sizeof(light), desc.scene_key);
-    const float lit[4] = {environment, desc.shading.light, desc.light_radius, (float)desc.bounces};
+    const float lit[5] = {environment, desc.shading.light, desc.light_radius, (float)desc.bounces, desc.bounce_light};
     key = md_hash64(lit, sizeof(lit), key);
     const float look[5] = {(float)desc.shading.mode, (float)desc.shading.colors, desc.shading.ambient, desc.shading.specular, desc.shadows ? 1.0f : 0.0f};
     key = md_hash64(look, sizeof(look), key);

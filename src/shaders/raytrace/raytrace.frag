@@ -63,6 +63,7 @@ uniform float u_light_radius;           // Its angular radius
 uniform vec3  u_light_irradiance;
 uniform vec3  u_sky;
 uniform vec3  u_ground;
+uniform float u_bounce_light;           // How much surfaces pass on of the light that their color reflects
 uniform float u_linear_colors;
 
 uniform int   u_bounces;                // Surfaces a path may meet
@@ -559,7 +560,7 @@ void surface(int i, vec3 p, vec3 d, out vec3 n, out vec3 albedo) {
     if (copy >= 0) n = normalize(m.x.xyz * n.x + m.y.xyz * n.y + m.z.xyz * n.z);
 #endif
     // 1 - F0 of the material: the rest is its highlight, which is not followed
-    albedo = unpack_color(color) * 0.96;
+    albedo = unpack_color(color) * (0.96 * u_bounce_light);
 }
 
 // ### DIRECTIONS ###
