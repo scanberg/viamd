@@ -623,7 +623,7 @@ void main() {
     // Where one surface ends before another a pixel has some of each, and is like none beside it. Its light is between theirs by as
     // much as its normal is: from all close by then
     Fit alike = Fit(0.0, vec2(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), 0.0), close = alike;
-    float r = float(u_radius), spread = 1.0 / (0.72 * r * r), pixels = 0.0;
+    float r = float(u_radius), spread = 1.0 / (0.72 * r * r), pixels = 0.0, beside = 0.0;
     for (int y = -u_radius; y <= u_radius; ++y) for (int x = -u_radius; x <= u_radius; ++x) {
         float d2 = float(x * x + y * y);
         ivec2 q  = pixel + ivec2(x, y);
@@ -632,7 +632,8 @@ void main() {
         vec4 l = texelFetch(u_light, q, 0);
         if (l.w < 0.0) continue;
         vec4  p = texelFetch(u_reference, q, 0), f = texelFetch(u_features, q, 0) / p.w;
-        float w = exp(-d2 * spread) * same_layers(here, f, 1.0);
+        float same = same_layers(here, f, 1.0), w = exp(-d2 * spread) * same;
+        if (d2 <= 5.0 && f.z < here.z) beside = max(beside, 1.0 - same);
         if (guided) {
             float d = texelFetch(u_guide, q, 0).x - guide.x;
             w *= exp(-max(d * d - 2.0 * noise, 0.0) * guard);
@@ -652,6 +653,13 @@ void main() {
         fit_light     = mix(fit_light, close_light, few);
         fit_reference = mix(fit_reference, close_reference, few);
         variance      = mix(variance, close_variance, few);
+    }
+    if (beside > 0.0) {
+        // What is drawn may be the edge of a nearer surface, which the rays pass by as above. A channel that the one behind has little of
+        // may be many times as bright in its light, and the other's color not be scaled by that: by no more than both are, as bright as here
+        float own = luminance(fit_light) / max(luminance(fit_reference), DARK), both = luminance(close.l1) / max(luminance(close.r1), DARK * close.s1);
+        vec3  most = close.l1 / max(close.r1, vec3(DARK * close.s1)) * (own / max(both, DARK)) * fit_reference;
+        fit_light  = mix(fit_light, min(fit_light, most), beside);
     }
     write(fit_light, fit_reference, variance);
 }
