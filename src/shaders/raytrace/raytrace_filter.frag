@@ -692,15 +692,15 @@ layout(location = 2) out vec4 out_features;
 uniform vec4  u_unproject, u_last_unproject;
 uniform float u_near, u_last_near;
 uniform float u_perspective;
-uniform mat4  u_proj;               // Without the jitter, as all here
 uniform mat4  u_to_last;            // View space to that of the last view
-uniform mat4  u_from_last;
-uniform mat4  u_last_proj;
-uniform vec3  u_middle;             // Of all layers, in this view: where they are taken to be until it is known
+uniform mat4  u_last_proj;          // Without the jitter, as all here
+uniform vec3  u_middle;             // Of all layers, in this view
+uniform sampler2D u_here;           // What there is in each pixel now, as the features
 uniform float u_most;
 uniform float u_keep;
 uniform float u_worth;
-uniform vec2  u_size;               // Of the grid of this view, the last may have had another
+
+const float ALIKE = 0.5;            // Of the same layers (same_layers), at least
 
 vec3 point_at(vec2 pixel, vec4 unproject, float near, float t) {
     vec3 d = vec3((pixel + 0.5) * unproject.xy + unproject.zw, -1.0);
@@ -716,48 +716,36 @@ void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy), last = textureSize(u_light, 0) - 1;
     out_light = out_reference = out_features = vec4(0.0);
 
-    // Where on screen is what is here now? Known is only where what was there is: from a guess, on by what it is off
-    float middle = -u_middle.z - u_near, middle_last = -(u_to_last * vec4(u_middle, 1.0)).z - u_last_near;
-    vec2  last_size = vec2(textureSize(u_light, 0));
-    vec2  at = pixel_of(u_last_proj, last_size, (u_to_last * vec4(point_at(vec2(pixel), u_unproject, u_near, middle), 1.0)).xyz);
-    vec4  there = vec4(0.0);        // The features at it
-    vec3  P;                        // This view
-    float off = 1.0e9;
-    for (int i = 0; i < 4 && off > 0.25; ++i) {
-        ivec2 q = ivec2(round(at));
-        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) return;
-        float n = texelFetch(u_light, q, 0).w;
-        there = n > 0.0 ? texelFetch(u_features, q, 0) / n : vec4(0.0);
-        P = (u_from_last * vec4(point_at(at, u_last_unproject, u_last_near, there.z > 0.0 ? there.z : middle_last), 1.0)).xyz;
-        vec2 miss = vec2(pixel) - pixel_of(u_proj, u_size, P);
-        off = length(miss);
-        at += miss * last_size / u_size;
-    }
-    if (off > 1.0) return;
+    // Where it was on screen, by the layer that makes most of the pixel. That of a volume alone is taken to be in the middle of all
+    vec4  here = texelFetch(u_here, pixel, 0);
+    float middle = -u_middle.z - u_near;
+    vec3  P = (u_to_last * vec4(point_at(vec2(pixel), u_unproject, u_near, here.z > 0.0 ? here.z : middle), 1.0)).xyz;
+    vec2  at = pixel_of(u_last_proj, vec2(textureSize(u_light, 0)), P);
+    // As it would have been seen there. Where another layer has come in front, or gone, the light there was of something else
+    vec3  N = mat3(u_to_last) * vec3(here.xy, sqrt(max(1.0 - dot(here.xy, here.xy), 0.0)));
+    vec4  there = vec4(N.xy, here.z > 0.0 ? distance(P, point_at(at, u_last_unproject, u_last_near, 0.0)) : 0.0, here.w);
 
     ivec2 corner = ivec2(floor(at));
     vec2  f = at - vec2(corner);
-    vec4  light = vec4(0.0), reference = vec4(0.0), features = vec4(0.0);
+    vec4  light = vec4(0.0), reference = vec4(0.0);
     float found = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 o = ivec2(i & 1, i >> 1), q = corner + o;
         if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, last))) continue;
         vec4  l = texelFetch(u_light, q, 0);
         if (l.w == 0.0) continue;
-        vec4  g = texelFetch(u_features, q, 0);
+        float same = same_layers(there, texelFetch(u_features, q, 0) / l.w, 1.0);
+        if (same < ALIKE) continue;
         vec2  a = mix(1.0 - f, f, vec2(o));
-        float w = a.x * a.y * same_layers(there, g / l.w, 1.0);
+        float w = a.x * a.y * same;
         light     += w * l;
         reference += w * texelFetch(u_reference, q, 0);
-        features  += w * g;
         found     += w;
     }
     if (found < 0.01 || light.w <= 0.0) return;
-    features /= light.w;
-    vec3 N = mat3(u_from_last) * vec3(features.xy, sqrt(max(1.0 - dot(features.xy, features.xy), 0.0)));
     out_light     = vec4(light.rgb / light.w, min(light.w / found * u_worth, u_most) * u_keep);
     out_reference = reference / light.w;
-    out_features  = vec4(N.xy, features.z > 0.0 ? distance(P, point_at(vec2(pixel), u_unproject, u_near, 0.0)) : 0.0, features.w);
+    out_features  = here;
 }
 
 #else

@@ -37,6 +37,9 @@
 #ifndef LAYERS
 #define LAYERS 0
 #endif
+#ifndef LOOK
+#define LOOK 0          // 1: of the layers only what there is in each pixel (out_features), no light
+#endif
 
 uniform sampler2D      u_depth;
 uniform sampler2D      u_normal;
@@ -91,10 +94,14 @@ uniform float u_shadows;                // 0: the key light reaches all of them
 uniform vec3  u_layers_min;             // The box around them
 uniform vec3  u_layers_max;
 
+#if LOOK
+layout(location = 0) out vec4 out_features;
+#else
 layout(location = 0) out vec4 out_light;        // The radiance as traced (RGB), samples
 layout(location = 1) out vec4 out_reference;    // With nothing in the way, the luminance of the difference squared
 layout(location = 2) out vec4 out_features;     // Summed as they are: the mean of the faces' normals (view space, xy), how far the one
                                                 // is that makes the most of the pixel, and what they hide
+#endif
 #else
 layout(location = 0) out vec4 out_light;        // The light over pi (RGB), samples
 layout(location = 1) out vec4 out_visibility;   // Of the surroundings, of the key light, the luminance of the light squared,
@@ -909,7 +916,14 @@ vec3 smooth_normal(int solid, vec3 o, vec3 d, out vec3 lift) {
 
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+#if LOOK
+    // Not discarded: in a pass without blending others are lost with those pixels, in the OpenGL of macOS
+    out_features = vec4(0.0);
+#define NOTHING_THERE return
+#else
+#define NOTHING_THERE discard
     if (!has_path(pixel)) discard;
+#endif
 
     // The ray of the camera to the surface in the G-buffer, or as far as there is
     vec3  o = to_world(gl_FragCoord.xy, 0.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
@@ -917,7 +931,7 @@ void main() {
     vec3  d = (end - o) / reach, V = -d;
     vec3  inv = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1.0e-9);
     vec3  a = (u_layers_min - o) * inv, b = (u_layers_max - o) * inv, lo = min(a, b), hi = max(a, b);
-    if (max(max(lo.x, lo.y), max(lo.z, 0.0)) > min(min(hi.x, hi.y), min(hi.z, reach + OFFSET))) discard;
+    if (max(max(lo.x, lo.y), max(lo.z, 0.0)) > min(min(hi.x, hi.y), min(hi.z, reach + OFFSET))) NOTHING_THERE;
 
     // What of the pixel each face makes, and what it encloses from there on; and what passes all up to behind it
     vec3  features = vec3(0.0);
@@ -986,9 +1000,11 @@ void main() {
     }
 #endif
 #if VOLUMES == 0
-    if (weights <= 0.0) discard;
+    if (weights <= 0.0) NOTHING_THERE;
 #endif
-    out_features = vec4(weights > 0.0 ? vec3(features.xy / weights, features.z) : vec3(0.0), 1.0 - passes) * float(u_samples);
+    out_features = vec4(weights > 0.0 ? vec3(features.xy / weights, features.z) : vec3(0.0), 1.0 - passes);
+#if !LOOK
+    out_features *= float(u_samples);
 
     // The light of a point all around, where nothing is in the way
     vec3 around = u_light_irradiance / (4.0 * PI) + 0.5 * (u_sky + u_ground);
@@ -1094,6 +1110,7 @@ void main() {
     }
     out_light     = vec4(light, float(u_samples));
     out_reference = vec4(reference, square);
+#endif
 }
 
 #endif

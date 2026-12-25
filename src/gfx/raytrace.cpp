@@ -58,6 +58,7 @@ struct Layers {
     GLuint fbo = 0;
     GLuint fbo_result = 0;
     GLuint fbo_carry = 0;       // Three textures of others
+    GLuint fbo_look = 0;        // Another one
 };
 
 // The pixels the light is found for: those of the G-buffer, or while the view moves one in so many along either side
@@ -83,7 +84,7 @@ struct Grid {
 static struct {
     bool   failed = false;
     GLuint vao = 0;
-    GLuint trace[2][2][VOLUMES_MAX + 1][2] = {};    // With copies, translucent faces, so many volumes, of the layers: made when first used
+    GLuint trace[2][2][VOLUMES_MAX + 1][3] = {};    // With copies, translucent faces, so many volumes, of the layers, only what these are: made when first used
     GLuint mean = 0;
     GLuint fit = 0;
     GLuint resolve = 0;
@@ -1411,12 +1412,13 @@ static bool ensure_programs() {
 }
 
 // That for the scene there is, 0 if it failed
-static GLuint trace_program(bool layers) {
-    GLuint& program = gl.trace[scene.info.copies > 0][scene.info.translucent > 0][scene.info.volumes][layers];
+static GLuint trace_program(bool layers, bool look) {
+    const int volumes = look ? 0 : (int)scene.info.volumes;
+    GLuint& program = gl.trace[scene.info.copies > 0][scene.info.translucent > 0][volumes][look ? 2 : layers];
     if (!program && !gl.failed) {
         char defines[128];
-        snprintf(defines, sizeof(defines), "#define COPIES %i\n#define TRANSLUCENT %i\n#define VOLUMES %i\n#define LAYERS %i\n", scene.info.copies > 0, scene.info.translucent > 0,
-                 (int)scene.info.volumes, layers);
+        snprintf(defines, sizeof(defines), "#define COPIES %i\n#define TRANSLUCENT %i\n#define VOLUMES %i\n#define LAYERS %i\n#define LOOK %i\n", scene.info.copies > 0, scene.info.translucent > 0,
+                 volumes, layers, look);
         program = program_create({(const char*)raytrace_frag, raytrace_frag_size}, defines, "trace");
         gl.failed = !program;
     }
@@ -1466,6 +1468,7 @@ static void layers_free(Layers& l) {
     glDeleteFramebuffers(1, &l.fbo);
     glDeleteFramebuffers(1, &l.fbo_result);
     glDeleteFramebuffers(1, &l.fbo_carry);
+    glDeleteFramebuffers(1, &l.fbo_look);
     l = {};
 }
 
@@ -1525,6 +1528,10 @@ static Grid& ensure_grid(int scale) {
         texture_create(&l.result,    GL_RGBA16F, g.width, g.height);
         fbo_create(&l.fbo, l.light, l.reference, l.features);
         fbo_create(&l.fbo_carry, g.means.light, g.means.visibility, g.guide.visibility);
+        glGenFramebuffers(1, &l.fbo_look);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_look);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.guide.light, 0);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
         glGenFramebuffers(1, &l.fbo_result);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_result);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.result, 0);
@@ -1618,12 +1625,13 @@ static int key_samples(const Desc& desc) {
     return desc.moving ? desc.key_samples : gl.part_samples;
 }
 
-static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float environment, bool layers) {
+// Or of the layers only what there is in each pixel (look), into the guide, which has no use until the light is filtered
+static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float environment, bool layers, bool look = false) {
     const auto& m = desc.view->matrix.curr;
     const Grid& g = *gl.grid;
     const md_float4x4_t view_to_world = md_float4x4_inverse(m.view);
 
-    const GLuint program = trace_program(layers);
+    const GLuint program = trace_program(layers, look);
     if (!program) return;
     Program p(program);
     p.texture("u_depth",    GL_TEXTURE_2D, g.depth  ? g.depth  : desc.gbuffer->depth);
@@ -1659,7 +1667,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
         p.texture("u_normals", GL_TEXTURE_BUFFER, gl.normals.tex);
         glUniform1fv(p.at("u_density"), (GLsizei)scene.densities.size(), scene.densities.data());
     }
-    for (size_t i = 0; i < scene.volumes.size(); ++i) {
+    for (size_t i = 0; i < scene.volumes.size() && !look; ++i) {
         const Volume& v = scene.volumes[i];
         const auto at = [](const char* name, size_t k) {
             static char text[64];
@@ -1688,11 +1696,15 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
         p.set("u_layers_max", md_float3_set(scene.layers.max[0], scene.layers.max[1], scene.layers.max[2]));
     }
 
-    glEnable(GL_BLEND);
-    glBlendEquation(GL_FUNC_ADD);
-    glBlendFunc(GL_ONE, GL_ONE);
-    draw_into(layers ? g.layers.fbo : g.sum.fbo);
-    glDisable(GL_BLEND);
+    if (look) {
+        draw_into(g.layers.fbo_look);
+    } else {
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendFunc(GL_ONE, GL_ONE);
+        draw_into(layers ? g.layers.fbo : g.sum.fbo);
+        glDisable(GL_BLEND);
+    }
     units_used = MD_MAX(units_used, p.units);
 }
 
@@ -1783,31 +1795,30 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
     POP_GPU_SECTION()
 }
 
-static void begin_layers(const Desc& desc, md_float3_t light_dir, const Grid* from) {
+static void begin_layers(const Desc& desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir, const Grid* from) {
     const auto& m = desc.view->matrix.curr;
     const Grid& g = *gl.grid;
     PUSH_GPU_SECTION("Carry layers")
     if (from) {
+        add_samples(desc, light, environment, true, true);
         const md_float4x4_t to_last = md_float4x4_mul(from->last.view, md_float4x4_inverse(m.view));
         const md_float3_t middle = md_float3_set(0.5f * (scene.layers.min[0] + scene.layers.max[0]), 0.5f * (scene.layers.min[1] + scene.layers.max[1]), 0.5f * (scene.layers.min[2] + scene.layers.max[2]));
         Program p(gl.layers_carry);
         p.texture("u_light",     GL_TEXTURE_2D, from->layers.light);
         p.texture("u_reference", GL_TEXTURE_2D, from->layers.reference);
         p.texture("u_features",  GL_TEXTURE_2D, from->layers.features);
+        p.texture("u_here",      GL_TEXTURE_2D, g.guide.light);
         p.set("u_unproject", unproject(g, m.proj_no_jitter));
         p.set("u_last_unproject", unproject(*from, from->last.proj_no_jitter));
         p.set("u_near", desc.view->clip_planes.near);
         p.set("u_last_near", from->last.near);
         p.set("u_perspective", is_perspective(m.proj) ? 1.0f : 0.0f);
-        p.set("u_proj", proj_on(g, m.proj_no_jitter));
         p.set("u_to_last", to_last);
-        p.set("u_from_last", md_float4x4_inverse(to_last));
         p.set("u_last_proj", proj_on(*from, from->last.proj_no_jitter));
         p.set("u_middle", md_float4x4_mul_float3(m.view, middle, 1.0f));
         p.set("u_most", (float)desc.carry_most);
         p.set("u_keep", turned(desc, light_dir, *from).layers);
         p.set("u_worth", worth(g, *from));
-        p.set("u_size", (float)g.width, (float)g.height);
         draw_into(g.layers.fbo_carry);
     }
     Program p(gl.layers_begin);
@@ -1956,7 +1967,7 @@ static void rehearse(Desc desc, const md_gl_lighting_t& light, float environment
     begin_surfaces(desc, light_dir, from);
     add_samples(desc, light, environment, false);
     if (scene_has_layers()) {
-        begin_layers(desc, light_dir, from);
+        begin_layers(desc, light, environment, light_dir, from);
         add_samples(desc, light, environment, true);
     }
     resolve(desc);
@@ -1988,7 +1999,7 @@ static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float
     add_samples(desc, light, environment, false);
     POP_GPU_SECTION()
     if (layers) {
-        begin_layers(desc, light_dir, still);
+        begin_layers(desc, light, environment, light_dir, still);
         PUSH_GPU_SECTION("Trace layers")
         add_samples(desc, light, environment, true);
         POP_GPU_SECTION()
@@ -2124,7 +2135,7 @@ Light trace(const Desc& desc) {
         add_samples(desc, light, environment, false);
         POP_GPU_SECTION()
         if (layers) {
-            if (other && first) begin_layers(desc, light_dir, from);
+            if (other && first) begin_layers(desc, light, environment, light_dir, from);
             PUSH_GPU_SECTION("Trace layers")
             add_samples(desc, light, environment, true);
             POP_GPU_SECTION()
