@@ -7613,7 +7613,7 @@ static bool ray_tracing_detail_off(const raytrace::Tolerance& now) {
 }
 
 static constexpr size_t RAY_TRACING_SOLIDS_MAX = 5000000;           // which take 350 MB, and half a second to make,
-static constexpr size_t RAY_TRACING_SOLIDS_MAX_FOLLOWED = 400000;   // and in every frame
+static constexpr size_t RAY_TRACING_SOLIDS_MAX_FOLLOWED = 300000;   // and in every frame, 6 ms
 
 static bool ray_tracing_on(const ApplicationState* state) {
     return state->visuals.ray_tracing.enabled;
@@ -7680,12 +7680,12 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
     if (!rt.follows) rt.follows_ms = 0.0f;
     if (!rt.follows || ray_tracing_detail_off(tolerance)) rt.detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
     // First, as OpenGL on macOS waits for the GPU where a capture begins: they are grouped meanwhile
-    if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || raytrace::scene_wants_meshes()) {
+    if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || !rt.follows) {
         isomesh::Surface* all = nullptr;
         for (const isomesh::Surface* some : {meshes.opaque, meshes.translucent}) {
             for (size_t i = 0; i < md_array_size(some); ++i) md_array_push(all, some[i], frame_alloc);
         }
-        raytrace::meshes_follow(isomesh::capture_begin(all, md_array_size(all), raytrace::scene_add_mesh));
+        raytrace::meshes_follow(isomesh::capture(all, md_array_size(all)));
         rt.meshes = key;
     }
     raytrace::scene_begin(rt.detail.solids);
@@ -7708,12 +7708,7 @@ static void ray_tracing_followed() {
     rt.captured = 0;
     const md_tick_t began = md_tick_now();
     md_gl_capture_read();
-    if (!raytrace::scene_follow(rt.detail.used)) {
-        raytrace::scene_end(rt.detail.used);
-        raytrace::scene_made(true);
-        raytrace::scene_take();
-        rt.meshes = 0;
-    }
+    raytrace::scene_follow(rt.detail.used);
     const float ms = (float)md_tick_to_milliseconds(md_tick_now() - began);
     rt.follows_ms = rt.follows_ms > 0.0f ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.01f;     // The first may have to be made
     rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_samples == 0;
@@ -8792,8 +8787,8 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
         }
     }
     if (later) return;
-    isomesh::capture(meshes.opaque,      md_array_size(meshes.opaque),      raytrace::scene_add_mesh);
-    isomesh::capture(meshes.translucent, md_array_size(meshes.translucent), raytrace::scene_add_mesh);
+    isomesh::capture(meshes.opaque,      md_array_size(meshes.opaque))(raytrace::scene_add_mesh);
+    isomesh::capture(meshes.translucent, md_array_size(meshes.translucent))(raytrace::scene_add_mesh);
 }
 
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same

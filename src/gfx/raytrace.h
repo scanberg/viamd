@@ -85,16 +85,12 @@ void scene_end(const Tolerance& tolerance = {});
 bool scene_made(bool wait = false);         // Whether it can be taken
 void scene_take();
 void scene_drop();                          // Or not
-// In place of the end, from frame to frame as the atoms move: the solids given (scene_add) are those traced, but elsewhere by now, and
-// so may their copies be. They stay grouped as they are, where they are as many, which takes a fraction of the time. The meshes and the
-// volumes stay, and are not given again. False when there is no scene yet: then it has to be made
-bool scene_follow(const Tolerance& tolerance = {});
-// Before that: other meshes in the place of those there are, by scene_add_mesh from give, which is called on another thread. They are
-// made there too, more quickly than those of the end and slower to trace. scene_follow waits for them
-void meshes_follow(std::function<void()> give);
-
-// Whether it needs them, although they are the same: a scene that has not followed the atoms yet
-bool scene_wants_meshes();
+// In place of the end and the taking, for one frame in which the atoms move: at once, and slower to trace. The volumes stay, and so do
+// the meshes unless there are other ones
+void scene_follow(const Tolerance& tolerance = {});
+// Before that: these, by what is given to give, which is called on another thread. They are made there too, scene_follow waits for them
+using MeshFn = std::function<void(const Mesh&)>;
+void meshes_follow(std::function<void(MeshFn)> give);
 
 struct SceneInfo {
     size_t spheres = 0, capsules = 0, triangles = 0;

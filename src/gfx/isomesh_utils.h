@@ -191,9 +191,7 @@ void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& 
 double coarser_moving(const Mesh& mesh, const md_float4x4_t& model, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height);
 
 // The triangles of the surfaces in world space, the opaque and the translucent, each with the color at its middle and what it
-// encloses, for ray tracing (raytrace::scene_add_mesh). Read back from the GPU
-void capture(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh));
-// Only read back: what is returned gives them, on any thread
-std::function<void()> capture_begin(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh));
+// encloses, for ray tracing. They are read back from the GPU, and what is returned gives them, on any thread
+std::function<void(std::function<void(const raytrace::Mesh&)>)> capture(const Surface* surfaces, size_t num_surfaces);
 
 }  // namespace isomesh

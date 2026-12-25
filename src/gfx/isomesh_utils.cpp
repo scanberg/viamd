@@ -771,10 +771,10 @@ struct Captured {
     // The surfaces of a representation share what they are colored by
     std::shared_ptr<Texels> volume, colormap;
 
-    void give(void (*fn)(const raytrace::Mesh& mesh));
+    void give(const raytrace::MeshFn& fn);
 };
 
-void Captured::give(void (*fn)(const raytrace::Mesh& mesh)) {
+void Captured::give(const raytrace::MeshFn& fn) {
     const Surface& s = surface;
     const size_t vertex_count = vertices.size() / 6, triangle_count = indices.size() / 3;
     std::vector<float> positions(vertex_count * 3), normals(vertex_count * 3);
@@ -836,7 +836,7 @@ static void buffer_read(std::vector<T>& to, GLuint buffer, size_t first, size_t 
     glBindBuffer(GL_COPY_READ_BUFFER, 0);
 }
 
-std::function<void()> capture_begin(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh)) {
+std::function<void(raytrace::MeshFn)> capture(const Surface* surfaces, size_t num_surfaces) {
     auto all = std::make_shared<std::vector<Captured>>();
     std::shared_ptr<Texels> volume, colormap;
     GLuint volume_of = 0, colormap_of = 0;
@@ -866,11 +866,7 @@ std::function<void()> capture_begin(const Surface* surfaces, size_t num_surfaces
             c.colormap = colormap;
         }
     }
-    return [all, fn] { for (Captured& c : *all) c.give(fn); };
-}
-
-void capture(const Surface* surfaces, size_t num_surfaces, void (*fn)(const raytrace::Mesh& mesh)) {
-    capture_begin(surfaces, num_surfaces, fn)();
+    return [all](raytrace::MeshFn fn) { for (Captured& c : *all) c.give(fn); };
 }
 
 // The surfaces, by the program in use: what differs between them, their textures at units 2 to 4
