@@ -161,12 +161,12 @@ static void image_free(ApplicationState* state) {
     state->render.image_valid = false;
 }
 
-static void image_resize(ApplicationState* state, int width, int height) {
-    if (state->image.width == width && state->image.height == height) return;
+static void image_resize(ApplicationState* state, int width, int height, bool matte = false) {
+    if (state->image.width == width && state->image.height == height && state->image.matte == matte) return;
     image_free(state);
     glGenTextures(1, &state->image.tex);
     glBindTexture(GL_TEXTURE_2D, state->image.tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, width, height, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, matte ? GL_RGBA16F : GL_RGB10_A2, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -178,6 +178,7 @@ static void image_resize(ApplicationState* state, int width, int height) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     state->image.width  = width;
     state->image.height = height;
+    state->image.matte  = matte;
 }
 
 // What Evaluate would do with the script as it is in the editor (script::plan): how each of its properties
@@ -370,15 +371,29 @@ static uint32_t jitter_count(const ApplicationState* state) {
     return MD_MIN(count, (uint32_t)JITTER_SEQUENCE_MAX);
 }
 
+// A screenshot is the image as lazy rendering leaves it once it has settled (render()): with the GUI, the window as it
+// is shown; without, the image alone at the screenshot's size (the window's or another), the view not moved over for
+// the windows. Either way it is made as the view is, frame by frame, until it has settled.
+static inline bool screenshot_pending(const ApplicationState* state) {
+    return !md_str_empty(state->screenshot.path_to_file);
+}
+static inline bool screenshot_offscreen(const ApplicationState* state) {
+    return screenshot_pending(state) && state->screenshot.hide_gui;
+}
+// Without the background, which only a PNG can be
+static inline bool screenshot_transparent(const ApplicationState* state) {
+    return screenshot_offscreen(state) && state->screenshot.transparent && image_format_from_ext(md_path_ext(state->screenshot.path_to_file)) == ImageFormat_PNG;
+}
+
 // Which anti-aliasing passes run: the switch and the mode. Temporal carries more than the smoothing (the jitter,
-// motion blur), all of it off with it.
+// motion blur), all of it off with it. An image without its background is not by FXAA, which has no alpha.
 static inline bool fxaa_active(const ApplicationState* state) {
     const auto& aa = state->visuals.anti_aliasing;
-    return aa.enabled && aa.mode == AntiAliasingMode::FXAA;
+    return aa.enabled && aa.mode == AntiAliasingMode::FXAA && !screenshot_transparent(state);
 }
 static inline bool taa_active(const ApplicationState* state) {
     const auto& aa = state->visuals.anti_aliasing;
-    return aa.enabled && aa.mode == AntiAliasingMode::TAA;
+    return aa.enabled && (aa.mode == AntiAliasingMode::TAA || screenshot_transparent(state));
 }
 
 // The frames the shadows and the ambient occlusion take to settle when they are filtered over time: their histories,
@@ -395,16 +410,6 @@ static constexpr float RAY_TRACING_FRAME_MS_MAX = 100.0f;
 static inline bool occlusion_temporal_active(const ApplicationState* state) {
     const bool shadows = state->visuals.shadows.enabled && state->visuals.shading.light > 0.0f;
     return (shadows || state->visuals.ssao.enabled) && state->visuals.occlusion_temporal;
-}
-
-// A screenshot is the image as lazy rendering leaves it once it has settled (render()): with the GUI, the window as it
-// is shown; without, the image alone at the screenshot's size (the window's or another), the view not moved over for
-// the windows. Either way it is made as the view is, frame by frame, until it has settled.
-static inline bool screenshot_pending(const ApplicationState* state) {
-    return !md_str_empty(state->screenshot.path_to_file);
-}
-static inline bool screenshot_offscreen(const ApplicationState* state) {
-    return screenshot_pending(state) && state->screenshot.hide_gui;
 }
 
 // The colour and alpha of a slice's edge as the slices are drawn (behind what of them is in front): none for the one
@@ -2420,6 +2425,15 @@ static void draw_main_menu(ApplicationState* data) {
         }
         if (ImGui::BeginMenu("Screenshot")) {
             ImGui::Checkbox("Hide GUI", &data->screenshot.hide_gui);
+            ImGui::BeginDisabled(!data->screenshot.hide_gui);
+            ImGui::Checkbox("Transparent background", &data->screenshot.transparent);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Leave out the background, to put the image over something else: a PNG, without the GUI.\n"
+                                  "Soft edges, what is out of focus and transparent surfaces let through what is behind them.\n"
+                                  "Over the background color set here it looks as in the view.");
+            }
+            const bool transparent = data->screenshot.hide_gui && data->screenshot.transparent;
             if (data->screenshot.hide_gui) {
                 data->screenshot.resolution = (ScreenshotResolution)MD_MIN((int)data->screenshot.resolution, (int)ScreenshotResolution::Count - 1);
                 if (ImGui::BeginCombo("Resolution", screenshot_resolution_str[(int)data->screenshot.resolution])) {
@@ -2470,12 +2484,12 @@ static void draw_main_menu(ApplicationState* data) {
                 data->screenshot.res_y = data->app.framebuffer.height;
             }
             if (ImGui::MenuItem("Take Screenshot")) {
-                if (application::file_dialog(path_buf, sizeof(path_buf), application::FileDialogFlag_Save, MD_STR_LIT("jpg,jpeg,png,bmp"))) {
+                if (application::file_dialog(path_buf, sizeof(path_buf), application::FileDialogFlag_Save, transparent ? MD_STR_LIT("png") : MD_STR_LIT("jpg,jpeg,png,bmp"))) {
                     size_t path_len = strnlen(path_buf, sizeof(path_buf));
                     md_str_t ext = md_path_ext({path_buf, path_len});
                     if (md_str_empty(ext)) {
-                        path_len += snprintf(path_buf + path_len, sizeof(path_buf) - path_len, ".jpg");
-                        ext = MD_STR_LIT("jpg");
+                        ext = transparent ? MD_STR_LIT("png") : MD_STR_LIT("jpg");
+                        path_len += snprintf(path_buf + path_len, sizeof(path_buf) - path_len, "." MD_STR_FMT, MD_STR_ARG(ext));
                     }
                     if (image_format_from_ext(ext) != ImageFormat_Unknown) {
                         data->screenshot.path_to_file = md_alloc_str(persistent_alloc, {path_buf, path_len});
@@ -7512,7 +7526,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     }
 
     // Kept, and presented after (render())
-    s.keep = true;
+    s.keep  = true;
+    s.matte = state->image.matte;
     return s;
 }
 
@@ -7905,7 +7920,7 @@ static void render_lens(ApplicationState* state) {
         lens.count = 0;
         lens.again = false;
         lens.param = state->view.param;
-        if (!lens_mean::begin(state->image.tex, state->image.width, state->image.height)) {
+        if (!lens_mean::begin(state->image.tex, state->image.width, state->image.height, state->visuals.background.color)) {
             lens.off = true;
             return;
         }
@@ -7973,7 +7988,7 @@ static void render(ApplicationState* state) {
         }
         md_gl_gbuffer_resize(&state->gbuffer, (int)gbuffer_target_width, (int)gbuffer_target_height);
         md_gl_marks_resize(&state->marks, (int)out_width, (int)out_height);
-        image_resize(state, (int)out_width, (int)out_height);
+        image_resize(state, (int)out_width, (int)out_height, screenshot_transparent(state));
     }
 
     // The scene is made when something in it changed, until it settles (and the isosurface meshes' mean has converged, and the
@@ -8058,7 +8073,7 @@ static void render(ApplicationState* state) {
             const int outline_step = MD_MAX(1, (int)roundf(ImGui::GetIO().DisplayFramebufferScale.x));
             style = marks_style(*state, t * t * (3.0f - 2.0f * t), outline_step);
         }
-        md_gl_post_present(state->gl.post, state->image.tex, draw_marks ? &state->marks : nullptr, &style);
+        md_gl_post_present(state->gl.post, state->image.tex, draw_marks ? &state->marks : nullptr, &style, state->image.matte ? &state->visuals.background.color : nullptr);
         POP_GPU_SECTION()
     };
 

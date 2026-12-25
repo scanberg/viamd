@@ -21,9 +21,11 @@ void main() {
 
 #else
 
-uniform sampler2D u_sum;        // Light, and how many images it is of
-uniform sampler2D u_image;
-uniform float u_share;          // PASS_ADD: 0: the sum begins with the image. PASS_DRAW: how much of the mean over the image
+uniform sampler2D u_sum;        // Light, and how much of the background is hidden, the light by that
+uniform sampler2D u_image;      // Display colors, and how much of the background they hide (display.frag of mdlib)
+uniform float u_count;          // How many images the sum is of
+uniform float u_share;          // PASS_DRAW: how much of the mean over the image
+uniform vec3  u_background;     // of the images
 
 out vec4 out_frag;
 
@@ -32,12 +34,16 @@ const float GAMMA = 2.2;
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 sum   = texelFetch(u_sum, p, 0);
-    vec3 image = texelFetch(u_image, p, 0).rgb;
+    vec4 image = texelFetch(u_image, p, 0);
+    // The mean is of what is in the images without the background, which is put behind it again
 #if PASS == PASS_ADD
-    out_frag = vec4(pow(image, vec3(GAMMA)), 1.0);
-    if (u_share > 0.0) out_frag += sum;
+    vec3 color = max(image.rgb - u_background * (1.0 - image.a), vec3(0.0)) / max(image.a, 1.0e-4);
+    out_frag   = vec4(pow(color, vec3(GAMMA)) * image.a, image.a);
+    if (u_count > 0.0) out_frag += sum;
 #else
-    out_frag = vec4(u_share > 0.0 ? mix(image, pow(sum.rgb / max(sum.a, 1.0), vec3(1.0 / GAMMA)), u_share) : image, 1.0);
+    float a    = sum.a / max(u_count, 1.0);
+    vec3 color = pow(sum.rgb / max(sum.a, 1.0e-4), vec3(1.0 / GAMMA));
+    out_frag   = u_share > 0.0 ? mix(image, vec4(mix(u_background, color, a), a), u_share) : image;
 #endif
 }
 

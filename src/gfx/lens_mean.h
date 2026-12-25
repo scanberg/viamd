@@ -1,5 +1,6 @@
 #pragma once
 
+#include <core/md_vec_math.h>
 #include <gfx/md_gl_gbuffer.h>
 
 #include <stdint.h>
@@ -9,8 +10,9 @@
 // of them. The mean is of light, not of the values of the display.
 namespace lens_mean {
 
-// Of images from there on: the one of display colors given is what is shown until there are enough of them. False if it can not
-bool begin(uint32_t image, int width, int height);
+// Of images from there on: the one of display colors given is what is shown until there are enough of them. Their alpha is how much of
+// this background they hide (md_gl_post_settings_t::matte), or 1. False if it can not
+bool begin(uint32_t image, int width, int height, const md_float3_t& background);
 void add(uint32_t image);
 // Into the framebuffer bound, from its first pixel on: so much of the mean over the image it began with
 void draw(float share);

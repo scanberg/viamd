@@ -17,7 +17,8 @@ static struct {
     GLuint image = 0;               // The one it began with
     int    curr = 0;
     int    width = 0, height = 0;
-    bool   any = false;             // in the sum
+    int    count = 0;               // in the sum
+    md_float3_t background = {};
     struct {
         GLuint pick = 0, depth = 0;     // as in a G-buffer
         GLuint fbo = 0;                 // Of these, or those of the G-buffer: its own has other targets
@@ -71,6 +72,8 @@ static void draw(GLuint program, GLuint sum, GLuint image, float share) {
     glBindVertexArray(gl.vao);
     glUseProgram(program);
     glUniform1f(glGetUniformLocation(program, "u_share"), share);
+    glUniform1f(glGetUniformLocation(program, "u_count"), (float)gl.count);
+    glUniform3fv(glGetUniformLocation(program, "u_background"), 1, gl.background.elem);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, image);
     glActiveTexture(GL_TEXTURE0);
@@ -94,7 +97,7 @@ static void target_set(GLuint tex) {
     glViewport(0, 0, gl.width, gl.height);
 }
 
-bool begin(uint32_t image, int width, int height) {
+bool begin(uint32_t image, int width, int height, const md_float3_t& background) {
     if (!gl.vao) {
         gl.add  = program_create("#define PASS 0\n");
         gl.draw = program_create("#define PASS 1\n");
@@ -105,11 +108,12 @@ bool begin(uint32_t image, int width, int height) {
     if (!gl.add || !gl.draw || !gl.copy) return false;
     if (width != gl.width || height != gl.height) {
         for (GLuint& tex : gl.sum) texture_create(&tex, GL_RGBA32F, width, height);
-        texture_create(&gl.image, GL_RGB10_A2, width, height);
+        texture_create(&gl.image, GL_RGBA16F, width, height);
         gl.width  = width;
         gl.height = height;
     }
-    gl.any = false;
+    gl.count = 0;
+    gl.background = background;
     GLint fbo = 0, viewport[4] = {};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
     glGetIntegerv(GL_VIEWPORT, viewport);
@@ -125,9 +129,9 @@ void add(uint32_t image) {
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
     glGetIntegerv(GL_VIEWPORT, viewport);
     target_set(gl.sum[gl.curr ^ 1]);
-    draw(gl.add, gl.sum[gl.curr], image, gl.any ? 1.0f : 0.0f);
+    draw(gl.add, gl.sum[gl.curr], image, 0.0f);
     gl.curr ^= 1;
-    gl.any = true;
+    gl.count += 1;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fbo);
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
 }

@@ -36,6 +36,7 @@
 //             the time of the frames in which the view turns too, and how long from there on
 //   whole     1: with live and steps, the frames of the turn without what is waited for the display: all of the work, to its end on the GPU
 //   profile   1: the times of the sections (gfx/profiler.h) in the last frames of the turn too, in name.csv. Of 100 steps or more
+//   clear     1: the image without the background, which is transparent
 //   gui       1: the image with the windows; mx, my: after a click there, to open a menu, and mx2, my2
 // Unlisted ones are as they are without a workspace.
 
@@ -287,6 +288,7 @@ static void measure_update(ApplicationState* state) {
     m.frames = 0;
     if (live) return;
     state->screenshot.hide_gui = one.get("gui", 0) == 0.0;
+    state->screenshot.transparent = one.get("clear", 0) != 0.0;
     state->screenshot.res_x = 2720;
     state->screenshot.res_y = 1332;
     const std::string path = m.out + "/" + one.name + ".png";

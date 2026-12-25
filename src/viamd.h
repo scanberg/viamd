@@ -1512,6 +1512,7 @@ struct ApplicationState {
 
     struct {
         bool  hide_gui = true;
+        bool  transparent = false;     // Without the background, which alpha is of: PNG, without the GUI
         ScreenshotResolution resolution = ScreenshotResolution::View;
         int   res_x = 1920;
         int   res_y = 1080;
@@ -1725,6 +1726,7 @@ struct ApplicationState {
     // The image of the view as it was made last, before the marks (md_gl_post_present)
     struct {
         int width = 0, height = 0;
+        bool matte = false;             // How much it hides of the background is in alpha (md_gl_post_settings_t)
         uint32_t fbo = 0;
         uint32_t tex = 0;
     } image;
