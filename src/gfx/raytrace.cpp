@@ -73,6 +73,11 @@ struct Grid {
     Layers layers;
     GLuint surface = 0;         // Of the view the sums are of, for the next one (RG32UI): written with their beginning
     GLuint fbo_begin = 0;       // The sums and it
+    struct {
+        md_float4x4_t view, proj, proj_no_jitter;
+        md_float3_t light_dir;  // World space
+        float near;
+    } last;                     // That view
 };
 
 static struct {
@@ -102,15 +107,11 @@ static struct {
     Grid   grids[GRID_SCALE_MAX];   // Of all pixels, and the coarse ones: made when first used. Each its own, so that the samples go along
                                 // from one to another
     Grid*  grid = nullptr;      // The one the samples are in
+    Grid*  shown = nullptr;     // The one the result is of: until there is one of a view that stands still, that of the coarse grid
     Pair   of_beside;           // The result of a view beside that (Desc::beside), made when first used
 
     uint64_t key = 0;           // Of what the samples are of
     uint64_t lit_key = 0;       // The same but for the view
-    struct {
-        md_float4x4_t view, proj, proj_no_jitter;
-        md_float3_t light_dir;  // World space
-        float near;
-    } last;                     // The view
     int    first = 0;           // Where the samples go on in their sequence, over all views
     int    turn = 0;            // The part next to have samples while the view moves
     bool   lit = false;         // There is a result, of this view
@@ -1490,7 +1491,7 @@ static void ensure_size(int width, int height) {
     pair_free(&gl.of_beside);
     gl.width  = width;
     gl.height = height;
-    gl.grid   = nullptr;
+    gl.grid   = gl.shown = nullptr;
     gl.key    = 0;
     gl.resolved = 0;
 }
@@ -1528,7 +1529,7 @@ static Grid& ensure_grid(int scale) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_result);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.result, 0);
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        if (&g == gl.grid) gl.key = 0;      // There are no sums of them yet
+        if (&g == gl.grid || &g == gl.shown) gl.key = 0;    // There are no sums of them yet
     }
     return g;
 }
@@ -1737,8 +1738,8 @@ constexpr float CARRY_LAYERS_MOVED = 1.0f;
 
 struct Turned { float light, key, layers; };    // What is left of the samples of each
 
-static Turned turned(const Desc& desc, md_float3_t light_dir) {
-    const float angle = acosf(MD_CLAMP(md_float3_dot(light_dir, gl.last.light_dir), -1.0f, 1.0f));
+static Turned turned(const Desc& desc, md_float3_t light_dir, const Grid& from) {
+    const float angle = acosf(MD_CLAMP(md_float3_dot(light_dir, from.last.light_dir), -1.0f, 1.0f));
     const float moved = desc.followed ? desc.moved : 0.0f;
     return {
         .light  = expf(-angle / (float)MD_DEG_TO_RAD(CARRY_LIGHT) - moved / CARRY_LIGHT_MOVED),
@@ -1758,14 +1759,14 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
     const Grid& g = *gl.grid;
     PUSH_GPU_SECTION("Carry")
     if (from) {
-        const Turned keep = turned(desc, light_dir);
+        const Turned keep = turned(desc, light_dir, *from);
         Program p(gl.carry);
         set_input(p, desc, g, from->sum);
         p.texture("u_last_surface", GL_TEXTURE_2D, from->surface);
-        p.set("u_to_last", md_float4x4_mul(gl.last.view, md_float4x4_inverse(m.view)));
-        p.set("u_last_proj", proj_on(*from, gl.last.proj_no_jitter));
+        p.set("u_to_last", md_float4x4_mul(from->last.view, md_float4x4_inverse(m.view)));
+        p.set("u_last_proj", proj_on(*from, from->last.proj_no_jitter));
         p.set("u_proj", proj_on(g, m.proj_no_jitter));
-        p.set("u_last_unproject", unproject(*from, gl.last.proj));
+        p.set("u_last_unproject", unproject(*from, from->last.proj));
         p.set("u_most", (float)desc.carry_most);
         p.set("u_keep", keep.light, keep.key);
         p.set("u_worth", worth(g, *from));
@@ -1787,24 +1788,24 @@ static void begin_layers(const Desc& desc, md_float3_t light_dir, const Grid* fr
     const Grid& g = *gl.grid;
     PUSH_GPU_SECTION("Carry layers")
     if (from) {
-        const md_float4x4_t to_last = md_float4x4_mul(gl.last.view, md_float4x4_inverse(m.view));
+        const md_float4x4_t to_last = md_float4x4_mul(from->last.view, md_float4x4_inverse(m.view));
         const md_float3_t middle = md_float3_set(0.5f * (scene.layers.min[0] + scene.layers.max[0]), 0.5f * (scene.layers.min[1] + scene.layers.max[1]), 0.5f * (scene.layers.min[2] + scene.layers.max[2]));
         Program p(gl.layers_carry);
         p.texture("u_light",     GL_TEXTURE_2D, from->layers.light);
         p.texture("u_reference", GL_TEXTURE_2D, from->layers.reference);
         p.texture("u_features",  GL_TEXTURE_2D, from->layers.features);
         p.set("u_unproject", unproject(g, m.proj_no_jitter));
-        p.set("u_last_unproject", unproject(*from, gl.last.proj_no_jitter));
+        p.set("u_last_unproject", unproject(*from, from->last.proj_no_jitter));
         p.set("u_near", desc.view->clip_planes.near);
-        p.set("u_last_near", gl.last.near);
+        p.set("u_last_near", from->last.near);
         p.set("u_perspective", is_perspective(m.proj) ? 1.0f : 0.0f);
         p.set("u_proj", proj_on(g, m.proj_no_jitter));
         p.set("u_to_last", to_last);
         p.set("u_from_last", md_float4x4_inverse(to_last));
-        p.set("u_last_proj", proj_on(*from, gl.last.proj_no_jitter));
+        p.set("u_last_proj", proj_on(*from, from->last.proj_no_jitter));
         p.set("u_middle", md_float4x4_mul_float3(m.view, middle, 1.0f));
         p.set("u_most", (float)desc.carry_most);
-        p.set("u_keep", turned(desc, light_dir).layers);
+        p.set("u_keep", turned(desc, light_dir, *from).layers);
         p.set("u_worth", worth(g, *from));
         p.set("u_size", (float)g.width, (float)g.height);
         draw_into(g.layers.fbo_carry);
@@ -1893,9 +1894,9 @@ static void enlarge(const Desc& desc) {
         p.texture("u_still_light",      GL_TEXTURE_2D, all.result.light);
         p.texture("u_still_visibility", GL_TEXTURE_2D, all.result.visibility);
         p.texture("u_last_surface",     GL_TEXTURE_2D, all.surface);
-        p.set("u_to_last", md_float4x4_mul(gl.last.view, md_float4x4_inverse(desc.view->matrix.curr.view)));
-        p.set("u_last_proj", gl.last.proj);
-        p.set("u_last_unproject", unproject(all, gl.last.proj));
+        p.set("u_to_last", md_float4x4_mul(all.last.view, md_float4x4_inverse(desc.view->matrix.curr.view)));
+        p.set("u_last_proj", all.last.proj);
+        p.set("u_last_unproject", unproject(all, all.last.proj));
     }
     set_input(p, desc, all, g.result);
     p.texture("u_coarse_depth",  GL_TEXTURE_2D, g.depth);
@@ -2084,14 +2085,18 @@ Light trace(const Desc& desc) {
 
     const bool other = key != gl.key || &g != gl.grid || desc.moving;               // than the last frame's
     const bool carry = other && desc.carry && gl.key && (lit_key == gl.lit_key || desc.followed);   // what is seen, but from elsewhere, or as it moves
-    const Grid* from = carry ? gl.grid : nullptr;
+    // A view that stops is shown as it was while it moved, until each of its pixels has a sample: with those of some parts only, the parts
+    // would be seen. Should it go on before that, then so does the light from there, which has more samples to it
+    const bool stopped = other && !desc.moving && key == gl.key && gl.lit;
+    const Grid* from = carry ? gl.shown : nullptr;
     gl.grid = &g;
+    if (other && !stopped) gl.shown = &g;
     if (g.scale > 1) shrink_surfaces(desc);
     const md_float3_t light_dir = direction_to_world(md_float4x4_inverse(m.view), light.light_dir);
     if (other) {
         gl.first += gl.samples + (gl.part > 0 ? gl.part_samples : 0);
         gl.samples = gl.part = gl.resolved_samples = 0;
-        gl.lit = false;
+        gl.lit = stopped;
         begin_surfaces(desc, light_dir, from);
     }
 
@@ -2139,21 +2144,22 @@ Light trace(const Desc& desc) {
     if (other) {
         gl.key     = key;
         gl.lit_key = lit_key;
-        gl.last    = {m.view, m.proj, m.proj_no_jitter, light_dir, desc.view->clip_planes.near};
+        g.last     = {m.view, m.proj, m.proj_no_jitter, light_dir, desc.view->clip_planes.near};
     }
 
     const bool done = all();
-    if (carry || due()) {
+    if ((carry && !stopped) || due()) {
         resolve(desc);
         if (layers) resolve_layers(desc);
         if (g.scale > 1) enlarge(desc);
         gl.resolved = of;
         gl.resolved_samples = gl.samples;
+        gl.shown = &g;
         gl.lit = true;
     }
 
     bool& rehearsed = gl.rehearsed[scene.info.copies > 0][scene.info.translucent > 0][scene.info.volumes];
-    if (!rehearsed && desc.carry && !desc.moving) {
+    if (!rehearsed && desc.carry && !desc.moving && gl.shown == &g) {
         rehearse(desc, light, environment, light_dir);
         rehearsed = true;
     }
@@ -2162,8 +2168,8 @@ Light trace(const Desc& desc) {
     return {
         .light      = gl.lit ? gl.grids[0].result.light : 0,
         .visibility = gl.lit ? gl.grids[0].result.visibility : 0,
-        .layers     = gl.lit && layers ? g.layers.result : 0,
-        .layers_scale = g.scale,
+        .layers     = gl.lit && layers ? gl.shown->layers.result : 0,
+        .layers_scale = gl.shown->scale,
         .samples    = gl.samples,
         .done       = done,
     };
