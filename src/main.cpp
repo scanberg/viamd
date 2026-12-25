@@ -2131,7 +2131,7 @@ static void draw_main_menu(ApplicationState* data) {
             bool occlusion_toggled = false;
             if (prop::section_toggle_all("Shadows & Occlusion", occlusion_switches, 2, &occlusion_toggled, false,
                                          "Darken what less light reaches: the shadows of the directional light and the occlusion of the surroundings.\n"
-                                         "Turns both off, or on; each has its own switch in the section. Without either, nothing is ray traced.")) {
+                                         "Turns both off, or on; each has its own switch in the section.")) {
                 const bool shadows_on = data->visuals.shadows.enabled;
                 const bool ao_on = data->visuals.ssao.enabled;
 
@@ -2165,44 +2165,6 @@ static void draw_main_menu(ApplicationState* data) {
                     machine_dirty |= ImGui::SliderFloat("##ssao_intensity", &data->visuals.ssao.intensity, 0.0f, 8.f, "%.2f");
                 }
 
-                auto& rt = data->visuals.ray_tracing;
-                prop::row("ray tracing", "Trace the light through the whole scene while the view stands still: the shadows, the ambient occlusion and the light the\n"
-                                         "surfaces pass on to each other. It starts from what is found on screen and converges over many frames,\n"
-                                         "and goes along when the view moves, until something in the scene changes.\n"
-                                         "Transparent surfaces and volumes dim the light that passes through them, and are lit by it.\n"
-                                         "Not traced: isosurfaces drawn without a mesh, and volumes beyond the third.");
-                machine_dirty |= ImGui::Checkbox("##ray_tracing", &rt.enabled);
-                if (rt.enabled) {
-                    ImGui::SameLine(0.0f, gap);
-                    ImGui::SetNextItemWidth(-FLT_MIN);
-                    machine_dirty |= ImGui::SliderInt("##rt_bounces", &rt.bounces, 0, RAY_TRACING_BOUNCES_MAX, rt.bounces == 1 ? "%d bounce" : "%d bounces", ImGuiSliderFlags_AlwaysClamp);
-                    ImGui::SetItemTooltip("How many surfaces the light may meet on its way. 0: shadows and ambient occlusion alone.");
-                    if (rt.bounces > 0) {
-                        prop::row("bounced light", "How much surfaces pass on to each other of the light that their colors reflect.\n"
-                                                   "The more, the brighter and the more colored what lies between them: with all of it, bright colors glow there.");
-                        float percent = 100.0f * rt.bounce_light;
-                        if (ImGui::SliderFloat("##rt_bounce_light", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
-                            rt.bounce_light = 0.01f * percent;
-                            machine_dirty = true;
-                        }
-                    }
-                    prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
-                    machine_dirty |= ImGui::SliderInt("##rt_samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
-                    prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
-                    machine_dirty |= ImGui::SliderFloat("##rt_frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
-                    prop::row("denoise", "Filter the noise of the traced light, less the more samples there are.");
-                    machine_dirty |= ImGui::Checkbox("##rt_denoise", &rt.denoise);
-                    prop::row("keep while moving", "The light found so far goes along with the surfaces when the view moves, and new light is traced for what comes into view.\n"
-                                                   "Off: it starts over once the view stands still.");
-                    machine_dirty |= ImGui::Checkbox("##rt_carry", &rt.carry);
-                    prop::row("progress");
-                    if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
-                    else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : "waits for the view to stand still");
-                    const raytrace::SceneInfo& info = raytrace::scene_info();
-                    ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
-                                          info.copies, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
-                }
-
                 if (shadows_on || ao_on) {
                     prop::row("temporal filter", "Accumulate the shadows and the occlusion over frames: removes the flicker in crevasses and smooths the soft shadows.\n"
                                                  "Off gives a fixed sample pattern instead.");
@@ -2225,6 +2187,45 @@ static void draw_main_menu(ApplicationState* data) {
                 prop::section_end();
             }
             machine_dirty |= occlusion_toggled;
+
+            // All of the light, in the place of the above where it has been found
+            auto& rt = data->visuals.ray_tracing;
+            bool rt_toggled = false;
+            if (prop::section_toggle("Ray Tracing", &rt.enabled, &rt_toggled, false,
+                                     "Trace the light through the whole scene: the shadows, the ambient occlusion and the light the surfaces pass on to each other.\n"
+                                     "It starts from what is found on screen, goes along when the view or the atoms move, and converges over many frames\n"
+                                     "once they stand still. Whether the light casts shadows, and how soft they are, is set under Shadows & Occlusion.\n"
+                                     "Transparent surfaces and volumes dim the light that passes through them, and are lit by it.\n"
+                                     "Not traced: isosurfaces drawn without a mesh, and volumes beyond the third.")) {
+                prop::row("bounces", "How many surfaces the light may meet on its way. 0: shadows and ambient occlusion alone.");
+                machine_dirty |= ImGui::SliderInt("##bounces", &rt.bounces, 0, RAY_TRACING_BOUNCES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp);
+                if (rt.bounces > 0) {
+                    prop::row("bounced light", "How much surfaces pass on to each other of the light that their colors reflect.\n"
+                                               "The more, the brighter and the more colored what lies between them: with all of it, bright colors glow there.");
+                    float percent = 100.0f * rt.bounce_light;
+                    if (ImGui::SliderFloat("##bounce_light", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+                        rt.bounce_light = 0.01f * percent;
+                        machine_dirty = true;
+                    }
+                }
+                prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
+                machine_dirty |= ImGui::SliderInt("##samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+                prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
+                machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
+                prop::row("denoise", "Filter the noise of the traced light, less the more samples there are.");
+                machine_dirty |= ImGui::Checkbox("##denoise", &rt.denoise);
+                prop::row("keep while moving", "The light found so far goes along with the surfaces when the view moves, and new light is traced for what comes into view.\n"
+                                               "Off: it starts over once the view stands still.");
+                machine_dirty |= ImGui::Checkbox("##carry", &rt.carry);
+                prop::row("progress");
+                if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
+                else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : "waits for the view to stand still");
+                const raytrace::SceneInfo& info = raytrace::scene_info();
+                ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
+                                      info.copies, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
+                prop::section_end();
+            }
+            machine_dirty |= rt_toggled;
 #if EXPERIMENTAL_CONE_TRACED_AO == 1
             if (prop::section_toggle("Cone Traced AO", &data->visuals.cone_traced_ao.enabled)) {
                 prop::row("intensity");
@@ -7615,7 +7616,7 @@ static constexpr size_t RAY_TRACING_SOLIDS_MAX = 5000000;           // which tak
 static constexpr size_t RAY_TRACING_SOLIDS_MAX_FOLLOWED = 400000;   // and in every frame
 
 static bool ray_tracing_on(const ApplicationState* state) {
-    return state->visuals.ray_tracing.enabled && (state->visuals.shadows.enabled || state->visuals.ssao.enabled);
+    return state->visuals.ray_tracing.enabled;
 }
 
 // About how far the atoms shown moved since it was asked for the last time, Å: some of them
