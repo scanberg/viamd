@@ -1,7 +1,6 @@
 #pragma once
 
 #include <core/md_vec_math.h>
-#include <gfx/md_gl_gbuffer.h>
 
 #include <stdint.h>
 
@@ -16,11 +15,6 @@ bool begin(uint32_t image, int width, int height, const md_float3_t& background)
 void add(uint32_t image);
 // Into the framebuffer bound, from its first pixel on: so much of the mean over the image it began with
 void draw(float share);
-
-// What is picked and the depth of the view from the middle, which is the one that the rest of the application knows of: taken, and put
-// back where those of another view are
-void middle_take(const md_gl_gbuffer_t& gbuffer);
-void middle_put(const md_gl_gbuffer_t& gbuffer);
 
 // Frees all it has, for as long as it is not used
 void shutdown();

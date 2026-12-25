@@ -468,7 +468,6 @@ struct RayTracingPace {
     int   frames = 0;
 };
 
-// How coarse the splines may be which are traced (capture_scene): by the view it was found for
 // The view from many points of the lens, once it stands still (render_lens)
 static struct {
     bool on = false;                    // this frame is of one of them
@@ -478,8 +477,11 @@ static struct {
     bool renews = false;                // there was one before
     int  still = 0;                     // frames the image has been the same before
     ViewParam param;                    // of the last one
+    md_gl_gbuffer_t gbuffer = {};       // theirs: what is picked and marked is where it is seen from the middle
 } lens;
+static void lens_free();
 
+// How coarse the splines may be which are traced (capture_scene): by the view it was found for
 struct SceneDetail {
     raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
     uint64_t key = 0;                   // of the levels of detail it comes to, 0: there are no splines
@@ -1773,7 +1775,7 @@ int main(int argc, char** argv) {
     md_gl_gbuffer_free(&state.gbuffer);
     md_gl_marks_free(&state.marks);
     image_free(&state);
-    lens_mean::shutdown();
+    lens_free();
 #if MD_ENABLE_GPU
     if (state.gpu_device) {
         // A queued readback writes into a GL texture and frees its staging memory, so nothing
@@ -7472,6 +7474,12 @@ static bool lens_wanted(const ApplicationState* state) {
     return state->visuals.dof.enabled && state->visuals.dof.aperture > 0.0f && state->view.mode == CameraMode::Perspective && !lens.off && !measure_quick();
 }
 
+static void lens_free() {
+    lens_mean::shutdown();
+    raytrace::drop_beside();
+    if (lens.gbuffer.fbo) md_gl_gbuffer_free(&lens.gbuffer);
+}
+
 static bool lens_settled(const ApplicationState* state) {
     return !lens_wanted(state) || (lens.count >= LENS_VIEWS && !lens.again);
 }
@@ -7915,20 +7923,19 @@ static void render_lens(ApplicationState* state) {
     const bool traced = state->render.traced;
 
     lens.on = true;
+    md_gl_gbuffer_resize(&lens.gbuffer, state->gbuffer.width, state->gbuffer.height);
+    std::swap(state->gbuffer, lens.gbuffer);
     state->view.param = lens.param;
-    state->view.lens  = lens.count > 0 ? lens_point(lens.count) : md_float2_t{0, 0};
+    state->view.lens  = lens_point(lens.count);
     render_scene(state);
     state->view.lens  = {0, 0};
+    std::swap(state->gbuffer, lens.gbuffer);
     lens.param = state->view.param;
     state->view.param = param;
     lens.on = false;
     state->render.traced = traced;
     ray_tracing.traced = light;
     iso_mesh_converged = true;      // By the mean of the views
-
-    // The first is from the middle, and what is picked and marked is where it is seen from there
-    if (lens.count == 0) lens_mean::middle_take(state->gbuffer);
-    else lens_mean::middle_put(state->gbuffer);
 
     lens_mean::add(state->image.tex);
     lens.count += 1;
@@ -7998,8 +8005,7 @@ static void render(ApplicationState* state) {
     const bool lens_view = lens.still > LENS_STILL_FRAMES && (!lens_settled(state) || !state->settings.lazy_rendering);
     if (lens.still > LENS_STILL_FRAMES) lazy.settle_frames = 0;
     if (!by_lens) {
-        lens_mean::shutdown();
-        raytrace::drop_beside();
+        lens_free();
     }
 
     const bool scene = lens_view || (lens.count == 0 && (!state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged || !lazy.traced));
@@ -8034,8 +8040,7 @@ static void render(ApplicationState* state) {
         marks_key = md_hash64(&lazy.highlight_hash, sizeof(lazy.highlight_hash), marks_key);
         marks_key = md_hash64(&state->selection.highlight_groups.key, sizeof(state->selection.highlight_groups.key), marks_key);
         marks_key = marks_key ? marks_key : 1;
-        // The views from the lens are all of the same scene
-        if ((scene && (!lens_view || lens.count == 1)) || marks_key != lazy.marks_key) {
+        if ((scene && !lens_view) || marks_key != lazy.marks_key) {
             PUSH_GPU_SECTION("Marks")
             md_gl_marks_begin(&state->marks, &state->gbuffer);
             draw_representations_marks(state);
