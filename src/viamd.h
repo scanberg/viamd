@@ -1385,33 +1385,33 @@ struct ApplicationState {
     md_gpu_stream_t gpu_stream  = nullptr;   // the device's default compute stream
     md_gpu_texture_t gpu_volume = nullptr;   // 3d R32F scratch for an evaluated orbital / density
     md_gpu_texture_t gpu_plane  = nullptr;   // GPU_PLANE_DIM^2 x 1 R32F scratch for the image of a plane
-    // Where the evaluations write and their readbacks read: gpu_volume when null. An evaluation into another
-    // scratch sets it for its call (gpu_eval_target_scope, viamd.cpp); a readback queued records its own.
+    // Where the evaluations but the orbitals' (which make their own output: orbital_evaluate) write and their readbacks
+    // read: gpu_volume when null. An evaluation into another scratch sets it for its call; a readback queued records
+    // its own.
     md_gpu_texture_t gpu_eval_target = nullptr;
     // Normals of what is evaluated (for the raycast isosurfaces, es_normals_of): when gpu_eval_normals names a GL
-    // texture (RGB10_A2, the grid's dims) for the call, the orbitals' and densities' evaluations write their analytic
-    // gradient into gpu_grad (RGBA32F) and set gpu_grad_written, and the readback packs it into gpu_normals (R32UI,
-    // md_gto_gpu_gradient_pack) and fills that texture too. Both made for the largest grid asked for so far
-    // (gpu_grad_dim), up to GPU_GRAD_MAX_VOXELS; past it no normals.
+    // texture (RGB10_A2, the grid's dims) for the call, an orbital's evaluation writes its normals beside it, a
+    // density's its analytic gradient into gpu_grad (RGBA32F), setting gpu_grad_written, which the readback packs into
+    // gpu_normals (R32UI, md_gto_gpu_gradient_pack); the readback fills that texture too. gpu_grad and gpu_normals are
+    // made for the largest grid asked for so far (gpu_grad_dim), up to GPU_GRAD_MAX_VOXELS; past it no normals.
     uint32_t         gpu_eval_normals = 0;
     bool             gpu_grad_written = false;
     md_gpu_texture_t gpu_grad    = nullptr;
     md_gpu_texture_t gpu_normals = nullptr;
     int              gpu_grad_dim[3] = {};
-    md_gpu_addr_t   gpu_coeff   = 0;         // one orbital's AO coefficients, sized to the widest basis
-    size_t          gpu_coeff_capacity = 0;
 
     // A volume (or a plane's image) evaluated on the GPU, on its way to its GL texture: a step job (task_system.h)
     // which issues the evaluation's pieces when it is a job of them (a density, ELF or LOL), copies the scratch to the
     // host behind it, and is done once the copy has landed there; gpu_volume_jobs_poll then puts it in the texture.
     // A slot must outlive the call that started it, so these live here rather than in the frame arena - and here
-    // specifically because every one of them reads gpu_volume and gpu_stream above. Whoever destroys those drains
+    // specifically because they read gpu_volume and gpu_stream above. Whoever destroys those drains
     // these first.
     struct GpuVolumeJob {
         task_system::Job  task;
         ApplicationState* owner     = nullptr;
         uint32_t          tex_id    = 0;        // GL texture to receive the data
-        md_gpu_texture_t  src       = nullptr;  // the scratch it is read from (gpu_volume or gpu_plane)
+        md_gpu_texture_t  src       = nullptr;  // what it is read from (gpu_volume, gpu_plane, an orbital's own), until the copy is recorded
+        md_gpu_texture_t  src_normals = nullptr; // its normals, packed (an orbital's); nullptr: those of gpu_grad
         md_grid_t         grid      = {};
         uint32_t          normal_tex = 0;       // GL texture to receive the normals (gpu_eval_normals), 0: none
         void*             density_job = nullptr; // md_gto_gpu_job_t: the evaluation as a job of pieces, until it ends
@@ -2791,6 +2791,10 @@ double* orbital_coefficients_extract(size_t* out_num_ao, md_temp_scope_t temp, c
 // decision, and an evaluation is in no position to make it.
 md_float3_t* basis_atom_positions_extract(size_t* out_count, md_temp_scope_t temp, const md_system_t& sys, const md_system_state_t& state);
 
+// Where the system's atoms are now, as a key: what is evaluated of an orbital or a density is of one geometry, which can
+// change without the frame (the steps of an optimization, atoms moved by hand)
+uint64_t atom_positions_hash(const ApplicationState& state);
+
 // Blocks until every queued volume readback has landed in its GL texture. Call before destroying
 // the device scratch, the pools or a GL texture one of them writes to, and wherever a caller needs
 // the texture's contents NOW rather than next frame - an export, say. A no-op without the GPU
@@ -2805,6 +2809,9 @@ void gpu_volume_jobs_poll(ApplicationState* state);
 // Drops the density evaluation into vol_tex that is not yet all issued, if there is one: what it has in flight
 // completes, nothing more is issued, and the texture keeps what it held. True when one was dropped.
 bool gpu_volume_job_cancel(ApplicationState* state, uint32_t vol_tex);
+
+// Whether an evaluation into vol_tex is on its way: the texture holds what it held before until it lands
+bool gpu_volume_job_in_flight(const ApplicationState* state, uint32_t vol_tex);
 
 
 // The QM ATOM DOMAIN: the atoms a quantum chemistry calculation covered, in its own order and at
@@ -2986,6 +2993,15 @@ inline md_gto_op_t es_gto_op(bool use_magnitude) {
     return MD_GTO_OP_SET | (use_magnitude ? MD_GTO_OP_ABS : 0);
 }
 
+// Which orbitals' coefficients a spin selection names, sliced by the orbital; and an NTO's component, sliced by the
+// excited state and the pair
+inline md_str_t es_orbital_path(ElectronicStructureSpin spin) {
+    return spin == ElectronicStructureSpin::Beta ? es_path::beta_coefficient : es_path::alpha_coefficient;
+}
+inline md_str_t es_nto_path(ElectronicStructureNtoComponent component) {
+    return component == ElectronicStructureNtoComponent::Particle ? es_path::nto_particle : es_path::nto_hole;
+}
+
 // Which density path a spin selection names. The four are siblings in the table precisely so that
 // this is a lookup and not four cases of arithmetic at the point of use.
 inline md_str_t es_electron_density_path(ElectronicStructureSpin spin) {
@@ -3022,17 +3038,19 @@ bool electronic_structure_grid_init(md_grid_t* grid, const md_system_t& sys, con
 // "vlx/rsp/transition_density/attachment" with the excited state index. False, and said once, without a GPU device.
 //
 // The texture is filled from the frame loop rather than before the call returns; gpu_volume_jobs_drain() forces it
-// where the contents are needed immediately.
+// where the contents are needed immediately. magnitude: of |psi|.
 bool orbital_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_str_t coefficient_path,
-                      const md_attribute_slice_t* slice, md_gto_eval_mode_t mode, md_gto_op_t op, double cutoff);
-// The same for an orbital the caller made itself (a block NTO, a combination of orbitals): its AO coefficients,
-// num_ao of them, which must match the system's basis. Copied before the call returns.
-bool orbital_coefficients_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, const double* ao_coeffs, size_t num_ao,
-                                   md_gto_eval_mode_t mode, md_gto_op_t op, double cutoff);
+                      const md_attribute_slice_t* slice, bool magnitude);
 // async (the representations): on the GPU, the density is issued as a job (md_gto_gpu_job_t), a step job advances
 // it over the frames (task_system::poll), where the launch would wait for its counting pass
 bool density_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_str_t density_path,
                       const md_attribute_slice_t* slice, md_gto_op_t op, bool async = false);
+
+// Whether an evaluation issued now waits for nothing: there is a slot for its readback (GPU_VOLUME_JOB_SLOTS), and for a
+// density no other's is still being issued (they are written to the volume they share) and its tiles are on the device
+// (begun here when they are not). False: ask again next frame. True too when the evaluation will fail.
+bool orbital_evaluate_ready(const ApplicationState* state);
+bool density_evaluate_ready(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice);
 
 // Whether the evaluations above can run: the GPU is there, and the main thread only queues them. False when they
 // cannot, and what would be evaluated ahead of being asked for should not be asked for.

@@ -1791,15 +1791,12 @@ int main(int argc, char** argv) {
         md_gto_int_gpu_shutdown();
         md_gto_iso_gpu_shutdown();
 
-        md_gpu_free(state.gpu_stream, state.gpu_coeff);
         md_gpu_texture_destroy(state.gpu_volume);
         if (state.gpu_plane) md_gpu_texture_destroy(state.gpu_plane);
         if (state.gpu_grad) md_gpu_texture_destroy(state.gpu_grad);
         if (state.gpu_normals) md_gpu_texture_destroy(state.gpu_normals);
         state.gpu_grad = state.gpu_normals = nullptr;
         state.gpu_plane = nullptr;
-        state.gpu_coeff = 0;
-        state.gpu_coeff_capacity = 0;
         state.gpu_volume = nullptr;
         state.gpu_stream = nullptr;
 

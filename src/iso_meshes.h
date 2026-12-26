@@ -110,6 +110,12 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
                        const IsoFieldGeometry* geometry = nullptr);
 void iso_meshes_free(IsoMeshes* m, ApplicationState* state);
 
+// What the meshes hold of their fields, let go of before the fields are, while the mesh shown stays until one of the
+// new fields is extracted: for fields of the same at other positions
+void iso_meshes_drop_fields(IsoMeshes* m, ApplicationState* state);
+// Whether a mesh is being made: its fields' set on a worker thread, or a job on the GPU
+bool iso_meshes_busy(const IsoMeshes* m);
+
 // The key iso_meshes_update gives the mesh of these slots: the mesh is of them when it is m->key and no
 // extraction is under way (iso_meshes_current)
 uint64_t iso_meshes_slots_key(const IsoMeshSlot* slots, uint32_t num_slots, double cell_size, uint64_t fields_key);

@@ -939,12 +939,12 @@ static bool extract_now(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot
 
 // What the meshes hold of their fields (the set, the caches, a job), let go of before the fields are: the mesh
 // shown stays until one of the new fields is extracted
-static void iso_meshes_drop_fields(IsoMeshes* m, ApplicationState* state) {
+void iso_meshes_drop_fields(IsoMeshes* m, ApplicationState* state) {
     release_extraction_state(m, state);
 }
 
 // Whether a mesh is being made: its fields' set on a worker thread, or a job on the GPU
-static bool iso_meshes_busy(const IsoMeshes* m) {
+bool iso_meshes_busy(const IsoMeshes* m) {
     return m->job || build_running((const IsoBuild*)m->set_build);
 }
 
@@ -1045,14 +1045,12 @@ static md_gto_iso_field_t* field_create_gostshyp(const IsoFieldGeometry& g, Gost
 static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef& es, std::shared_ptr<const void>* out_tiles) {
     switch (es.source) {
     case ElectronicStructureSource::MolecularOrbital: {
-        const md_str_t path = (es.spin == ElectronicStructureSpin::Beta) ? es_path::beta_coefficient : es_path::alpha_coefficient;
         const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)es.orbital_idx);
-        return field_create_orbital(g, path, &slice);
+        return field_create_orbital(g, es_orbital_path(es.spin), &slice);
     }
     case ElectronicStructureSource::NaturalTransitionOrbital: {
-        const md_str_t path = (es.nto_component == ElectronicStructureNtoComponent::Particle) ? es_path::nto_particle : es_path::nto_hole;
         const md_attribute_slice_t slice = md_attribute_slice_2((uint32_t)es.excited_state_idx, (uint32_t)es.nto_lambda_idx);
-        return field_create_orbital(g, path, &slice);
+        return field_create_orbital(g, es_nto_path(es.nto_component), &slice);
     }
     case ElectronicStructureSource::TransitionDensity: {
         const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)es.excited_state_idx);
@@ -1121,9 +1119,7 @@ static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef&
 
 // What names the field: what it is of and where the atoms are
 static uint64_t electronic_structure_field_key(const ApplicationState* state, const ElectronicStructureRepresentation& es) {
-    uint64_t h = 0x150;
-    const md_system_state_t& st = state->mold.state;
-    if (st.xyz && st.num_atoms) h = md_hash64(st.xyz, sizeof(st.xyz[0]) * st.num_atoms, h);
+    uint64_t h = atom_positions_hash(*state);
     h = md_hash64(&es.shown.source, sizeof(es.shown.source), h);
     h = md_hash64(&es.shown.spin, sizeof(es.shown.spin), h);
     h = md_hash64(&es.shown.nto_component, sizeof(es.shown.nto_component), h);
@@ -1320,8 +1316,7 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
         // What the values are of: the field (its kind, the frame) and the vertices
         uint64_t source = md_hash64(&es.field_kind, sizeof(es.field_kind), 0x5f1e1d);
         source = md_hash64(&state->animation.frame, sizeof(state->animation.frame), source);
-        const md_system_state_t& st = state->mold.state;
-        if (st.xyz && st.num_atoms) source = md_hash64(st.xyz, sizeof(st.xyz[0]) * st.num_atoms, source);
+        source = md_hash64_combine(source, atom_positions_hash(*state));
         const uint64_t values_key = md_hash64_combine(source, em.meshes.key);
         if (values_key != em.values_key) {
             // Begun now, taken below once it is done: the surfaces go uncoloured until then

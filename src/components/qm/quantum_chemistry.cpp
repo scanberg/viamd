@@ -72,7 +72,6 @@
 #define OSCILLATOR_STRENGTH_TO_EPSILON 1054.9516366171872
 
 #define DEFAULT_SAMPLES_PER_ANGSTROM 8
-#define DEFAULT_GTO_CUTOFF_VALUE 1.0e-6
 #define MAX_NTO_GROUPS 16
 #define MAX_NTO_LAMBDAS 3
 // Upper bound on the NTO pairs the flow diagram keeps LABEL storage for. The lambda axis of
@@ -80,8 +79,6 @@
 // than what exists - a file with more pairs than this simply stops at this many columns.
 #define MAX_NTO_LABELS 32
 #define NTO_LAMBDA_CUTOFF_VALUE 0.1
-
-#define FORCE_CPU_PATH 0
 
 #define USE_AABB_GRID 0
 
@@ -506,7 +503,9 @@ enum OrbitalColumn {
 struct PanelMeshes {
     static constexpr int MAX = (int)ISO_MESHES_MAX_SLOTS;
     md_gto_iso_field_t* field[MAX] = {};
-    uint64_t  field_key[MAX] = {};
+    uint64_t  what[MAX] = {};       // what each field is of, 0 for none
+    uint64_t  positions = 0;        // and where the atoms of all of them are (atom_positions_hash), xyz: in bohr
+    std::vector<md_float3_t> xyz;
     int       slot[MAX] = {};       // the panel's slot in 'meshes', -1 for none
     IsoMeshes meshes = {};
     isomesh::Target target[MAX] = {};
@@ -522,37 +521,148 @@ static void panel_meshes_free(PanelMeshes* pm, ApplicationState* state) {
     *pm = {};
 }
 
-// Where the atoms are: a field is of one geometry
-static uint64_t panel_positions_hash(const ApplicationState& state) {
-    const md_system_state_t& st = state.mold.state;
-    return (st.xyz && st.num_atoms) ? md_hash64(st.xyz, sizeof(st.xyz[0]) * st.num_atoms, 0x9a7e1) : 0x9a7e1;
-}
-
-// Panel i's field, made by 'make' when its key changed (0: none)
+// Brings the panels' fields to what they show (what[i], 0: none) at the atoms where they are, those which are not there
+// made by 'make(i)'
 template <typename F>
-static void panel_meshes_field(PanelMeshes* pm, ApplicationState* state, int i, uint64_t key, F make) {
-    if (pm->field_key[i] == key) return;
-    // The extraction state holds the fields: let it go before one of them does
-    iso_meshes_free(&pm->meshes, state);
-    iso_field_release(pm->field[i]);
-    pm->field[i] = key ? make() : nullptr;
-    pm->field_key[i] = key;
-}
-
-// The meshes of the first 'count' panels at one isovalue
-static void panel_meshes_update(PanelMeshes* pm, ApplicationState* state, int count, double iso, uint32_t sheets) {
-    IsoMeshSlot slots[PanelMeshes::MAX];
-    uint32_t n = 0;
-    uint64_t key = 0x5107;
-    for (int i = 0; i < PanelMeshes::MAX; ++i) {
-        pm->slot[i] = -1;
-        if (i < count && pm->field[i] && iso > 0.0) {
-            pm->slot[i] = (int)n;
-            slots[n++] = {pm->field[i], iso, sheets};
-            key = md_hash64(&pm->field_key[i], sizeof(pm->field_key[i]), key);
+static void panel_meshes_fields(PanelMeshes* pm, ApplicationState* state, const uint64_t (&what)[PanelMeshes::MAX], F make) {
+    const uint64_t positions = atom_positions_hash(*state);
+    const bool same = md_memcmp(pm->what, what, sizeof(what)) == 0;
+    const bool moved = positions != pm->positions;
+    if (same && !moved) return;
+    if (same) {
+        // Of the same at other positions: the meshes shown stay until the new fields' are made, and those being made
+        // are first, or atoms that keep moving would show none until they stop
+        if (iso_meshes_busy(&pm->meshes)) return;
+        iso_meshes_drop_fields(&pm->meshes, state);     // it holds the fields: before one of them goes
+    } else {
+        iso_meshes_free(&pm->meshes, state);
+        // a field which is another panel's now (the table scrolled) goes there rather than being made again
+        for (int i = 0; i < PanelMeshes::MAX; ++i) {
+            if (!what[i] || what[i] == pm->what[i]) continue;
+            for (int j = 0; j < PanelMeshes::MAX; ++j) {
+                if (what[i] != pm->what[j] || what[j] == pm->what[j]) continue;
+                ImSwap(pm->field[i], pm->field[j]);
+                ImSwap(pm->what[i], pm->what[j]);
+                break;
+            }
         }
     }
-    iso_meshes_update(&pm->meshes, state, slots, n, iso_meshes_cell_size(VolumeResolution::Mid), key);
+    if (moved || pm->xyz.empty()) {
+        md_temp_scope_t temp = md_temp_begin();
+        size_t count = 0;
+        const md_float3_t* xyz = basis_atom_positions_extract(&count, temp, state->mold.sys, state->mold.state);
+        pm->xyz.assign(xyz, xyz + count);
+        md_temp_end(temp);
+        pm->positions = positions;
+    }
+    for (int i = 0; i < PanelMeshes::MAX; ++i) {
+        if (!moved && pm->what[i] == what[i]) continue;
+        iso_field_release(pm->field[i]);
+        pm->field[i] = what[i] ? make(i) : nullptr;
+        pm->what[i] = what[i];
+    }
+}
+
+// The meshes of the panels at one isovalue
+static void panel_meshes_update(PanelMeshes* pm, ApplicationState* state, double iso, uint32_t sheets) {
+    IsoMeshSlot slots[PanelMeshes::MAX];
+    uint32_t n = 0;
+    uint64_t key = pm->positions;
+    for (int i = 0; i < PanelMeshes::MAX; ++i) {
+        pm->slot[i] = -1;
+        if (pm->field[i] && iso > 0.0) {
+            pm->slot[i] = (int)n;
+            slots[n++] = {pm->field[i], iso, sheets};
+            key = md_hash64(&pm->what[i], sizeof(pm->what[i]), key);
+        }
+    }
+    IsoFieldGeometry geometry;
+    geometry.sys = &state->mold.sys;
+    geometry.atom_xyz = pm->xyz.data();
+    geometry.num_atoms = pm->xyz.size();
+    iso_meshes_update(&pm->meshes, state, slots, n, iso_meshes_cell_size(VolumeResolution::Mid), key, &geometry);
+}
+
+// The panels' fields as volumes, for their isosurfaces to be raycast from. Each is evaluated into a volume of its own and
+// takes the place of the one shown once it is there, so what a panel shows is always of what it says it is: nothing, or
+// of the atoms where they were a moment ago.
+struct PanelVolumes {
+    static constexpr int MAX = 16;
+    struct Slot {
+        Volume   vol = {};
+        uint64_t what = 0;          // what its values are of, 0: nothing (as after a failure)
+        uint64_t where = 0;         // and where: the atoms' positions and the grid
+        Volume   next = {};         // on its way
+        uint64_t next_what = 0;
+        uint64_t next_where = 0;
+    } slot[MAX];
+};
+
+static void panel_volumes_free(PanelVolumes* pv, ApplicationState* state) {
+    bool any = false;
+    for (PanelVolumes::Slot& s : pv->slot) {
+        any |= s.vol.tex_id || s.next.tex_id;
+        gpu_volume_job_cancel(state, s.next.tex_id);
+    }
+    if (!any) return;
+    gpu_volume_jobs_drain(state);       // nothing may land in a texture that is gone
+    for (PanelVolumes::Slot& s : pv->slot) {
+        if (s.vol.tex_id)  gl::free_texture(&s.vol.tex_id);
+        if (s.next.tex_id) gl::free_texture(&s.next.tex_id);
+    }
+    *pv = {};
+}
+
+// Brings the panels' volumes to what they show (what[i], 0: none) at the atoms where they are, over grid. evaluate(i, vol)
+// puts panel i's into vol: 1 when it is on its way, 0 when it would have to wait (asked again next frame), -1 when it
+// failed.
+template <typename F>
+static void panel_volumes_update(PanelVolumes* pv, ApplicationState* state, const uint64_t (&what)[PanelVolumes::MAX], const md_grid_t& grid, F evaluate) {
+    const uint64_t where = md_hash64(&grid, sizeof(grid), atom_positions_hash(*state));
+    for (PanelVolumes::Slot& s : pv->slot) {
+        if (!s.next_what || gpu_volume_job_in_flight(state, s.next.tex_id)) continue;
+        ImSwap(s.vol, s.next);          // there
+        s.what = s.next_what;
+        s.where = s.next_where;
+        s.next_what = 0;
+        gl::free_texture(&s.next.tex_id);
+        s.next = {};
+    }
+    // One which is another panel's now goes there rather than being evaluated again
+    for (int i = 0; i < PanelVolumes::MAX; ++i) {
+        const auto of = [&](int k, uint64_t w) { return pv->slot[k].what == w || pv->slot[k].next_what == w; };
+        if (!what[i] || of(i, what[i])) continue;
+        for (int j = 0; j < PanelVolumes::MAX; ++j) {
+            if (of(j, what[i]) && !(what[j] && of(j, what[j]))) {
+                ImSwap(pv->slot[i], pv->slot[j]);
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < PanelVolumes::MAX; ++i) {
+        PanelVolumes::Slot& s = pv->slot[i];
+        if (!what[i] || (s.what == what[i] && s.where == where)) continue;
+        // One on its way lands first, also where the atoms have moved since: those that keep moving would else show none
+        if (s.next_what == what[i]) continue;
+        const int r = evaluate(i, &s.next);
+        if (r > 0) {
+            s.next_what = what[i];
+            s.next_where = where;
+        } else if (r < 0) {
+            MD_LOG_ERROR("Panel %d: its volume could not be evaluated", i);
+            s.next_what = 0;
+            s.what = what[i];           // not again until it is of something else, or the atoms move
+            s.where = where;
+            if (s.vol.tex_id) gl::free_texture(&s.vol.tex_id);
+            s.vol = {};
+        }
+    }
+}
+
+// Panel i's volume, if there is one of what it shows
+static const Volume* panel_volume(const PanelVolumes& pv, int i, uint64_t what) {
+    const PanelVolumes::Slot& s = pv.slot[i];
+    return what && s.what == what && s.vol.tex_id ? &s.vol : nullptr;
 }
 
 // Panel i's surfaces: the positive sheet in colors[0], the negative one in colors[1]
@@ -1338,7 +1448,6 @@ static StripJob* strip_job_start(const md_system_t& sys, const LowdinJob* lowdin
 struct QuantumChemistry : viamd::EventHandler {
     QuantumChemistry() { viamd::event_system_register_handler(*this); }
 
-    bool use_gpu_path = false;
 #if MD_ENABLE_GPU
     // No GPU handles are kept here any more. The device, its stream, its pools and the evaluation
     // scratch belong to the application; the uploaded basis and the atom buffer belong to the
@@ -1496,9 +1605,6 @@ struct QuantumChemistry : viamd::EventHandler {
 
     struct Orb {
         bool show_window = false;
-        Volume   vol[16] = {};
-        int      vol_mo_idx[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-        SpinChannel vol_mo_type[16] = {};
         ViewPanels panels = {};         // The isosurfaces of an orbital each
         uint64_t render_hash = 0;       // of everything the panels were last rendered from: they are redrawn when it changes
         int num_x  = 3;
@@ -1511,7 +1617,8 @@ struct QuantumChemistry : viamd::EventHandler {
         int  sort_column    = OrbitalColumn_Idx;
         bool sort_ascending = false;
 
-        PanelMeshes mesh = {};
+        PanelMeshes mesh = {};          // of the orbitals, or
+        PanelVolumes volumes = {};      // where the isosurfaces are raycast
 
         IsoDesc iso = {
             .count = 2,
@@ -1529,14 +1636,12 @@ struct QuantumChemistry : viamd::EventHandler {
 
     struct Nto {
         bool show_window = false;
-        Volume   vol[2] = {};
         ViewPanels panels = {};         // The isosurfaces of a density each
         uint64_t render_hash = 0;       // of everything the panels were last rendered from: they are redrawn when it changes
-        PanelMeshes mesh = {};
+        PanelMeshes mesh = {};          // of the densities, or
+        PanelVolumes volumes = {};      // where the isosurfaces are raycast
 
         int sel_nto_idx = -1;
-
-        md_grid_t grid = {0};
 
         md_array(uint32_t) atom_group_idx = nullptr;
 
@@ -2101,10 +2206,6 @@ struct QuantumChemistry : viamd::EventHandler {
                 // 4096) plus the XAS panel, so this is generous by a wide margin.
                 rixs.alloc = md_vm_arena_create(MD_MEGABYTES(512));
 
-                int gl_major, gl_minor;
-                glGetIntegerv(GL_MAJOR_VERSION, &gl_major);
-                glGetIntegerv(GL_MINOR_VERSION, &gl_minor);
-                use_gpu_path = (!FORCE_CPU_PATH && gl_major >= 4 && gl_minor >= 3);
 #if MD_ENABLE_GPU
                 md_gto_gpu_initialize(state.gpu_device);
                 md_topo_gpu_initialize(state.gpu_device);
@@ -2115,6 +2216,8 @@ struct QuantumChemistry : viamd::EventHandler {
                 if (app) {
                     panel_meshes_free(&orb.mesh, app);
                     panel_meshes_free(&nto.mesh, app);
+                    panel_volumes_free(&orb.volumes, app);
+                    panel_volumes_free(&nto.volumes, app);
                 }
                 ctv_free();
                 view_panels_free(&orb.panels);
@@ -2652,6 +2755,8 @@ struct QuantumChemistry : viamd::EventHandler {
         if (app) {
             panel_meshes_free(&orb.mesh, app);
             panel_meshes_free(&nto.mesh, app);
+            panel_volumes_free(&orb.volumes, app);
+            panel_volumes_free(&nto.volumes, app);
         }
         orb = QuantumChemistry::Orb{};
         nto = QuantumChemistry::Nto{};
@@ -2861,11 +2966,6 @@ struct QuantumChemistry : viamd::EventHandler {
                 nto.dipole.vector_scale = MD_CLAMP((max_ext * 0.75f) / max_len, 0.1f, 10.0f);
             }
 
-#if USE_AABB_GRID
-            init_grid(&nto.grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, DEFAULT_SAMPLES_PER_ANGSTROM * BOHR_TO_ANGSTROM);
-#else
-            init_grid(&nto.grid, oabb.orientation, oabb.min_ext, oabb.max_ext, DEFAULT_SAMPLES_PER_ANGSTROM * BOHR_TO_ANGSTROM);
-#endif
             nto.target = default_view;
             nto.camera = nto.target;
 
@@ -2925,24 +3025,37 @@ struct QuantumChemistry : viamd::EventHandler {
         MD_LOG_INFO("Successfully initialized quantum chemistry data");
     }
 
-    // Every one of these forwards to the application's evaluator. What used to live here - packing
-    // coefficients for the device, launching the kernel, queueing the readback, and the GL fallback
-    // beside it - was never specific to this component; it is the same work for any system that
+    // Every one of these forwards to the application's evaluator. What used to live here - launching the
+    // kernel and queueing the readback - was never specific to this component; it is the same work for any system that
     // publishes a basis, and it now lives once in viamd.cpp where the GPU resources do.
     //
     // What is left is the translation from this component's vocabulary to an attribute path and a
     // slice, which is the only part that was ever ours.
 
-    bool evaluate_nto(ApplicationState& state, uint32_t vol_tex, const md_grid_t& grid, size_t nto_idx, size_t lambda_idx, ElectronicStructureNtoComponent type, md_gto_op_t op) {
-        const md_str_t path = (type == ElectronicStructureNtoComponent::Hole) ? es_path::nto_hole : es_path::nto_particle;
+    bool evaluate_nto(ApplicationState& state, uint32_t vol_tex, const md_grid_t& grid, size_t nto_idx, size_t lambda_idx, ElectronicStructureNtoComponent type, bool magnitude) {
         const md_attribute_slice_t slice = md_attribute_slice_2((uint32_t)nto_idx, (uint32_t)lambda_idx);
-        return orbital_evaluate(&state, vol_tex, grid, path, &slice, MD_GTO_EVAL_MODE_PSI, op, DEFAULT_GTO_CUTOFF_VALUE);
+        return orbital_evaluate(&state, vol_tex, grid, es_nto_path(type), &slice, magnitude);
     }
 
-    bool evaluate_mo(ApplicationState& state, uint32_t vol_tex, const md_grid_t& grid, SpinChannel mo_type, size_t mo_idx, md_gto_op_t op) {
-        const md_str_t path = (mo_type == SPIN_BETA) ? es_path::beta_coefficient : es_path::alpha_coefficient;
+    static md_str_t mo_path(SpinChannel mo_type) {
+        return es_orbital_path(mo_type == SPIN_BETA ? ElectronicStructureSpin::Beta : ElectronicStructureSpin::Alpha);
+    }
+
+    bool evaluate_mo(ApplicationState& state, uint32_t vol_tex, const md_grid_t& grid, SpinChannel mo_type, size_t mo_idx, bool magnitude) {
         const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)mo_idx);
-        return orbital_evaluate(&state, vol_tex, grid, path, &slice, MD_GTO_EVAL_MODE_PSI, op, DEFAULT_GTO_CUTOFF_VALUE);
+        return orbital_evaluate(&state, vol_tex, grid, mo_path(mo_type), &slice, magnitude);
+    }
+
+    // The grid the panels' volumes are evaluated on: about the atoms where they are
+    md_grid_t panel_volume_grid() const {
+        const double samples_per_unit_length = DEFAULT_SAMPLES_PER_ANGSTROM * BOHR_TO_ANGSTROM;
+        md_grid_t grid = {};
+#if USE_AABB_GRID
+        init_grid(&grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, samples_per_unit_length);
+#else
+        init_grid(&grid, oabb.orientation, oabb.min_ext, oabb.max_ext, samples_per_unit_length);
+#endif
+        return grid;
     }
 
     // One excited state's attachment, detachment or difference density: from its tiles, made of the state's factors
@@ -8202,74 +8315,47 @@ struct QuantumChemistry : viamd::EventHandler {
 
             ImGui::SameLine();
 
-            // These represent the new mo_idx we want to have in each slot
-            int vol_mo_idx[16] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
-            SpinChannel vol_mo_type[16] = {};
-            for (int i = 0; i < num_panels; ++i) {
+            // The orbital of each panel (-1: none), and that as a key
+            int         panel_mo_idx[16];
+            SpinChannel panel_mo_type[16] = {};
+            uint64_t    panel_what[16] = {};
+            for (int i = 0; i < 16; ++i) {
+                panel_mo_idx[i] = -1;
+                if (i >= num_panels) continue;
                 if (unrestricted) {
-                    vol_mo_idx[i] = window_mo_idx(i / 2);
-                    vol_mo_type[i] = (i & 1) ? SPIN_ALPHA : SPIN_BETA;
+                    panel_mo_idx[i] = window_mo_idx(i / 2);
+                    panel_mo_type[i] = (i & 1) ? SPIN_ALPHA : SPIN_BETA;
                 }
                 else {
-                    vol_mo_idx[i] = window_mo_idx(i);
-                    vol_mo_type[i] = SPIN_ALPHA;
+                    panel_mo_idx[i] = window_mo_idx(i);
+                    panel_mo_type[i] = SPIN_ALPHA;
+                }
+                if (-1 < panel_mo_idx[i] && panel_mo_idx[i] < num_tot_mos) {
+                    const int id[2] = {panel_mo_idx[i], (int)panel_mo_type[i]};
+                    panel_what[i] = md_hash64(id, sizeof(id), 0x0b17);
+                } else {
+                    panel_mo_idx[i] = -1;
                 }
             }
 
-            int job_queue[16];
-            int num_jobs = 0;
-            // Find and reuse volume data from existing slots (if applicable)
-            // If there is no existing volume, we queue up a new job
-            for (int i = 0; i < num_panels; ++i) {
-                // Check if we already have that entry in the correct slot
-                if (orb.vol_mo_idx[i] == vol_mo_idx[i] && orb.vol_mo_type[i] == vol_mo_type[i]) continue;
-
-                // Try to find the entry in the existing list
-                bool found = false;
-                for (int j = 0; j < num_panels; ++j) {
-                    if (i == j) continue;
-                    // The spin has to match as well, not just the index. In the unrestricted
-                    // layout two slots share every mo index and differ only in spin, so an
-                    // index-only comparison lets a slot claim its own opposite-spin twin: it
-                    // renders the wrong spin, and the swap drags an already-resolved slot's
-                    // volume away with it. With the spin compared, no resolved slot can match,
-                    // because (mo_idx, spin) is unique across slots.
-                    if (vol_mo_idx[i] == orb.vol_mo_idx[j] && vol_mo_type[i] == orb.vol_mo_type[j]) {
-                        // Swap to correct location
-                        ImSwap(orb.vol[i], orb.vol[j]);
-                        ImSwap(orb.vol_mo_idx[i], orb.vol_mo_idx[j]);
-                        ImSwap(orb.vol_mo_type[i], orb.vol_mo_type[j]);
-                        found = true;
-                        break;
-                    }
-                }
-
-                // If not found, put in job queue to compute the volume
-                if (!found) {
-                    job_queue[num_jobs++] = i;
-                }
-            }
-
-            if (num_jobs > 0) {
-                const float samples_per_unit_length = DEFAULT_SAMPLES_PER_ANGSTROM * BOHR_TO_ANGSTROM;
-                md_grid_t grid { 0 };
-#if USE_AABB_GRID
-                init_grid(&grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, samples_per_unit_length);
-#else
-                init_grid(&grid, oabb.orientation, oabb.min_ext, oabb.max_ext, samples_per_unit_length);
-#endif
-                for (int i = 0; i < num_jobs; ++i) {
-                    int slot_idx = job_queue[i];
-                    int mo_idx = vol_mo_idx[slot_idx];
-                    SpinChannel mo_type = vol_mo_type[slot_idx];
-                    orb.vol_mo_idx[slot_idx] = mo_idx;
-                    orb.vol_mo_type[slot_idx] = mo_type;
-
-                    if (-1 < mo_idx && mo_idx < num_tot_mos) {
-                        init_volume(&orb.vol[slot_idx], grid);
-                        evaluate_mo(state, orb.vol[slot_idx].tex_id, grid, mo_type, mo_idx, MD_GTO_OP_SET);
-                    }
-                }
+            // The mesh rendering mode: each panel's orbital as a field, the meshes of all of them extracted together.
+            // Else its volume, evaluated as there are slots for it and raycast.
+            const bool mesh_mode = state.settings.isosurface_rendering == IsosurfaceRendering_Mesh;
+            if (mesh_mode) {
+                panel_volumes_free(&orb.volumes, &state);
+                panel_meshes_fields(&orb.mesh, &state, panel_what, [&](int i) {
+                    const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)panel_mo_idx[i]);
+                    return iso_field_create_orbital(&state, mo_path(panel_mo_type[i]), &slice);
+                });
+                panel_meshes_update(&orb.mesh, &state, fabs((double)orb.iso.values[0]), MD_GTO_ISO_SHEET_BOTH);
+            } else {
+                if (orb.mesh.meshes.key || orb.mesh.positions) panel_meshes_free(&orb.mesh, &state);
+                const md_grid_t grid = panel_volume_grid();
+                panel_volumes_update(&orb.volumes, &state, panel_what, grid, [&](int i, Volume* vol) {
+                    if (!orbital_evaluate_ready(&state)) return 0;
+                    init_volume(vol, grid);
+                    return evaluate_mo(state, vol->tex_id, grid, panel_mo_type[i], panel_mo_idx[i], false) ? 1 : -1;
+                });
             }
 
             ImVec2 canvas_sz = ImMax(ImVec2(50.0f, 50.0f), ImGui::GetContentRegionAvail());   // Resize canvas to what's available
@@ -8363,7 +8449,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                     const char* lbl = "";
                     if (unrestricted) {
-                        // 0 = alpha, 1 = beta, matching vol_mo_type above. A panel shows one
+                        // 0 = alpha, 1 = beta, matching panel_mo_type above. A panel shows one
                         // spin, so it is labelled against that spin's own homo/lumo; gating on
                         // the window-wide extremes left the other spin unlabelled.
                         int j = (i & 1) ? 0 : 1;
@@ -8439,30 +8525,6 @@ struct QuantumChemistry : viamd::EventHandler {
             md_float4x4_t proj_mat = camera_view_to_clip_matrix_persp(orb.camera, aspect_ratio);
             md_float4x4_t inv_proj_mat = camera_clip_to_view_matrix_persp(orb.camera, aspect_ratio);
 
-            // The mesh rendering mode: each panel's orbital as a field, the meshes of all of them extracted together
-            const bool mesh_mode = state.settings.isosurface_rendering == IsosurfaceRendering_Mesh;
-            if (mesh_mode) {
-                const uint64_t pos_hash = panel_positions_hash(state);
-                for (int i = 0; i < PanelMeshes::MAX; ++i) {
-                    const int mo_idx = (i < num_panels) ? orb.vol_mo_idx[i] : -1;
-                    const SpinChannel mo_type = orb.vol_mo_type[i];
-                    uint64_t key = 0;
-                    if (-1 < mo_idx && mo_idx < num_tot_mos) {
-                        const int id[2] = {mo_idx, (int)mo_type};
-                        key = md_hash64(id, sizeof(id), pos_hash);
-                        key = key ? key : 1;
-                    }
-                    panel_meshes_field(&orb.mesh, &state, i, key, [&]() {
-                        const md_str_t path = (mo_type == SPIN_BETA) ? es_path::beta_coefficient : es_path::alpha_coefficient;
-                        const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)mo_idx);
-                        return iso_field_create_orbital(&state, path, &slice);
-                    });
-                }
-                panel_meshes_update(&orb.mesh, &state, num_panels, fabs((double)orb.iso.values[0]), MD_GTO_ISO_SHEET_BOTH);
-            } else if (orb.mesh.meshes.key) {
-                panel_meshes_free(&orb.mesh, &state);
-            }
-
             // The panels are only redrawn when something they show changed, or while their meshes are refined
             // over the frames: a static grid costs nothing
             uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), view_panels_hash(state));
@@ -8473,11 +8535,10 @@ struct QuantumChemistry : viamd::EventHandler {
                 }
                 const int layout[3] = { width, height, num_panels };
                 render_hash = md_hash64(layout, sizeof(layout), render_hash);
+                render_hash = md_hash64(panel_what, sizeof(panel_what), render_hash);
                 for (int i = 0; i < num_panels; ++i) {
-                    const uint64_t vol_version = volume::data_version(orb.vol[i].tex_id);
-                    render_hash = md_hash64(&orb.vol[i].tex_id, sizeof(orb.vol[i].tex_id), render_hash);
-                    render_hash = md_hash64(&vol_version, sizeof(vol_version), render_hash);
-                    render_hash = md_hash64(&orb.vol[i].texture_to_world, sizeof(orb.vol[i].texture_to_world), render_hash);
+                    const Volume* vol = panel_volume(orb.volumes, i, panel_what[i]);
+                    render_hash = md_hash64_combine(render_hash, vol ? orb.volumes.slot[i].where : 0);
                 }
                 render_hash = md_hash64(&proj_mat, sizeof(proj_mat), render_hash);
                 render_hash = md_hash64(&orb.iso, sizeof(orb.iso), render_hash);
@@ -8531,6 +8592,7 @@ struct QuantumChemistry : viamd::EventHandler {
                         iso_written = isomesh::render(&orb.mesh.target[i], mesh_desc, &panel_converged);
                         converged &= panel_converged;
                     } else {
+                        const Volume* vol = panel_volume(orb.volumes, i, panel_what[i]);
                         volume::IsoRenderDesc vol_desc = {
                             .render_target = {
                                 .depth  = gbuf.depth,
@@ -8540,10 +8602,10 @@ struct QuantumChemistry : viamd::EventHandler {
                                 .clear_color = true,
                             },
                             .texture = {
-                                .density_volume = orb.vol[i].tex_id,
+                                .density_volume = vol ? vol->tex_id : 0,
                             },
                             .matrix = {
-                                .model = orb.vol[i].texture_to_world,
+                                .model = vol ? vol->texture_to_world : md_float4x4_ident(),
                                 .view  = view_mat,
                                 .proj  = proj_mat,
                                 .inv_proj = inv_proj_mat,
@@ -8570,6 +8632,175 @@ struct QuantumChemistry : viamd::EventHandler {
             }
         }
         ImGui::End();
+    }
+
+    enum ExportFileFormat {
+        EXPORT_FILE_FORMAT_CUBE = 0,
+        EXPORT_FILE_FORMAT_RAW_MHD_XYZ,
+        EXPORT_FILE_FORMAT_COUNT,
+    };
+
+    // Evaluates what the export window has chosen, at the atoms where they are, and writes it to path; nothing is written
+    // when it cannot be evaluated. The geometry of the headers is the one it was evaluated at (atom_xyzw), which is not
+    // the calculation's own where the atoms have moved. idx: of the orbital or the state, for the cube file.
+    bool export_volume(ApplicationState& state, md_str_t path, ExportFileFormat format, int idx) {
+        const double samples_per_unit_length = volume_resolution_samples_per_angstrom[(int)export_state.resolution] * BOHR_TO_ANGSTROM;
+        md_grid_t grid = {};
+        if (export_state.use_obb) {
+            init_grid(&grid, oabb.orientation, oabb.min_ext, oabb.max_ext, samples_per_unit_length);
+        } else {
+            init_grid(&grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, samples_per_unit_length);
+        }
+
+        Volume vol = {};
+        init_volume(&vol, grid, GL_R32F);
+        MD_DEFER { gl::free_texture(&vol.tex_id); };
+
+        bool ok = false;
+        switch (export_state.source) {
+        case ElectronicStructureSource::MolecularOrbital:
+            ok = evaluate_mo(state, vol.tex_id, grid, export_state.mo.type, export_state.mo.idx, export_state.use_magnitude);
+            break;
+        case ElectronicStructureSource::NaturalTransitionOrbital:
+            ok = evaluate_nto(state, vol.tex_id, grid, export_state.nto.idx, export_state.nto.lambda_idx, export_state.nto_component, export_state.use_magnitude);
+            break;
+        case ElectronicStructureSource::TransitionDensity:
+            ok = evaluate_transition_density(state, vol.tex_id, grid, export_state.nto.idx, export_state.transition_density_component);
+            break;
+        case ElectronicStructureSource::ElectronDensity:
+            ok = evaluate_electron_density(state, vol.tex_id, grid, export_state.spin, es_gto_op(export_state.spin == ElectronicStructureSpin::Difference && export_state.use_magnitude));
+            break;
+        default:
+            MD_LOG_ERROR("Unsupported export type");
+            return false;
+        }
+        // Readbacks are queued, not completed, by the evaluate_* calls above. Exporting reads the texture
+        // directly, so it is one of the few places that genuinely needs the data now rather than next frame.
+        gpu_volume_jobs_drain(&state);
+
+        QmAtoms qm = {};
+        es_qm_atoms(&qm, state.mold.sys);
+        const size_t natoms = qm.count;
+        if (!ok || md_array_size(atom_xyzw) != natoms) {
+            MD_LOG_ERROR("Nothing exported to '" MD_STR_FMT "': the volume could not be evaluated", MD_STR_ARG(path));
+            return false;
+        }
+
+        md_temp_scope_t temp = md_temp_begin();
+        MD_DEFER { md_temp_end(temp); };
+
+        // Extract data from OpenGL Texture
+        const size_t num_samples = (size_t)vol.dim[0] * vol.dim[1] * vol.dim[2];
+        float* data = md_temp_alloc_array(temp, float, num_samples);
+        glBindTexture(GL_TEXTURE_3D, vol.tex_id);
+        glGetTexImage(GL_TEXTURE_3D, 0, GL_RED, GL_FLOAT, data);
+        glBindTexture(GL_TEXTURE_3D, 0);
+
+        md_file_t file = { 0 };
+        if (!md_file_open(&file, path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
+            MD_LOG_ERROR("Failed to open file for writing: '" MD_STR_FMT "'", MD_STR_ARG(path));
+            return false;
+        }
+        MD_DEFER { md_file_close(&file); };
+
+        const md_float3_t origin = grid.origin;
+        if (format == EXPORT_FILE_FORMAT_CUBE) {
+            const md_float3_t step_x = grid.orientation[0] * grid.spacing[0];
+            const md_float3_t step_y = grid.orientation[1] * grid.spacing[1];
+            const md_float3_t step_z = grid.orientation[2] * grid.spacing[2];
+
+            md_file_printf(file, "Cube file generated by VIAMD\n");
+            if (export_state.source == ElectronicStructureSource::ElectronDensity) {
+                md_file_printf(file, "%s %s %s\n", electronic_structure_source_str[(int)export_state.source], electronic_structure_value_mode_str(export_state.source, export_state.spin, export_state.use_magnitude), electronic_structure_spin_str[(int)export_state.spin]);
+            } else {
+                md_file_printf(file, "%s %s\n", electronic_structure_source_str[(int)export_state.source], electronic_structure_value_mode_str(export_state.source, export_state.spin, export_state.use_magnitude));
+            }
+
+            md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", -(int)natoms, origin.x, origin.y, origin.z);
+            md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", vol.dim[0], step_x.x, step_x.y, step_x.z);
+            md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", vol.dim[1], step_y.x, step_y.y, step_y.z);
+            md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", vol.dim[2], step_z.x, step_z.y, step_z.z);
+
+            for (size_t i = 0; i < natoms; ++i) {
+                md_file_printf(file, "%5i %12.6f %12.6f %12.6f %12.6f\n", (int)qm.atomic_number[i], (float)qm.atomic_number[i], atom_xyzw[i].x, atom_xyzw[i].y, atom_xyzw[i].z);
+            }
+
+            // This entry somehow relates to the number of densities
+            md_file_printf(file, "%5i %5i\n", 1, idx + 1);
+
+            // Write density data
+            int count = 0;
+            for (int x = 0; x < vol.dim[0]; ++x) {
+                for (int y = 0; y < vol.dim[1]; ++y) {
+                    for (int z = 0; z < vol.dim[2]; ++z) {
+                        const size_t at = ((size_t)z * vol.dim[1] + y) * vol.dim[0] + x;
+                        md_file_printf(file, " %12.6E", data[at]);
+                        if (++count % 6 == 0) md_file_printf(file, "\n");
+                    }
+                }
+            }
+        } else {
+            /*
+            * # EXAMPLE
+            ObjectType = Image
+            NDims = 3
+            DimSize = 256 256 64
+            ElementType = MET_USHORT
+            HeaderSize = -1
+            ElementSpacing = 1 1 1
+            ElementByteOrderMSB = False
+            ElementDataFile = image.raw
+            */
+            md_file_write(file, data, num_samples * sizeof(float));
+
+            const md_str_t basepath     = md_path_without_ext(path);
+            const md_str_t filename_raw = md_path_filename(path);
+            md_allocator_i* temp_arena = md_temp_allocator(temp);
+            const md_str_t mhd_path = md_alloc_printf(temp_arena, MD_STR_FMT ".mhd", MD_STR_ARG(basepath));
+            const md_str_t xyz_path = md_alloc_printf(temp_arena, MD_STR_FMT ".xyz", MD_STR_ARG(basepath));
+
+            md_file_t mhd_file = { 0 };
+            if (!md_file_open(&mhd_file, mhd_path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
+                MD_LOG_ERROR("Failed to open .mhd file");
+                return false;
+            }
+            MD_DEFER { md_file_close(&mhd_file); };
+
+            const md_float3_t pos  = origin * BOHR_TO_ANGSTROM;
+            const md_float3_t step = grid.spacing * BOHR_TO_ANGSTROM;
+
+            md_file_printf(mhd_file, "ObjectType = Image\n");
+            md_file_printf(mhd_file, "NDims = 3\n");
+            md_file_printf(mhd_file, "DimSize = %i %i %i\n", vol.dim[0], vol.dim[1], vol.dim[2]);
+            md_file_printf(mhd_file, "ElementType = MET_FLOAT\n");
+            md_file_printf(mhd_file, "HeaderSize = -1\n");
+            md_file_printf(mhd_file, "ElementSpacing = %12.6f %12.6f %12.6f\n", step.x, step.y, step.z);
+            md_file_printf(mhd_file, "ElementByteOrderMSB = False\n");
+            md_file_printf(mhd_file, "ElementDataFile = " MD_STR_FMT "\n", MD_STR_ARG(filename_raw));
+            md_file_printf(mhd_file, "Position = %12.6f %12.6f %12.6f\n", pos.x, pos.y, pos.z);
+            md_file_printf(mhd_file, "Orientation =\n");
+            md_file_printf(mhd_file, "%12.6f %12.6f %12.6f\n", grid.orientation[0].x, grid.orientation[0].y, grid.orientation[0].z);
+            md_file_printf(mhd_file, "%12.6f %12.6f %12.6f\n", grid.orientation[1].x, grid.orientation[1].y, grid.orientation[1].z);
+            md_file_printf(mhd_file, "%12.6f %12.6f %12.6f\n", grid.orientation[2].x, grid.orientation[2].y, grid.orientation[2].z);
+
+            md_file_t xyz_file = { 0 };
+            if (!md_file_open(&xyz_file, xyz_path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
+                MD_LOG_ERROR("Failed to open .xyz file");
+                return false;
+            }
+            MD_DEFER { md_file_close(&xyz_file); };
+
+            // XYZ
+            md_file_printf(xyz_file, "%zu\n", natoms);
+            const FileEntry* system_file = file_list_system_file(&state.files.list);
+            md_file_printf(xyz_file, "Geometry extracted from: '%s'\n", system_file ? system_file->path : "");
+            for (size_t i = 0; i < natoms; ++i) {
+                const md_str_t sym = md_atomic_number_symbol(qm.atomic_number[i]);
+                md_file_printf(xyz_file, "%-2s %12.6f %12.6f %12.6f\n", sym.ptr, atom_xyzw[i].x * BOHR_TO_ANGSTROM, atom_xyzw[i].y * BOHR_TO_ANGSTROM, atom_xyzw[i].z * BOHR_TO_ANGSTROM);
+            }
+        }
+        MD_LOG_INFO("Successfully exported electronic structure to '" MD_STR_FMT "'", MD_STR_ARG(path));
+        return true;
     }
 
     void draw_export_window(ApplicationState& state) {
@@ -8816,11 +9047,6 @@ struct QuantumChemistry : viamd::EventHandler {
                 ImGui::EndCombo();
             }
 
-            enum {
-                EXPORT_FILE_FORMAT_CUBE = 0,
-                EXPORT_FILE_FORMAT_RAW_MHD_XYZ,
-                EXPORT_FILE_FORMAT_COUNT,
-            };
             const char* file_format_str[] = {"cube", "raw + mhd + xyz"};
             md_str_t file_format_ext[] = {MD_STR_INIT("cube"), MD_STR_INIT("raw")};
 
@@ -8839,198 +9065,10 @@ struct QuantumChemistry : viamd::EventHandler {
                 if (application::file_dialog(path_buf, sizeof(path_buf), application::FileDialogFlag_Save, ext)) {
                     md_str_t path = {path_buf, strnlen(path_buf, sizeof(path_buf))};
 
-                    md_file_t file = { 0 };
-                    if (!md_file_open(&file, path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
-                        MD_LOG_ERROR("Failed to open file for writing: '" MD_STR_FMT "'", MD_STR_ARG(path));
-                        return;
-                    }
-
-                    const double samples_per_unit_length = volume_resolution_samples_per_angstrom[(int)export_state.resolution] * BOHR_TO_ANGSTROM;
-                    md_grid_t grid = {};
-                    if (export_state.use_obb) {
-                        init_grid(&grid, oabb.orientation, oabb.min_ext, oabb.max_ext, samples_per_unit_length);
-                    } else {
-                        init_grid(&grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, samples_per_unit_length);
-                    }
-
-                    md_temp_scope_t temp = md_temp_begin();
-
-                    MD_DEFER {
-                        md_file_close(&file); 
-                        md_temp_end(temp);
-                    };
-
-                    Volume vol = {};
-                    init_volume(&vol, grid, GL_R32F);
-
-                    switch (export_state.source) {
-                    case ElectronicStructureSource::MolecularOrbital:
-                    {
-                        md_gto_op_t op = es_gto_op(export_state.use_magnitude);
-                        evaluate_mo(state, vol.tex_id, grid, export_state.mo.type, export_state.mo.idx, op);
-                        break;
-                    }
-                    case ElectronicStructureSource::NaturalTransitionOrbital:
-                    {
-                        md_gto_op_t op = es_gto_op(export_state.use_magnitude);
-
-                        // The export's own component selection IS what evaluate_nto takes; there is
-                        // nothing left to translate it through.
-                        evaluate_nto(state, vol.tex_id, grid, export_state.nto.idx, export_state.nto.lambda_idx, export_state.nto_component, op);
-                        break;
-                    }
-                    case ElectronicStructureSource::TransitionDensity:
-                    {
-                        evaluate_transition_density(state, vol.tex_id, grid, export_state.nto.idx, export_state.transition_density_component);
-                        break;
-                    }
-                    case ElectronicStructureSource::ElectronDensity:
-                        evaluate_electron_density(state, vol.tex_id, grid, export_state.spin, es_gto_op(export_state.spin == ElectronicStructureSpin::Difference && export_state.use_magnitude));
-                        break;
-                    default:
-                        MD_LOG_ERROR("Unsupported export type");
-                        goto done;
-                    }
-
-                    int num_samples = vol.dim[0] * vol.dim[1] * vol.dim[2];
-
-                    // The geometry written into the cube and xyz headers is the one the calculation
-                    // ran at, which is the QM domain's own - not wherever the system's atoms are now.
-                    QmAtoms qm = {};
-                    es_qm_atoms(&qm, state.mold.sys);
-
-                    size_t              natoms = qm.count;
-                    const md_double3_t* qm_coords  = qm.coordinate;
-                    const uint8_t* qm_numbers = qm.atomic_number;
-                    float* data = md_temp_alloc_array(temp, float, num_samples);
-
-                    md_float3_t origin = grid.origin;
-                    md_float3_t step_x = grid.orientation[0] * grid.spacing[0];
-                    md_float3_t step_y = grid.orientation[1] * grid.spacing[1];
-                    md_float3_t step_z = grid.orientation[2] * grid.spacing[2];
-
-                    // Readbacks are queued, not completed, by the evaluate_* calls above.
-                    // Exporting reads the texture directly, so it is one of the few places that
-                    // genuinely needs the data now rather than next frame.
-                    gpu_volume_jobs_drain(&state);
-
-                    // Extract data from OpenGL Texture
-                    glBindTexture(GL_TEXTURE_3D, vol.tex_id);
-                    glGetTexImage(GL_TEXTURE_3D, 0, GL_RED, GL_FLOAT, data);
-                    glBindTexture(GL_TEXTURE_3D, 0);
-
-                    switch (file_format) {
-                    case EXPORT_FILE_FORMAT_CUBE: {
-                        md_file_printf(file, "Cube file generated by VIAMD\n");
-                        if (export_state.source == ElectronicStructureSource::ElectronDensity) {
-                            md_file_printf(file, "%s %s %s\n", electronic_structure_source_str[(int)export_state.source], electronic_structure_value_mode_str(export_state.source, export_state.spin, export_state.use_magnitude), electronic_structure_spin_str[(int)export_state.spin]);
-                        } else {
-                            md_file_printf(file, "%s %s\n", electronic_structure_source_str[(int)export_state.source], electronic_structure_value_mode_str(export_state.source, export_state.spin, export_state.use_magnitude));
-                        }
-
-                        md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", -(int)natoms, origin.x, origin.y, origin.z);
-                        md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", vol.dim[0], step_x.x, step_x.y, step_x.z);
-                        md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", vol.dim[1], step_y.x, step_y.y, step_y.z);
-                        md_file_printf(file, "%5i %12.6f %12.6f %12.6f\n", vol.dim[2], step_z.x, step_z.y, step_z.z);
-
-                        for (size_t i = 0; i < natoms; ++i) {
-                            md_file_printf(file, "%5i %12.6f %12.6f %12.6f %12.6f\n", (int)qm_numbers[i], (float)qm_numbers[i], qm_coords[i].x * ANGSTROM_TO_BOHR, qm_coords[i].y * ANGSTROM_TO_BOHR, qm_coords[i].z * ANGSTROM_TO_BOHR);
-                        }
-
-                        // This entry somehow relates to the number of densities
-                        md_file_printf(file, "%5i %5i\n", 1, orb_idx + 1);
-
-                        // Write density data
-                        int count = 0;
-                        for (int x = 0; x < vol.dim[0]; ++x) {
-                            for (int y = 0; y < vol.dim[1]; ++y) {
-                                for (int z = 0; z < vol.dim[2]; ++z) {
-                                    int idx = z * vol.dim[0] * vol.dim[1] + y * vol.dim[0] + x;
-                                    float val = data[idx];
-                                    md_file_printf(file, " %12.6E", val);
-                                    if (++count % 6 == 0) md_file_printf(file, "\n");
-                                }
-                            }
-                        }
-                        MD_LOG_INFO("Successfully exported electronic structure to '" MD_STR_FMT "'", MD_STR_ARG(path));
-                        break;
-                    }
-                    case EXPORT_FILE_FORMAT_RAW_MHD_XYZ: {
-                        /*
-                        * # EXAMPLE
-                        ObjectType = Image
-                        NDims = 3
-                        DimSize = 256 256 64
-                        ElementType = MET_USHORT
-                        HeaderSize = -1
-                        ElementSpacing = 1 1 1
-                        ElementByteOrderMSB = False
-                        ElementDataFile = image.raw
-                        */
-
-                        md_str_t basepath, filename_raw;
-                        basepath     = md_path_without_ext(path);
-                        filename_raw = md_path_filename(path);
-
-                        md_file_write(file, data, num_samples * sizeof(float));
-
-                        md_allocator_i* temp_arena = md_temp_allocator(temp);
-                        md_str_t mhd_path = md_alloc_printf(temp_arena, MD_STR_FMT ".mhd", MD_STR_ARG(basepath));
-                        md_str_t xyz_path = md_alloc_printf(temp_arena, MD_STR_FMT ".xyz", MD_STR_ARG(basepath));
-
-                        md_file_t mhd_file = { 0 };
-                        if (!md_file_open(&mhd_file, mhd_path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
-                            MD_LOG_ERROR("Failed to open .mhd file");
-                            goto done;
-                        }
-
-                        md_float3_t pos   = origin * BOHR_TO_ANGSTROM;
-                        md_float3_t step  = vol.voxel_size * BOHR_TO_ANGSTROM;
-
-                        md_file_printf(mhd_file, "ObjectType = Image\n");
-                        md_file_printf(mhd_file, "NDims = 3\n");
-                        md_file_printf(mhd_file, "DimSize = %i %i %i\n", vol.dim[0], vol.dim[1], vol.dim[2]);
-                        md_file_printf(mhd_file, "ElementType = MET_FLOAT\n");
-                        md_file_printf(mhd_file, "HeaderSize = -1\n");
-                        md_file_printf(mhd_file, "ElementSpacing = %12.6f %12.6f %12.6f\n", step.x, step.y, step.z);
-                        md_file_printf(mhd_file, "ElementByteOrderMSB = False\n");
-                        md_file_printf(mhd_file, "ElementDataFile = " MD_STR_FMT "\n", MD_STR_ARG(filename_raw));
-                        md_file_printf(mhd_file, "Position = %12.6f %12.6f %12.6f\n", pos.x, pos.y, pos.z);
-                        md_file_printf(mhd_file, "Orientation =\n");
-                        md_file_printf(mhd_file, "%12.6f %12.6f %12.6f\n", grid.orientation[0].x, grid.orientation[0].y, grid.orientation[0].z);
-                        md_file_printf(mhd_file, "%12.6f %12.6f %12.6f\n", grid.orientation[1].x, grid.orientation[1].y, grid.orientation[1].z);
-                        md_file_printf(mhd_file, "%12.6f %12.6f %12.6f\n", grid.orientation[2].x, grid.orientation[2].y, grid.orientation[2].z);
-
-                        md_file_close(&mhd_file);
-
-                        md_file_t xyz_file = { 0 };
-                        if (!md_file_open(&xyz_file, xyz_path, MD_FILE_WRITE | MD_FILE_CREATE | MD_FILE_TRUNCATE)) {
-                            MD_LOG_ERROR("Failed to open .xyz file");
-                            goto done;
-                        }
-                        MD_DEFER { md_file_close(&xyz_file); };
-                        
-                        // XYZ
-                        md_file_printf(xyz_file, "%zu\n", natoms);
-                        const FileEntry* system_file = file_list_system_file(&state.files.list);
-                        md_file_printf(xyz_file, "Geometry extracted from: '%s'\n", system_file ? system_file->path : "");
-                        for (size_t i = 0; i < natoms; ++i) {
-                            md_str_t sym = md_atomic_number_symbol(qm_numbers[i]);
-                            md_file_printf(xyz_file, "%-2s %12.6f %12.6f %12.6f\n", sym.ptr, qm_coords[i].x, qm_coords[i].y, qm_coords[i].z);
-                        }
-
-                        MD_LOG_INFO("Successfully exported electronic structure to '" MD_STR_FMT "'", MD_STR_ARG(path));
-
-                        break;
-                    }
-                    default:
-                        MD_ASSERT(false);
-                        break;
-                    }
+                    export_volume(state, path, (ExportFileFormat)file_format, orb_idx);
                 }
             }
         }
-        done:
         ImGui::End();
     }
 
@@ -9393,16 +9431,7 @@ struct QuantumChemistry : viamd::EventHandler {
             bool reset_view = false;
 
             if (rsp.selected != -1) {
-                if (nto.sel_nto_idx != rsp.selected) {
-                    nto.sel_nto_idx = rsp.selected;
-                    size_t nto_idx = (size_t)rsp.selected;
-
-                    init_volume(&nto.vol[NTO_Attachment], nto.grid, GL_R32F);
-                    init_volume(&nto.vol[NTO_Detachment], nto.grid, GL_R32F);
-
-                    evaluate_transition_density(state, nto.vol[NTO_Attachment].tex_id, nto.grid, nto_idx, ElectronicStructureTransitionDensityComponent::Attachment);
-                    evaluate_transition_density(state, nto.vol[NTO_Detachment].tex_id, nto.grid, nto_idx, ElectronicStructureTransitionDensityComponent::Detachment);
-                }
+                nto.sel_nto_idx = rsp.selected;
             }
 
             const float TEXT_BASE_HEIGHT = ImGui::GetTextLineHeightWithSpacing();
@@ -9676,23 +9705,33 @@ struct QuantumChemistry : viamd::EventHandler {
                     }
                 }
 
-                // The mesh rendering mode: the attachment and detachment densities as fields, extracted together
+                // The attachment and detachment densities, of the state's factors through their tiles on the device: in the
+                // mesh rendering mode as fields, extracted together, else as volumes. Neither before the tiles are there
+                // (made by a pool task).
                 const bool mesh_mode = state.settings.isosurface_rendering == IsosurfaceRendering_Mesh;
+                const auto panel_path = [](int i) { return i == NTO_Attachment ? es_path::attachment_density : es_path::detachment_density; };
+                const md_attribute_slice_t panel_slice = md_attribute_slice_1((uint32_t)MD_MAX(nto.sel_nto_idx, 0));
+                uint64_t panel_what[16] = {};
+                for (int i : nto_target_idx) {
+                    const int id[2] = {nto.sel_nto_idx, i};
+                    if (nto.sel_nto_idx >= 0) panel_what[i] = md_hash64(id, sizeof(id), 0x0b17);
+                }
                 if (mesh_mode) {
-                    const uint64_t pos_hash = panel_positions_hash(state);
-                    for (int i : nto_target_idx) {
-                        const int id[2] = {nto.sel_nto_idx, i};
-                        uint64_t key = md_hash64(id, sizeof(id), pos_hash);
-                        key = key ? key : 1;
-                        panel_meshes_field(&nto.mesh, &state, i, key, [&]() -> md_gto_iso_field_t* {
-                            if (nto.sel_nto_idx < 0) return nullptr;
-                            // from the state's factors; its set reads the tiles on the device the volumes read
-                            const md_str_t path = i == NTO_Attachment ? es_path::attachment_density : es_path::detachment_density;
-                            const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)nto.sel_nto_idx);
-                            md_gto_iso_field_t* f = iso_field_create_density(&state, path, &slice);
+                    panel_volumes_free(&nto.volumes, &state);
+                    bool there = true;
 #if MD_ENABLE_GPU
-                            const std::shared_ptr<const DensityGpuTiles> t = f ? density_gpu_tiles_ensure(&state, path, &slice) : nullptr;
-                            if (t) {
+                    std::shared_ptr<const DensityGpuTiles> tiles[2];
+                    for (int i : nto_target_idx) {
+                        if (panel_what[i]) there &= density_gpu_tiles_prepare(&state, panel_path(i), &panel_slice, &tiles[i == NTO_Attachment]) != 0;
+                    }
+#endif
+                    const uint64_t none[16] = {};
+                    const bool shown = md_memcmp(nto.mesh.what, panel_what, sizeof(panel_what)) == 0;
+                    if (there || !shown) {      // of the same at other positions, not there yet: the meshes shown stay
+                        panel_meshes_fields(&nto.mesh, &state, there ? panel_what : none, [&](int i) {
+                            md_gto_iso_field_t* f = iso_field_create_density(&state, panel_path(i), &panel_slice);
+#if MD_ENABLE_GPU
+                            if (const std::shared_ptr<const DensityGpuTiles>& t = tiles[i == NTO_Attachment]; f && t) {
                                 md_gto_iso_field_set_gpu_dmat(f, t->dm);
                                 iso_field_hold(f, t);
                             }
@@ -9700,9 +9739,15 @@ struct QuantumChemistry : viamd::EventHandler {
                             return f;
                         });
                     }
-                    panel_meshes_update(&nto.mesh, &state, 2, nto.iso_val * nto.iso_val, MD_GTO_ISO_SHEET_POSITIVE);
-                } else if (nto.mesh.meshes.key) {
-                    panel_meshes_free(&nto.mesh, &state);
+                    panel_meshes_update(&nto.mesh, &state, nto.iso_val * nto.iso_val, MD_GTO_ISO_SHEET_POSITIVE);
+                } else {
+                    if (nto.mesh.meshes.key || nto.mesh.positions) panel_meshes_free(&nto.mesh, &state);
+                    const md_grid_t grid = panel_volume_grid();
+                    panel_volumes_update(&nto.volumes, &state, panel_what, grid, [&](int i, Volume* vol) {
+                        if (!density_evaluate_ready(&state, panel_path(i), &panel_slice)) return 0;
+                        init_volume(vol, grid, GL_R32F);
+                        return density_evaluate(&state, vol->tex_id, grid, panel_path(i), &panel_slice, MD_GTO_OP_SET, true) ? 1 : -1;
+                    });
                 }
 
                 // The panels are only redrawn when something they show changed, or while their meshes are
@@ -9715,12 +9760,10 @@ struct QuantumChemistry : viamd::EventHandler {
                     }
                     const int layout[2] = { width, height };
                     render_hash = md_hash64(layout, sizeof(layout), render_hash);
+                    render_hash = md_hash64(panel_what, sizeof(panel_what), render_hash);
                     for (int i : nto_target_idx) {
-                        const uint64_t vol_version = volume::data_version(nto.vol[i].tex_id);
-                        render_hash = md_hash64(&i, sizeof(i), render_hash);
-                        render_hash = md_hash64(&nto.vol[i].tex_id, sizeof(nto.vol[i].tex_id), render_hash);
-                        render_hash = md_hash64(&vol_version, sizeof(vol_version), render_hash);
-                        render_hash = md_hash64(&nto.vol[i].texture_to_world, sizeof(nto.vol[i].texture_to_world), render_hash);
+                        const Volume* vol = panel_volume(nto.volumes, i, panel_what[i]);
+                        render_hash = md_hash64_combine(render_hash, vol ? nto.volumes.slot[i].where : 0);
                     }
                     render_hash = md_hash64(&proj_mat, sizeof(proj_mat), render_hash);
                     render_hash = md_hash64(&nto.iso_val, sizeof(nto.iso_val), render_hash);
@@ -9799,6 +9842,7 @@ struct QuantumChemistry : viamd::EventHandler {
                             iso_written = isomesh::render(&nto.mesh.target[i], mesh_desc, &panel_converged);
                             converged &= panel_converged;
                         } else if (enabled) {
+                            const Volume* vol = panel_volume(nto.volumes, i, panel_what[i]);
                             volume::IsoRenderDesc vol_desc = {
                                 .render_target = {
                                     .depth  = gbuf.depth,
@@ -9808,10 +9852,10 @@ struct QuantumChemistry : viamd::EventHandler {
                                     .clear_color = true,
                                 },
                                 .texture = {
-                                    .density_volume = nto.vol[i].tex_id,
+                                    .density_volume = vol ? vol->tex_id : 0,
                                 },
                                 .matrix = {
-                                    .model = nto.vol[i].texture_to_world,
+                                    .model = vol ? vol->texture_to_world : md_float4x4_ident(),
                                     .view  = view_mat,
                                     .proj  = proj_mat,
                                     .inv_proj = inv_proj_mat,
@@ -11422,7 +11466,7 @@ struct QuantumChemistry : viamd::EventHandler {
         md_allocator_i* heap = md_get_heap_allocator();
 
         // The fields are of one geometry
-        const uint64_t positions = panel_positions_hash(state);
+        const uint64_t positions = atom_positions_hash(state);
         if (positions != ctv.positions_hash) {
             ctv_cache_clear();
             ctv.positions_hash = positions;
