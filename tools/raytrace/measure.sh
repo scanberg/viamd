@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Makes images of a workspace, ray traced or not, with what the light was at their pixels (src/raytrace_measure.inl):
+# Makes images of a workspace, ray traced or not, or times it (src/raytrace_measure.inl):
 #
 #   tools/raytrace/measure.sh <viamd> <workspace> <outdir> "name:key=value,key=value" ...
 #

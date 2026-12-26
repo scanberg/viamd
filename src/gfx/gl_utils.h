@@ -3,6 +3,8 @@
 #include "gl.h"
 #include <core/md_str.h>
 
+#include <vector>
+
 namespace gl {
 
 bool get_shader_compile_error(char* buffer, int max_length, GLuint shader);
@@ -25,6 +27,9 @@ bool free_texture(GLuint* texture);
 bool set_texture_1D_data(GLuint texture, int level, const void* data, GLenum format);
 bool set_texture_2D_data(GLuint texture, int level, const void* data, GLenum format);
 bool set_texture_3D_data(GLuint texture, int level, const void* data, GLenum format);
+
+// All of it read back, as so many channels, 1 or 4: dim is its size. target: GL_TEXTURE_2D or GL_TEXTURE_3D
+std::vector<float> read_texture(int dim[3], GLenum target, GLuint texture, int channels);
 
 bool clear_texture_1D(GLuint texture, int level);
 bool clear_texture_2D(GLuint texture, int level);

@@ -471,7 +471,7 @@ struct RayTracingPace {
 // The view from many points of the lens, once it stands still (render_lens)
 static struct {
     bool on = false;                    // this frame is of one of them
-    bool off = false;                   // never: it can not, or is not to be measured (raytrace_measure.inl)
+    bool off = false;                   // never: it can not
     int  count = 0;                     // those in the mean, 0: it has not begun
     bool again = false;                 // once it has them all: input may have changed something
     bool renews = false;                // there was one before
@@ -504,7 +504,6 @@ static struct {
     uint64_t meshes = 0;                // and the isosurfaces (iso_meshes_hash)
     uint64_t given = 0;                 // what is being made of it (raytrace::scene_end), 0: nothing
     SceneDetail given_detail;
-    uint64_t given_volumes = 0, given_meshes = 0;
     uint64_t last_scene = 0, last_seen = 0;
     int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
     struct {
@@ -519,16 +518,12 @@ static struct {
     double touched = 0.0;               // when anything was last
     RayTracingPace pace_moving = {.pace = 1};   // of the frames in which the view moves, all of which are filtered. From few on up
     bool  moved = false;                // the last frame was one of those
-    int   fixed_samples = 0;            // measuring (raytrace_measure.inl): so many instead
-    int   fixed_parts = 1;
-    int   fixed_pace_moving = 0;
-    int   fixed_scale_moving = 0;       // 0: that of the pace
+    int   fixed_pace_moving = -1;       // measuring (raytrace_measure.inl): that instead, and a sample for each pixel in a frame of a view that stands still
 } ray_tracing;
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static void measure_frame_end();
 // Makes the images asked for, if any (raytrace_measure.inl)
 static void measure_update(ApplicationState* state);
-static bool measure_touched();
 static bool measure_quick();
 // All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
 static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max);
@@ -7559,7 +7554,7 @@ static bool ray_tracing_more() {
     v.slices_ms += ms;
     v.slices += 1;
     v.asked = now;
-    const int input = measure_touched() ? (int)application::Input_Pressed : application::input_waiting();
+    const int input = application::input_waiting();
     if (input == application::Input_Pressed || (input != application::Input_None && v.patient)) return false;
     return (float)md_tick_to_milliseconds(now - v.began) + 0.5f * ms < v.budget_ms;
 }
@@ -7710,8 +7705,8 @@ static void ray_tracing_followed() {
     md_gl_capture_read();
     raytrace::scene_follow(rt.detail.used);
     const float ms = (float)md_tick_to_milliseconds(md_tick_now() - began);
-    rt.follows_ms = rt.follows_ms > 0.0f ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.01f;     // The first may have to be made
-    rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_samples == 0;
+    rt.follows_ms = rt.follows_ms > 0.0f ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.01f;     // The first has to get its memory
+    rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_pace_moving < 0;
 }
 
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
@@ -7760,10 +7755,10 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     rt.last_seen   = seen;
 
     const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
-    const bool measured = rt.fixed_samples > 0;
+    const bool fixed = rt.fixed_pace_moving >= 0;
     const bool follows = rt.follows && scene == rt.scene;
     const bool detail_off = scene == rt.scene && !follows && (rt.detail.solids_max < RAY_TRACING_SOLIDS_MAX || ray_tracing_detail_off(tolerance));
-    if (!rt.given && rt.still >= STILL_FRAMES && (scene != rt.scene ? rt.scene_still >= STILL_FRAMES_SCENE : detail_off && (measured || rt.still >= STILL_FRAMES_DETAIL))) {
+    if (!rt.given && rt.still >= STILL_FRAMES && (scene != rt.scene ? rt.scene_still >= STILL_FRAMES_SCENE : detail_off && (fixed || rt.still >= STILL_FRAMES_DETAIL))) {
         const SceneDetail detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX);
         if (scene == rt.scene && detail.key == rt.detail.key) {
             rt.detail.asked = tolerance;
@@ -7775,17 +7770,15 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
             ray_tracing_moved(state);   // From there on
             rt.given = scene;
             rt.given_detail = detail;
-            rt.given_volumes = volumes_hash(state);
-            rt.given_meshes  = iso_meshes_hash(meshes);
         }
     }
-    if (rt.given && raytrace::scene_made(measured)) {
+    if (rt.given && raytrace::scene_made(fixed)) {
         if (rt.given == scene) {
             raytrace::scene_take();
             rt.scene  = scene;
             rt.detail = rt.given_detail;
-            rt.volumes = rt.given_volumes;
-            rt.meshes  = rt.given_meshes;
+            rt.volumes = volumes_hash(state);
+            rt.meshes  = iso_meshes_hash(meshes);
         } else {
             raytrace::scene_drop();
         }
@@ -7798,10 +7791,10 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     if (rt.still < STILL_FRAMES && !goes_on) return {};
 
     // By the frame before this one
-    if (rt.fixed_samples == 0 && rt.moved && moving) {
+    if (!fixed && rt.moved && moving) {
         ray_tracing_pace(rt.pace_moving, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING), (float)(state->app.timing.delta_s * 1000.0), settings.frame_ms * 0.5f);
     }
-    const bool sliced = !moving && rt.fixed_samples == 0;
+    const bool sliced = !moving && !fixed;
     const ImGuiIO& io = ImGui::GetIO();
     if (moving || input_activity() || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.InputQueueCharacters.Size > 0) rt.touched = ImGui::GetTime();
     auto& v = rt.still_view;
@@ -7833,18 +7826,16 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         v.began = v.asked = now;
     }
     rt.moved = moving;
-    const auto& pace = RAY_TRACING_PACES[v.pace];
-    const auto& pace_moving = RAY_TRACING_PACES_MOVING[rt.fixed_samples ? rt.fixed_pace_moving : rt.pace_moving.pace];
-
-    desc.samples = moving ? pace_moving.samples : rt.fixed_samples ? rt.fixed_samples : pace.samples;
-    desc.parts   = moving ? pace_moving.parts : rt.fixed_samples ? rt.fixed_parts : pace.parts;
+    const auto& pace_moving = RAY_TRACING_PACES_MOVING[fixed ? rt.fixed_pace_moving : rt.pace_moving.pace];
+    desc.samples = moving ? pace_moving.samples : fixed ? 1 : RAY_TRACING_PACES[v.pace].samples;
+    desc.parts   = moving ? pace_moving.parts   : fixed ? 1 : RAY_TRACING_PACES[v.pace].parts;
     desc.more    = sliced ? ray_tracing_more : nullptr;
     desc.samples_max = settings.samples;
-    desc.carry_most  = rt.fixed_samples ? 24 : MD_MIN(24, settings.samples / 8);     // outnumbered by those to come
+    desc.carry_most  = fixed ? 24 : MD_MIN(24, settings.samples / 8);     // outnumbered by those to come
     desc.followed = follows;
     desc.moved    = rt.moved_atoms;
     desc.moving   = moving;
-    desc.moving_scale = rt.fixed_samples && rt.fixed_scale_moving ? rt.fixed_scale_moving : pace_moving.scale;
+    desc.moving_scale = pace_moving.scale;
     desc.key_samples  = pace_moving.key_samples;
     raytrace::Light light = raytrace::trace(desc);
     if (rt.given || detail_off) light.done = false;     // There is more to come of it

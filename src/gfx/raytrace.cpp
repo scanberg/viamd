@@ -700,25 +700,13 @@ void scene_add_mesh(const Mesh& mesh) {
     add_mesh(next.meshes, mesh);
 }
 
-static std::vector<float> texture_read(GLenum target, GLuint tex, GLenum format, int channels, int dim[3]) {
-    dim[2] = 1;
-    glBindTexture(target, tex);
-    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH,  &dim[0]);
-    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &dim[1]);
-    if (target == GL_TEXTURE_3D) glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH, &dim[2]);
-    std::vector<float> data((size_t)dim[0] * (size_t)dim[1] * (size_t)dim[2] * (size_t)channels);
-    glGetTexImage(target, 0, format, GL_FLOAT, data.data());
-    glBindTexture(target, 0);
-    return data;
-}
-
 // How much of the light is stopped at most in each block of a volume, per length of the volume (raytrace.frag, track)
 static void bounds_create(GLuint* tex, const Volume& volume) {
     constexpr int   BLOCK = 8;          // As raytrace.frag, and
     constexpr float SLABS = 150.0f;
     int dim[3], width[3];
-    const std::vector<float> values   = texture_read(GL_TEXTURE_3D, volume.values, GL_RED, 1, dim);
-    const std::vector<float> transfer = texture_read(GL_TEXTURE_2D, volume.transfer, GL_RGBA, 4, width);
+    const std::vector<float> values   = gl::read_texture(dim, GL_TEXTURE_3D, volume.values, 1);
+    const std::vector<float> transfer = gl::read_texture(width, GL_TEXTURE_2D, volume.transfer, 4);
     const int   blocks[3] = {MD_DIV_UP(dim[0], BLOCK), MD_DIV_UP(dim[1], BLOCK), MD_DIV_UP(dim[2], BLOCK)};
     const float extent = volume.range_end - volume.range_beg;
     std::vector<float> bounds((size_t)blocks[0] * (size_t)blocks[1] * (size_t)blocks[2]);

@@ -728,16 +728,7 @@ struct Texels {
     int dim[3] = {1, 1, 1};
     int channels = 0;
 
-    void read(GLenum target, GLuint tex, int channel_count) {
-        channels = channel_count;
-        glBindTexture(target, tex);
-        glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH,  &dim[0]);
-        glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &dim[1]);
-        if (target == GL_TEXTURE_3D) glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH, &dim[2]);
-        data.resize((size_t)dim[0] * (size_t)dim[1] * (size_t)dim[2] * (size_t)channels);
-        glGetTexImage(target, 0, channels == 1 ? GL_RED : GL_RGBA, GL_FLOAT, data.data());
-        glBindTexture(target, 0);
-    }
+    Texels(GLenum target, GLuint tex, int channel_count) : channels(channel_count) { data = gl::read_texture(dim, target, tex, channels); }
 
     // Linear between the texels, that of the edge past it
     md_float4_t sample(float x, float y, float z) const {
@@ -848,8 +839,7 @@ std::function<void(raytrace::MeshFn)> capture(const Surface* surfaces, size_t nu
         buffer_read(c.indices,  s.mesh->ibo, s.index_offset, s.index_count / 3 * 3);
         if (s.coloring == Coloring_ColorVolume && s.color_volume) {
             if (volume_of != s.color_volume) {
-                volume = std::make_shared<Texels>();
-                volume->read(GL_TEXTURE_3D, s.color_volume, 4);
+                volume = std::make_shared<Texels>(GL_TEXTURE_3D, s.color_volume, 4);
                 volume_of = s.color_volume;
             }
             c.volume = volume;
@@ -857,8 +847,7 @@ std::function<void(raytrace::MeshFn)> capture(const Surface* surfaces, size_t nu
         if (s.coloring == Coloring_VertexField && s.mesh->vbo_value && s.field_colormap) {
             buffer_read(c.values, s.mesh->vbo_value, 0, (size_t)s.mesh->vertex_count * 4);
             if (colormap_of != s.field_colormap) {
-                colormap = std::make_shared<Texels>();
-                colormap->read(GL_TEXTURE_2D, s.field_colormap, 4);
+                colormap = std::make_shared<Texels>(GL_TEXTURE_2D, s.field_colormap, 4);
                 colormap_of = s.field_colormap;
             }
             c.colormap = colormap;

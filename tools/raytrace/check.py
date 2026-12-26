@@ -6,9 +6,8 @@
 Each scene is drawn from a few samples and from many, of which the filters leave next to all as it is, right but for a little noise:
 their root mean square difference (of 255, where something is drawn) is to be below the limit of the scene. That finds coarse errors
 of the filters, and none that both have. The finer check is another application to compare with, as of before a change: what is not to
-change the images is to be below the limit there. What is to change them can be switched off for it by further keys, of
-src/raytrace_measure.inl: those that the other one does not know, it leaves alone. The images stay in <dir>. Takes about a minute, with a display. Exit code 1: something
-is off.
+change the images is to be below the limit there. Further keys are those of src/raytrace_measure.inl. The images stay in <dir>. Takes
+about a minute, with a display. Exit code 1: something is off.
 """
 import argparse
 import os
