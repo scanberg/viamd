@@ -16,7 +16,7 @@ static struct {
     GLuint sum = 0;                 // RGBA32F
     GLuint image = 0;               // The one it began with
     int    width = 0, height = 0;
-    int    count = 0;               // in the sum
+    float  weight = 0.0f;           // of those in the sum
     md_float3_t background = {};
 } gl;
 
@@ -71,7 +71,7 @@ static void pass(GLuint program, GLuint to, GLuint image, float share, bool blen
     glUniform1i(glGetUniformLocation(program, "u_image"), 0);
     glUniform1i(glGetUniformLocation(program, "u_sum"), 1);
     glUniform1f(glGetUniformLocation(program, "u_share"), share);
-    glUniform1f(glGetUniformLocation(program, "u_count"), (float)gl.count);
+    glUniform1f(glGetUniformLocation(program, "u_weight"), gl.weight);
     glUniform3fv(glGetUniformLocation(program, "u_background"), 1, gl.background.elem);
     const GLuint textures[2] = {image, to == gl.sum ? 0 : gl.sum};
     for (int i = 1; i >= 0; --i) {
@@ -105,15 +105,15 @@ bool begin(uint32_t image, int width, int height, const md_float3_t& background)
         gl.width  = width;
         gl.height = height;
     }
-    gl.count = 0;
+    gl.weight = 0.0f;
     gl.background = background;
     pass(gl.program[1], gl.image, image, 0.0f, false);
     return true;
 }
 
-void add(uint32_t image) {
-    pass(gl.program[0], gl.sum, image, 0.0f, gl.count > 0);
-    gl.count += 1;
+void add(uint32_t image, float weight) {
+    pass(gl.program[0], gl.sum, image, weight, gl.weight > 0.0f);
+    gl.weight += weight;
 }
 
 void draw(float share) {

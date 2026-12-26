@@ -106,6 +106,7 @@ static struct {
     uint64_t lit_key = 0;       // The same but for the view
     int    first = 0;           // Where the samples go on in their sequence, over all views
     int    turn = 0;            // The part next to have samples while the view moves
+    int    beside = 0;          // Samples that the views beside had, which have others (Desc::beside)
     bool   lit = false;         // There is a result, of this view
     int    samples = 0;         // Of each pixel, those carried over from other views not among them
     int    part = 0;            // Those of parts [0, part) have more, which are not counted until all have
@@ -1552,14 +1553,16 @@ static void rehearse(Desc desc, const md_gl_lighting_t& light, float environment
 // The light of a view beside the one that stands still, whose samples stay as they are
 static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir) {
     constexpr int PARTS = 4096;         // All but none, as samples are of what is new
+    constexpr int FIRST = 1 << 20;
     Grid* const still = gl.grid;
-    const int parts = gl.parts, part = gl.part, part_samples = gl.part_samples, samples = gl.samples;
+    const int parts = gl.parts, part = gl.part, part_samples = gl.part_samples, samples = gl.samples, first = gl.first;
     if (!gl.of_beside.fbo) pair_create(&gl.of_beside, GL_RGBA16F, gl.width, gl.height);
     Grid& g = ensure_grid(MD_CLAMP(desc.moving_scale, 2, GRID_SCALE_MAX));
     const bool layers = scene_has_layers();
 
     gl.grid = &g;
-    gl.first  += samples;
+    gl.first   = FIRST + gl.beside;     // Those of the view that stands still go on without a gap
+    gl.beside += MD_MAX(desc.samples, 1);
     gl.samples = 0;
     gl.parts   = PARTS;
     gl.part    = 0;
@@ -1580,7 +1583,7 @@ static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float
     if (layers) resolve_layers(desc);
     enlarge(desc);
 
-    gl.first  += gl.part_samples - samples;
+    gl.first   = first;
     gl.grid    = still;
     gl.samples = samples;
     gl.parts   = parts;
@@ -1604,7 +1607,7 @@ void restart(int first_sample) {
     gl.key = 0;
     gl.resolved = 0;
     gl.first = first_sample;
-    gl.turn = 0;
+    gl.turn = gl.beside = 0;
     gl.samples = gl.part = 0;
 }
 

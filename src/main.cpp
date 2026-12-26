@@ -473,6 +473,7 @@ static struct {
     bool on = false;                    // this frame is of one of them
     bool off = false;                   // never: it can not
     int  count = 0;                     // those in the mean, 0: it has not begun
+    int  samples = 0;                   // of the traced light, that the last one had
     bool again = false;                 // once it has them all: input may have changed something
     bool renews = false;                // there was one before
     int  still = 0;                     // frames the image has been the same before
@@ -528,7 +529,6 @@ static struct {
     bool  moved = false;                // the last frame was one of those
     int   fixed_pace_moving = -1;       // measuring (raytrace_measure.inl): that instead, and a sample for each pixel in a frame of a view that stands still
 } ray_tracing;
-static int ray_tracing_samples(const ApplicationState* state);
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static void measure_frame_end();
 // Makes the images asked for, if any (raytrace_measure.inl)
@@ -1851,8 +1851,9 @@ static void update_view_param(ApplicationState* data) {
     const float aspect_ratio = (float)data->gbuffer.width / (float)data->gbuffer.height;
 
     if (taa_active(data) && data->visuals.temporal_aa.jitter) {
-        static uint32_t i = 0;
-        i = (i+1) % jitter_count(data);
+        // Those through the lens by their number: the frames of the light come between them, and would take some of the positions
+        static uint32_t frame = 0;
+        const uint32_t i = (lens.on ? (uint32_t)lens.count : ++frame) % jitter_count(data);
         param.jitter.curr = data->view.jitter.sequence[i] - 0.5f;
         if (data->view.mode == CameraMode::Perspective) {
             const md_float2_t j = param.jitter.curr;
@@ -2217,12 +2218,12 @@ static void draw_main_menu(ApplicationState* data) {
                         machine_dirty = true;
                     }
                 }
-                prop::row("samples", "Per pixel, after which the light is done and the image is kept.\nWith depth of field a few of them do, as the views it is made of add their own.");
+                prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
                 machine_dirty |= ImGui::SliderInt("##samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
                 prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
                 machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
                 prop::row("progress");
-                if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, ray_tracing_samples(data));
+                if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, data->visuals.ray_tracing.samples);
                 else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : ray_tracing.traced.done ? "too much in the scene" : "waits for the view to stand still");
                 const raytrace::SceneInfo& info = raytrace::scene_info();
                 ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
@@ -7493,7 +7494,8 @@ static void draw_script_visualization(ApplicationState* state, const script::Dra
 
 constexpr int   LENS_VIEWS = 128;
 constexpr int   LENS_STILL_FRAMES = 6;      // before it begins
-constexpr int   LENS_LIGHT_SAMPLES_MIN = 8; // and samples of the traced light. With 4 the mean gets worse
+constexpr int   LENS_LIGHT_SAMPLES = 8;     // and samples of the traced light, which gets the others meanwhile
+constexpr int   LENS_LIGHT_PART = 64;       // The next view, once there are LENS_VIEWS, is at one in so many samples more
 constexpr float LENS_BLUR  = 0.16f;         // About the distance between as many points of a unit disk
 
 // Depth of field as of a camera is of a view that stands still. Else, and until there are enough views, it is that of post-processing
@@ -7509,6 +7511,14 @@ static void lens_free() {
 
 static bool lens_settled(const ApplicationState* state) {
     return !lens_wanted(state) || (lens.count >= LENS_VIEWS && !lens.again);
+}
+
+// The first ones at once. They all have the noise of the light there is, so that more follow as it gets less, until the light is done:
+// about as many each time its samples double, or the last few would make up most of the mean and not be spread evenly over the lens
+static bool lens_due(const ApplicationState* state) {
+    if (lens.count < LENS_VIEWS) return true;
+    if (!state->render.traced) return abs(ray_tracing.traced.samples - lens.samples) >= MD_MAX(1, lens.samples / LENS_LIGHT_PART);
+    return lens.again || !state->settings.lazy_rendering;
 }
 
 // Evenly spread over the unit disk however many there are (the R2 sequence)
@@ -7743,13 +7753,6 @@ static void ray_tracing_followed() {
     rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_pace_moving < 0;
 }
 
-// Per pixel, after which the light is done. The views through the lens go by it but add some of their own, so that it is as good in their
-// mean with far fewer before
-static int ray_tracing_samples(const ApplicationState* state) {
-    const int samples = state->visuals.ray_tracing.samples;
-    return lens_wanted(state) ? MD_MIN(samples, MD_MAX(samples / 64, LENS_LIGHT_SAMPLES_MIN)) : samples;
-}
-
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
 // goes along with the view, for as long as the scene stays as it is, and with the atoms (ray_tracing_follow). The scene is given
 // again when it changed and has stood still for a moment, as that takes tens of milliseconds, and so it is when it is not as
@@ -7776,11 +7779,12 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .bounce_light = settings.bounce_light,
     };
     if (lens.on) {
-        // By that of the view from the middle, which has all of its samples
+        // By that of the view from the middle
         desc.samples = desc.key_samples = 2;
         desc.moving  = desc.beside = true;
         desc.carry_most = settings.samples;
         desc.moving_scale = 2;
+        rt.still_view.asked = 0;    // The time it takes is not what drawing leaves of the next slice's frame
         return raytrace::trace(desc);
     }
 
@@ -7845,7 +7849,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         // as much: fewer would not make the frames shorter, only more of them
         glFinish();
         const md_tick_t now = md_tick_now();
-        const float drawn_ms = rt.moved || !rt.traced.light ? 0.0f : (float)md_tick_to_milliseconds(now - v.asked);
+        const float drawn_ms = rt.moved || !rt.traced.light || !v.asked ? 0.0f : (float)md_tick_to_milliseconds(now - v.asked);
         v.patient   = ImGui::GetTime() - rt.touched > RAY_TRACING_PATIENT_AFTER;
         v.budget_ms = settings.frame_ms * (v.patient ? RAY_TRACING_PATIENCE : 1.0f);
         v.budget_ms = MD_MAX(v.budget_ms - drawn_ms, 0.5f * v.budget_ms);
@@ -7872,7 +7876,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     desc.samples = moving ? pace_moving.samples : fixed ? 1 : RAY_TRACING_PACES[v.pace].samples;
     desc.parts   = moving ? pace_moving.parts   : fixed ? 1 : RAY_TRACING_PACES[v.pace].parts;
     desc.more    = sliced ? ray_tracing_more : nullptr;
-    desc.samples_max = ray_tracing_samples(state);
+    desc.samples_max = settings.samples;
     desc.carry_most  = fixed ? 24 : MD_MIN(24, settings.samples / 8);     // outnumbered by those to come
     desc.followed = follows;
     desc.moved    = rt.moved_atoms;
@@ -7880,7 +7884,11 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     desc.moving_scale = pace_moving.scale;
     desc.key_samples  = pace_moving.key_samples;
     raytrace::Light light = raytrace::trace(desc);
-    if (rt.given || detail_off) light.done = false;     // There is more to come of it
+    if (rt.given || detail_off) {
+        // It begins anew with what is to come
+        light.done = false;
+        light.samples = 0;
+    }
     return light;
 }
 
@@ -7946,9 +7954,22 @@ static void render_scene(ApplicationState* state) {
     POP_GPU_SECTION()
 }
 
-// The scene from the next point of the lens, into the mean of those there are, which takes the place of the image kept
+// The mean of the views through the lens in the place of the image kept
+static void lens_show(ApplicationState* state) {
+    iso_mesh_converged = true;      // By the mean of the views
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, state->image.width, state->image.height);
+    // Soon, although few are seen as so many images: from about 6 on the mean is closer to what it comes to than post-processing is.
+    // Later if there is a mean already, to one that is most likely the same
+    const float from = lens.renews ? 0.5f * LENS_VIEWS : 0.0f, to = lens.renews ? 1.0f * LENS_VIEWS : 8.0f;
+    const float t = MD_CLAMP(((float)lens.count - from) / (to - from), 0.0f, 1.0f);
+    lens_mean::draw(t * t * (3.0f - 2.0f * t));
+}
+
+// The scene from the next point of the lens, into the mean of those there are
 static void render_lens(ApplicationState* state) {
-    if (lens.count == 0 || lens.count >= LENS_VIEWS) {
+    if (lens.count == 0 || (lens.count >= LENS_VIEWS && state->render.traced)) {
         lens.renews = lens.count > 0;
         lens.count = 0;
         lens.again = false;
@@ -7975,18 +7996,12 @@ static void render_lens(ApplicationState* state) {
     lens.on = false;
     state->render.traced = traced;
     ray_tracing.traced = light;
-    iso_mesh_converged = true;      // By the mean of the views
 
-    lens_mean::add(state->image.tex);
+    // Worth as much as its light: those with little of it soon make up little of the mean
+    lens_mean::add(state->image.tex, (float)MD_MAX(light.samples, 1));
+    lens.samples = light.samples;
     lens.count += 1;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glViewport(0, 0, state->image.width, state->image.height);
-    // Soon, although few are seen as so many images: from about 6 on the mean is closer to what it comes to than post-processing is.
-    // Later if there is a mean already, to one that is most likely the same
-    const float from = lens.renews ? 0.5f * LENS_VIEWS : 0.0f, to = lens.renews ? 1.0f * LENS_VIEWS : 8.0f;
-    const float t = MD_CLAMP(((float)lens.count - from) / (to - from), 0.0f, 1.0f);
-    lens_mean::draw(t * t * (3.0f - 2.0f * t));
+    lens_show(state);
 }
 
 // Saves the screenshot from the framebuffer bound (create_screenshot), and it is no longer pending
@@ -7998,8 +8013,8 @@ static void screenshot_save(ApplicationState* state) {
 
 // How much there is of the traced light and the views through the lens, by about the time they take
 static float converged(const ApplicationState* state) {
-    constexpr float LENS_VIEW = 0.5f;       // in samples of the light
-    const float samples = ray_tracing_on(state) ? (float)ray_tracing_samples(state) : 0.0f;
+    constexpr float LENS_VIEW = 0.25f;      // in samples of the light
+    const float samples = ray_tracing_on(state) ? (float)state->visuals.ray_tracing.samples : 0.0f;
     const float views   = lens_wanted(state) ? LENS_VIEW * LENS_VIEWS : 0.0f;
     const float done    = (state->render.traced ? samples : MD_MIN((float)ray_tracing.traced.samples, samples)) + MD_MIN(LENS_VIEW * (float)lens.count, views);
     return samples + views > 0.0f ? done / (samples + views) : 1.0f;
@@ -8051,17 +8066,18 @@ static void render(ApplicationState* state) {
         if (lens.count > 0) lens.again = true;
         else lazy.settle_frames = settle_frames(state);
     }
-    // Once it stands still, from many points of the lens. That settles all else too, but for the ray traced light, which these go by
+    // Once it stands still, from many points of the lens. That settles all else too, but for the ray traced light, which these go by:
+    // it goes on between them
     const bool by_lens = lens_wanted(state);
     lens.still = by_lens && !changed ? lens.still + 1 : 0;
-    const bool lens_ready = lens.still > LENS_STILL_FRAMES && lazy.traced;
-    const bool lens_view = lens_ready && (!lens_settled(state) || !state->settings.lazy_rendering);
+    const bool lens_ready = lens.still > LENS_STILL_FRAMES && (lazy.traced || ray_tracing.traced.samples >= LENS_LIGHT_SAMPLES);
+    const bool lens_view = lens_ready && lens_due(state);
     if (lens_ready) lazy.settle_frames = 0;
     if (!by_lens) {
         lens_free();
     }
 
-    const bool scene = lens_view || (lens.count == 0 && (!state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged || !lazy.traced));
+    const bool scene = lens_view || !lazy.traced || (lens.count == 0 && (!state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged));
     lazy.history = (lazy.history << 1) | (scene ? 1 : 0);
     if (lens_view) {
         PUSH_GPU_SECTION("Lens")
@@ -8070,6 +8086,7 @@ static void render(ApplicationState* state) {
     } else if (scene) {
         PUSH_GPU_SECTION("Scene")
         render_scene(state);
+        if (lens.count > 0) lens_show(state);
         POP_GPU_SECTION()
         lazy.image_valid = true;
         if (lazy.settle_frames > 0) lazy.settle_frames -= 1;

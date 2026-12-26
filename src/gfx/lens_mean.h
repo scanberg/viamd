@@ -12,7 +12,7 @@ namespace lens_mean {
 // Of images from there on: the one of display colors given is what is shown until there are enough of them. Their alpha is how much of
 // this background they hide (md_gl_post_settings_t::matte), or 1. False if it can not
 bool begin(uint32_t image, int width, int height, const md_float3_t& background);
-void add(uint32_t image);
+void add(uint32_t image, float weight);
 // Into the framebuffer bound, from its first pixel on: so much of the mean over the image it began with
 void draw(float share);
 
