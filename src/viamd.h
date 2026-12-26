@@ -36,6 +36,7 @@
 #include <md_gl_mol.h>
 #include <md_gl_post.h>
 #include <gfx/view_param.h>
+#include <gfx/raytrace.h>
 
 #include <task_system.h>
 #include <surface_field.h>
@@ -1466,6 +1467,10 @@ struct ApplicationState {
             md_float2_t sequence[JITTER_SEQUENCE_MAX] {};
         } jitter;
 
+        // From which point of the lens the scene is seen: x, y in the unit disk, {0, 0} its middle. What is in focus stays where it is
+        // in the image, all else moves by as much as the depth of field blurs it (visuals.dof). Not while orthographic
+        md_float2_t lens = {0, 0};
+
 		ViewTransform target = {};
 
         // Where it is drawn: the dockspace's central node, what the windows docked about it leave (CreateDockspace),
@@ -1507,6 +1512,7 @@ struct ApplicationState {
 
     struct {
         bool  hide_gui = true;
+        bool  transparent = false;     // Without the background, which alpha is of: PNG, without the GUI
         ScreenshotResolution resolution = ScreenshotResolution::View;
         int   res_x = 1920;
         int   res_y = 1080;
@@ -1720,6 +1726,7 @@ struct ApplicationState {
     // The image of the view as it was made last, before the marks (md_gl_post_present)
     struct {
         int width = 0, height = 0;
+        bool matte = false;             // How much it hides of the background is in alpha (md_gl_post_settings_t)
         uint32_t fbo = 0;
         uint32_t tex = 0;
     } image;
@@ -1821,11 +1828,14 @@ struct ApplicationState {
 
         struct { 
             bool enabled = true;
-            float intensity = 5.0f;
+            float intensity = 5.0f;     // this one: as occluded as it is
             md_gl_ao_mode_t mode = MD_GL_AO_PERFORMANCE;
         } ssao;
 
         bool occlusion_temporal = true; // accumulate the shadows and the ambient occlusion over frames
+
+        // In place of both, and with the light the surfaces pass on to each other, once the view stands still
+        raytrace::Settings ray_tracing;
 
 #if EXPERIMENTAL_CONE_TRACED_AO == 1
         struct {
@@ -1868,11 +1878,6 @@ struct ApplicationState {
                 float motion_scale = 1.0f;
             } motion_blur;
         } temporal_aa;
-
-        struct {
-            bool enabled = true;
-            float weight = 1.0f;
-        } sharpen;
 
         struct {
             bool draw_control_points = false;
@@ -2122,8 +2127,11 @@ struct ApplicationState {
         uint64_t scene_key = 0;         // of the image kept
         uint64_t marks_key = 0;         // of the marks kept, 0 for none
         uint32_t settle_frames = 0;     // still to make after the last change
+        bool traced = true;             // the ray traced light has all its samples (or there is none): it takes far more frames
         bool image_valid = false;       // image holds the scene (not after it is made anew)
         uint64_t version = 0;           // render_invalidate()
+        bool atoms_moved = false;       // in this frame, from where they were in the last: what motion blur is of
+        uint32_t atoms_moving = 0;      // in so many frames, one after the other, up to this one
 
         // Of the main loop's: for the keys
         uint64_t selection_hash = 0;

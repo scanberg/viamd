@@ -155,6 +155,7 @@ struct DvrRenderDesc {
     struct {
         uint32_t depth = 0;
         uint32_t color = 0;
+        uint32_t distance = 0;      // RG16F, how far away what is seen is (md_gl_gbuffer_t::radiance_depth), optional
         uint32_t width = 0;
         uint32_t height = 0;
         bool clear_color = false;
@@ -192,6 +193,8 @@ struct DvrRenderDesc {
         const md_float4_t* equations = NULL;
     } planes;
 
+    // At half the resolution, for a view that moves: enlarged without crossing the edges of the depth. Not of slices
+    bool quickly = false;
     // The transfer function's colours decoded from sRGB to linear radiance: for an HDR target (the isosurfaces')
     bool linear_output = false;
     // The volume on the planes instead of through their cut (slices): where each ray meets each plane in front of the

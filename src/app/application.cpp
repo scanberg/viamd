@@ -16,6 +16,13 @@
 #include <gfx/gl.h>
 #include <GLFW/glfw3.h>
 
+#if MD_PLATFORM_OSX
+#define GLFW_EXPOSE_NATIVE_COCOA
+#include <GLFW/glfw3native.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
 #if MD_PLATFORM_WINDOWS
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
@@ -27,6 +34,7 @@
 #include <nfd_glfw3.h>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <implot.h>
 #include <implot3d.h>
 #include <plot_input.h>
@@ -232,14 +240,50 @@ static void APIENTRY gl_callback(GLenum source, GLenum type, GLuint id, GLenum s
     }
 }
 
+// VIAMD_BACKGROUND=1: measuring beside other work (raytrace_measure.inl). The window is hidden; on macOS the application is
+// not made active either, has no icon in the Dock or menu bar, and is kept from App Nap, which would throttle it
+static bool background_mode() {
+    const char* e = getenv("VIAMD_BACKGROUND");
+    return e && e[0] && strcmp(e, "0") != 0;
+}
+#if MD_PLATFORM_OSX
+static void background_app() {
+    id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+    ((BOOL (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 1L);      // accessory
+    id info = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
+    id why = ((id (*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), "viamd benchmark");
+    id act = ((id (*)(id, SEL, unsigned long long, id))objc_msgSend)(info, sel_registerName("beginActivityWithOptions:reason:"), 0x00FFFFFFULL, why);
+    ((id (*)(id, SEL))objc_msgSend)(act, sel_registerName("retain"));      // (held for the process's life)
+}
+static void background_window(GLFWwindow* w) {
+    // Shown behind every other window: one that is not shown is not drawn into at full speed
+    id win = (id)glfwGetCocoaWindow(w);
+    if (win) ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("orderBack:"), (id)nullptr);
+}
+#endif
+
 bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
+    if (background_mode()) glfwInitHint(GLFW_COCOA_MENUBAR, GLFW_FALSE);
     if (!glfwInit()) {
         // TODO Throw critical error
         MD_LOG_ERROR("Error while initializing glfw.");
         return false;
     }
     glfwSetErrorCallback(error_callback);
+    if (background_mode()) {
+#if MD_PLATFORM_OSX
+        background_app();
+#endif
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+    }
 
+    if (width == 0 && height == 0 && background_mode()) {
+        // Whatever the screen, which is of no size while asleep
+        width  = 1600;
+        height = 900;
+    }
     if (width == 0 && height == 0) {
         int count;
         GLFWmonitor** monitors = glfwGetMonitors(&count);
@@ -267,6 +311,9 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
         return false;
     }
 
+#if MD_PLATFORM_OSX
+    if (background_mode()) background_window(window);
+#endif
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
     if (gl3wInit() != GL3W_OK) {
@@ -512,6 +559,15 @@ void render_imgui(Context* ctx) {
     }
 
     glfwMakeContextCurrent(window);
+}
+
+int input_waiting() {
+    glfwPollEvents();       // Into ImGui's queue
+    int input = Input_None;
+    for (const ImGuiInputEvent& e : ImGui::GetCurrentContext()->InputEventsQueue) {
+        input = MD_MAX(input, e.Type == ImGuiInputEventType_MousePos ? (int)Input_Moved : (int)Input_Pressed);
+    }
+    return input;
 }
 
 void swap_buffers(Context* ctx) { glfwSwapBuffers((GLFWwindow*)ctx->window.ptr); }

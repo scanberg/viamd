@@ -613,6 +613,18 @@ void gl::pbo_upload_shutdown(void) {
     for (int i = 0; i < PBO_SLOT_COUNT; ++i) pbo_slot_release(g_pbo[i]);
 }
 
+std::vector<float> gl::read_texture(int dim[3], GLenum target, GLuint texture, int channels) {
+    dim[0] = dim[1] = dim[2] = 1;
+    glBindTexture(target, texture);
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_WIDTH,  &dim[0]);
+    glGetTexLevelParameteriv(target, 0, GL_TEXTURE_HEIGHT, &dim[1]);
+    if (target == GL_TEXTURE_3D) glGetTexLevelParameteriv(target, 0, GL_TEXTURE_DEPTH, &dim[2]);
+    std::vector<float> data((size_t)dim[0] * (size_t)dim[1] * (size_t)dim[2] * (size_t)channels);
+    glGetTexImage(target, 0, channels == 1 ? GL_RED : GL_RGBA, GL_FLOAT, data.data());
+    glBindTexture(target, 0);
+    return data;
+}
+
 bool gl::clear_texture_1D(GLuint texture, int level) {
     if (!glIsTexture(texture)) return false;
 

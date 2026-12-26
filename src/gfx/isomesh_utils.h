@@ -16,12 +16,12 @@
 // it has (unless desc.keep_drawing). A caller drawing into a view that is redrawn only on change (a panel) redraws
 // until 'converged'.
 //
-// A frame is six passes over the meshes (isomesh.frag: two layers peeled exactly, the stochastic depth behind them, where the
-// ray entered what it is in there, the transmittance in front of each of those, the radiance times visibility; five without an
-// optical density), each a program of its own, into a target of a sample per pixel, and one pass into the mean that also puts
-// it over the caller's target (once the mean is kept, that alone), all over the pixels the surfaces' bounds cover. The mean
+// A frame is five passes over the meshes (isomesh.frag: two layers peeled exactly, the stochastic depth behind them, the
+// transmittance in front of each of those and where the ray entered what it is in there, the radiance times visibility), each a
+// program of its own, into a target of a sample per pixel, and one pass into the mean that also puts it over the caller's target
+// (once the mean is kept, or in the first frame of a view, that alone), all over the pixels the surfaces' bounds cover. The mean
 // antialiases the edges: it is of the caller's jittered projections, or when there are none (proj as proj_no_jitter) of a
-// jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 24 for the history.
+// jitter of its own over the pixel. A Target holds 58 bytes per pixel for the frame and 24 for the history.
 //
 // The triangles are drawn as curved patches, divided until they are smooth at the size they are seen (isomesh.tesc, isomesh.tese):
 // the vertices, their normals and values are all that takes.
@@ -29,6 +29,7 @@
 // The caller's jitter moves the edges of the opaque scene as well, and what goes over it has to be of the frames with the same
 // surface behind: the mean is of those alone, and has that surface's distance beside it (isomesh_accumulate.frag).
 
+#include <md_gl.h>
 #include <core/md_vec.h>
 #include <md_gl_post.h>
 #include <gfx/isolines.h>
@@ -36,8 +37,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include <functional>
+
 struct ViewParam;
 struct md_gl_gbuffer_t;
+namespace raytrace { struct Mesh; }
 
 namespace isomesh {
 
@@ -59,6 +63,9 @@ struct Mesh {
     uint32_t index_count  = 0;
     md_float3_t   bounds_min = {0, 0, 0};    // of the curved surface, in the mesh's own coordinates
     md_float3_t   bounds_max = {0, 0, 0};
+    float    bend_most = 0.0f;      // how far the curved edges are off straight ones, at most and all but one in a thousand
+    float    bend      = 0.0f;
+    bool     passing   = false;     // the next one takes its place within a few frames: it is drawn faster
     uint64_t version = 0;   // bumped on every upload
 };
 
@@ -81,24 +88,26 @@ void mesh_free(Mesh* mesh);
 struct Target {
     uint32_t width = 0, height = 0;
     uint32_t tex_frame_color = 0;      // radiance, and how much of the view it hides (RGBA16F)
+    uint32_t tex_frame_behind = 0;     // the same of what is estimated: behind the two nearest layers (RGBA16F)
     uint32_t tex_frame_t     = 0;      // log transmittance of all (R16F)
     uint32_t tex_frame_od    = 0;      // optical depth of what the surfaces enclose, in front of four distances (RGBA16F)
     uint32_t tex_frame_depth = 0;      // the stochastic depth, to test against
     uint32_t tex_frame_z     = 0;      // and to read (R32F)
-    uint32_t tex_frame_medium[2] = {}; // the last fragments in front of a random distance and the first (isomesh.frag, PASS_MEDIUM),
+    uint32_t tex_frame_medium[2] = {}; // the last fragments in front of a random distance and the first (isomesh.frag, PASS_TRANSMITTANCE),
                                        // RG32F and R32F: blended, which not every GPU does with RGBA32F
     uint32_t tex_peel_depth[2] = {};   // the depths of the two nearest layers (32F)
     uint32_t tex_peel_opacity  = 0;    // and their opacities (RG16F)
-    uint32_t fbo_color = 0;         // tex_frame_color + tex_frame_depth
+    uint32_t fbo_color = 0;         // tex_frame_color, tex_frame_behind + tex_frame_depth
     uint32_t fbo_depth = 0;         // tex_frame_z + tex_frame_depth
-    uint32_t fbo_medium = 0;        // tex_frame_medium[0], [1]
     uint32_t fbo_t     = 0;         // tex_frame_t, tex_frame_od
+    uint32_t fbo_medium = 0;        // and tex_frame_medium[0], [1]
     uint32_t fbo_peel[2] = {};      // tex_peel_opacity + tex_peel_depth[i]
     uint32_t fbo       = 0;         // the history being written
     uint32_t tex_history_color[2] = {};
     uint32_t tex_history_t[2]     = {};     // and the distance of the opaque scene it is over (RG16F)
     uint32_t cur = 0;           // which history holds the mean
     uint32_t frame = 0;         // frames in the mean
+    uint32_t first = 0;         // the first of them in the sequence of thresholds: goes on from one view to the next
     uint64_t hash = 0;          // of what the mean is of
     uint64_t triangles = 0;     // of all the surfaces, before they are divided
 };
@@ -138,6 +147,7 @@ struct RenderDesc {
     struct {
         uint32_t depth = 0;     // the opaque scene (single sampled), optional
         uint32_t color = 0;     // RGBA16F, required
+        uint32_t distance = 0;  // RG16F, how far away what is seen is (md_gl_gbuffer_t::radiance_depth), optional
         uint32_t width = 0;
         uint32_t height = 0;
         bool clear_color = false;
@@ -175,5 +185,13 @@ bool render(Target* target, const RenderDesc& desc, bool* converged = nullptr);
 // Opaque surfaces, into the G-buffer: lit and shadowed with the opaque geometry, whatever their alpha, and in front of
 // it or behind it as their depth has it. Before render, whose surfaces are over what the G-buffer holds.
 void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& view, const md_gl_gbuffer_t& gbuffer);
+
+// How much larger the cells of the mesh could be for one that is passing to be drawn without curving it: less than 1 where they are
+// too large for that already
+double coarser_moving(const Mesh& mesh, const md_float4x4_t& model, const md_float4x4_t& view, const md_float4x4_t& proj, uint32_t height);
+
+// The triangles of the surfaces in world space, the opaque and the translucent, each with the color at its middle and what it
+// encloses, for ray tracing. They are read back from the GPU, and what is returned gives them, on any thread
+std::function<void(std::function<void(const raytrace::Mesh&)>)> capture(const Surface* surfaces, size_t num_surfaces);
 
 }  // namespace isomesh

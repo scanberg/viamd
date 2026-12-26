@@ -150,6 +150,12 @@ vec3 medium_radiance(vec3 color, vec3 N, vec3 V) {
     return albedo * (direct + environment_irradiance(N));
 }
 
+// The diffuse part's share of the key light, which keeps a surface from reflecting more than it receives (compose.frag of mdlib)
+float diffuse_share(float roughness) {
+    float d = max(0.58 - roughness, 0.0);
+    return 1.0 - 0.42 * d * d;
+}
+
 // What the surface sends toward the eye (L), and how much it hides of what lies behind it. The diffuse part is scaled by the
 // surface's coverage (alpha); the specular part is not, so a clear surface still shows its reflections. The opacity is the
 // coverage plus what the surface reflects away. In the basic model the surface is its shaded colour over its coverage.
@@ -180,7 +186,7 @@ void shade_surface(vec3 color, float alpha, vec3 N, vec3 V, out vec3 L, out floa
         float F = FresnelSchlick(HdotV, F0);
         vec3  E = u_dir_radiance * u_light_strength;
         specular += vec3(D * G * F / (4.0 * NdotV * NdotL + 0.0001)) * E * NdotL;
-        diffuse  += (1.0 - F) * albedo * INV_PI * E * NdotL;
+        diffuse  += diffuse_share(roughness) * (1.0 - F) * albedo * INV_PI * E * NdotL;
     }
 
     // What the surface reflects of its surroundings is the directional albedo of its specular lobe:

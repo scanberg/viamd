@@ -958,12 +958,27 @@ struct EsIsoMesh {
     IsoBuild* field_build = nullptr;    // the field of another key, being made on a worker thread
     uint64_t field_build_key = 0;       // the key of the last one begun
     IsoMeshes meshes = {};
+    double coarser = 1.0;           // so much larger are its cells while the atoms move (moving_coarser)
 
     // A field at the vertices (SurfaceColoring::Field)
     SurfaceFieldPoints field_points = {};
     uint64_t values_key = 0;        // of the mesh and the field the values are of
     ColorScaleSpan span = {};
 };
+
+// While the atoms move the mesh is made again as soon as it is done, which takes the GPU from the image: then it has cells so much
+// larger that it is of about as many vertices as this, where that is fewer. But only as far as it can be drawn as it is from where it
+// is seen: to curve it would take longer. Not where they jump from one of the trajectory to the next every few frames, for which
+// there is time
+static double moving_coarser(const EsIsoMesh& em, const ApplicationState* state) {
+    constexpr uint32_t MOVING_FRAMES = 4, VERTICES = 40000;
+    constexpr double   COARSER_MAX = 1.7;
+    if (state->render.atoms_moving < MOVING_FRAMES) return 1.0;
+    if (em.coarser > 1.0) return em.coarser;    // by the mesh of those at rest
+    const auto& m = state->view.param.matrix.curr;
+    const double flat = isomesh::coarser_moving(em.meshes.mesh, iso_meshes_model_matrix(), m.view, m.proj, state->gbuffer.height);
+    return MD_CLAMP(MD_MIN(sqrt((double)em.meshes.mesh.vertex_count / (double)VERTICES), flat), 1.0, COARSER_MAX);
+}
 
 static bool field_spec_equal(const FieldRef& a, const FieldRef& b) {
     return a.source == b.source && a.spin == b.spin && a.nto_component == b.nto_component &&
@@ -1289,7 +1304,9 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
     geometry.sys = &state->mold.sys;
     geometry.atom_xyz = em.field_xyz;
     geometry.num_atoms = em.field_num_atoms;
-    const bool ok = iso_meshes_update(&em.meshes, state, slots, num_slots, iso_meshes_cell_size(es.resolution), em.field_key, &geometry);
+    em.coarser = moving_coarser(em, state);
+    em.meshes.mesh.passing = em.coarser > 1.0;
+    const bool ok = iso_meshes_update(&em.meshes, state, slots, num_slots, em.coarser * iso_meshes_cell_size(es.resolution), em.field_key, &geometry);
     field_build_begin(em, state, field_key, spec);
     if (!ok) return 0;
 

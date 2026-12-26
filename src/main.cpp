@@ -45,6 +45,7 @@
 #include <gfx/camera_utils.h>
 #include <gfx/volumerender_utils.h>
 #include <gfx/isomesh_utils.h>
+#include <gfx/lens_mean.h>
 #include <iso_meshes.h>
 #include <density_cache.h>
 #include <es_planes.h>
@@ -160,12 +161,12 @@ static void image_free(ApplicationState* state) {
     state->render.image_valid = false;
 }
 
-static void image_resize(ApplicationState* state, int width, int height) {
-    if (state->image.width == width && state->image.height == height) return;
+static void image_resize(ApplicationState* state, int width, int height, bool matte = false) {
+    if (state->image.width == width && state->image.height == height && state->image.matte == matte) return;
     image_free(state);
     glGenTextures(1, &state->image.tex);
     glBindTexture(GL_TEXTURE_2D, state->image.tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, width, height, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, matte ? GL_RGBA16F : GL_RGB10_A2, width, height, 0, GL_RGBA, GL_FLOAT, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -177,6 +178,7 @@ static void image_resize(ApplicationState* state, int width, int height) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     state->image.width  = width;
     state->image.height = height;
+    state->image.matte  = matte;
 }
 
 // What Evaluate would do with the script as it is in the editor (script::plan): how each of its properties
@@ -369,26 +371,6 @@ static uint32_t jitter_count(const ApplicationState* state) {
     return MD_MIN(count, (uint32_t)JITTER_SEQUENCE_MAX);
 }
 
-// Which anti-aliasing passes run: the switch and the mode. Temporal carries more than the smoothing (the jitter,
-// motion blur, sharpening), all of it off with it.
-static inline bool fxaa_active(const ApplicationState* state) {
-    const auto& aa = state->visuals.anti_aliasing;
-    return aa.enabled && aa.mode == AntiAliasingMode::FXAA;
-}
-static inline bool taa_active(const ApplicationState* state) {
-    const auto& aa = state->visuals.anti_aliasing;
-    return aa.enabled && aa.mode == AntiAliasingMode::TAA;
-}
-
-// The frames the shadows and the ambient occlusion take to settle when they are filtered over time: their histories,
-// twice through their sample patterns (visibility_temporal.frag of mdlib)
-static constexpr uint32_t OCCLUSION_SETTLE_FRAMES = 32;
-
-static inline bool occlusion_temporal_active(const ApplicationState* state) {
-    const bool shadows = state->visuals.shadows.enabled && state->visuals.shading.light > 0.0f;
-    return (shadows || state->visuals.ssao.enabled) && state->visuals.occlusion_temporal;
-}
-
 // A screenshot is the image as lazy rendering leaves it once it has settled (render()): with the GUI, the window as it
 // is shown; without, the image alone at the screenshot's size (the window's or another), the view not moved over for
 // the windows. Either way it is made as the view is, frame by frame, until it has settled.
@@ -397,6 +379,37 @@ static inline bool screenshot_pending(const ApplicationState* state) {
 }
 static inline bool screenshot_offscreen(const ApplicationState* state) {
     return screenshot_pending(state) && state->screenshot.hide_gui;
+}
+// Without the background, which only a PNG can be
+static inline bool screenshot_transparent(const ApplicationState* state) {
+    return screenshot_offscreen(state) && state->screenshot.transparent && image_format_from_ext(md_path_ext(state->screenshot.path_to_file)) == ImageFormat_PNG;
+}
+
+// Which anti-aliasing passes run: the switch and the mode. Temporal carries more than the smoothing (the jitter,
+// motion blur), all of it off with it. An image without its background is not by FXAA, which has no alpha.
+static inline bool fxaa_active(const ApplicationState* state) {
+    const auto& aa = state->visuals.anti_aliasing;
+    return aa.enabled && aa.mode == AntiAliasingMode::FXAA && !screenshot_transparent(state);
+}
+static inline bool taa_active(const ApplicationState* state) {
+    const auto& aa = state->visuals.anti_aliasing;
+    return aa.enabled && (aa.mode == AntiAliasingMode::TAA || screenshot_transparent(state));
+}
+
+// The frames the shadows and the ambient occlusion take to settle when they are filtered over time: their histories,
+// twice through their sample patterns (visibility_temporal.frag of mdlib)
+static constexpr uint32_t OCCLUSION_SETTLE_FRAMES = 32;
+
+// The ranges of the ray tracing's settings (raytrace::Settings)
+static constexpr int   RAY_TRACING_BOUNCES_MAX  = 8;
+static constexpr int   RAY_TRACING_SAMPLES_MIN  = 64;
+static constexpr int   RAY_TRACING_SAMPLES_MAX  = 16384;
+static constexpr float RAY_TRACING_FRAME_MS_MIN = 6.0f;
+static constexpr float RAY_TRACING_FRAME_MS_MAX = 100.0f;
+
+static inline bool occlusion_temporal_active(const ApplicationState* state) {
+    const bool shadows = state->visuals.shadows.enabled && state->visuals.shading.light > 0.0f;
+    return (shadows || state->visuals.ssao.enabled) && state->visuals.occlusion_temporal;
 }
 
 // The colour and alpha of a slice's edge as the slices are drawn (behind what of them is in front): none for the one
@@ -444,9 +457,92 @@ struct IsoMeshSurfaces {
     uint64_t colors_hash = 0;   // of what they are coloured by, which they do not show themselves
 };
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
+
+// How many samples of a frame while the view moves (RAY_TRACING_PACES_MOVING), adapted to the time it takes (ray_tracing_pace)
+struct RayTracingPace {
+    int   pace = 0;
+    int   pace_max = 0;                 // one more made the frames late, not to be tried again for a while (hold frames)
+    int   hold = 0;
+    static constexpr int FRAMES = 5;
+    float frame_ms[FRAMES] = {};        // the last frames
+    int   frames = 0;
+};
+
+// The view from many points of the lens, once it stands still (render_lens)
+static struct {
+    bool on = false;                    // this frame is of one of them
+    bool off = false;                   // never: it can not
+    int  count = 0;                     // those in the mean, 0: it has not begun
+    int  samples = 0;                   // of the traced light, that the last one had
+    bool again = false;                 // once it has them all: input may have changed something
+    bool renews = false;                // there was one before
+    int  still = 0;                     // frames the image has been the same before
+    ViewParam param;                    // of the last one
+    md_gl_gbuffer_t gbuffer = {};       // theirs: what is picked and marked is where it is seen from the middle
+} lens;
+static void lens_free();
+
+// How far a view that stands still has come (render), for draw_convergence_bar
+static struct {
+    float  fraction = 1.0f;             // 1: it is done
+    double since = 0.0;                 // when what is seen last changed
+    float  alpha = 0.0f;                // of the bar
+} convergence;
+static void draw_convergence_bar(const ApplicationState* state);
+
+// How coarse the splines may be which are traced (capture_scene): by the view it was found for
+struct SceneDetail {
+    raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
+    uint64_t key = 0;                   // of the levels of detail it comes to, 0: there are no splines
+    size_t   solids = 0;
+    size_t   solids_max = 0;            // no more than so many, if that can be
+};
+
+// The main view's (trace_light)
+static struct {
+    raytrace::Light traced;             // of the frame
+    uint64_t scene = 0;                 // what is traced
+    SceneDetail detail;                 // and how coarse its splines are
+    bool  follows = false;              // it goes with the atoms, which move (ray_tracing_follow)
+    float moved_atoms = 0.0f;           // about how far they did since the last frame, Å
+    std::vector<md_float3_t> atoms;     // where some of those shown were
+    bool  follows_late = false;         // but takes too long for it: not again until they stand still
+    float follows_ms = 0.0f;
+    GLsync captured = 0;                // the GPU is done with what of it is read then (ray_tracing_followed)
+    uint64_t volumes = 0;               // the volumes in it (volumes_hash)
+    uint64_t meshes = 0;                // and the isosurfaces (iso_meshes_hash)
+    uint64_t given = 0;                 // what is being made of it (raytrace::scene_end), 0: nothing
+    SceneDetail given_detail;
+    uint64_t last_scene = 0, last_seen = 0;
+    int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
+    struct {
+        int   pace = 0;                 // of RAY_TRACING_PACES, a slice: a few ms, of which a frame has as many as there is time for
+        int   slices = 0;               // at that pace, and what they took
+        float slices_ms = 0.0f;
+        md_tick_t asked = 0;            // when the GPU was done with the last slice
+        float budget_ms = 0.0f;         // for all of the frame, from
+        md_tick_t began = 0;
+        bool  patient = false;          // nobody has touched anything for a while
+    } still_view;
+    double touched = 0.0;               // when anything was last
+    RayTracingPace pace_moving = {.pace = 1};   // of the frames in which the view moves, all of which are filtered. From few on up
+    bool  moved = false;                // the last frame was one of those
+    int   fixed_pace_moving = -1;       // measuring (raytrace_measure.inl): that instead, and a sample for each pixel in a frame of a view that stands still
+} ray_tracing;
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
+static void measure_frame_end();
+// Makes the images asked for, if any (raytrace_measure.inl)
+static void measure_update(ApplicationState* state);
+static bool measure_quick();
+// All that is drawn, for ray tracing, and what of it is not in opaque_scene_hash
+static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max);
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later = false);
+static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes);
+static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes);
+static uint64_t volumes_hash(const ApplicationState* state);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
-static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
+static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance);
+static bool isosurfaces_are_raycast(const ApplicationState* state, const Representation& rep);
 
 static void draw_load_dataset_window(ApplicationState* state);
 static void draw_main_menu(ApplicationState* state);
@@ -553,6 +649,10 @@ static void apply_visual_settings(void* user_data) {
     v.temporal_aa.jitter_samples = jitter_samples_options[jitter_samples_index(v.temporal_aa.jitter_samples)];
     state->settings.render_scale = MD_CLAMP(state->settings.render_scale, RENDER_SCALE_MIN, 1.0f);
     v.shadows.softness = MD_CLAMP(v.shadows.softness, SHADOW_SOFTNESS_MIN, SHADOW_SOFTNESS_MAX);
+    v.ray_tracing.bounces  = MD_CLAMP(v.ray_tracing.bounces, 0, RAY_TRACING_BOUNCES_MAX);
+    v.ray_tracing.bounce_light = MD_CLAMP(v.ray_tracing.bounce_light, 0.0f, 1.0f);
+    v.ray_tracing.samples  = MD_CLAMP(v.ray_tracing.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX);
+    v.ray_tracing.frame_ms = MD_CLAMP(v.ray_tracing.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX);
     if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < MD_GL_SHADING_COUNT)) look.shading.mode = factory.shading.mode;
     if (!(0 <= (int)look.shading.colors && (int)look.shading.colors < MD_GL_COLORS_COUNT)) look.shading.colors = factory.shading.colors;
     if (!(0 <= (int)look.tonemapping.tonemapper && (int)look.tonemapping.tonemapper < MD_GL_CURVE_COUNT)) look.tonemapping.tonemapper = factory.tonemapping.tonemapper;
@@ -686,6 +786,11 @@ int main(int argc, char** argv) {
     app_settings::bind_enum(MD_STR_LIT("ssao_mode"), &state.visuals.ssao.mode);
     app_settings::bind(MD_STR_LIT("ssao_intensity"), &state.visuals.ssao.intensity);
     app_settings::bind(MD_STR_LIT("occlusion_temporal"), &state.visuals.occlusion_temporal);
+    app_settings::bind(MD_STR_LIT("ray_tracing"), &state.visuals.ray_tracing.enabled);
+    app_settings::bind(MD_STR_LIT("ray_tracing_bounces"), &state.visuals.ray_tracing.bounces);
+    app_settings::bind(MD_STR_LIT("ray_tracing_bounce_light"), &state.visuals.ray_tracing.bounce_light);
+    app_settings::bind(MD_STR_LIT("ray_tracing_samples"), &state.visuals.ray_tracing.samples);
+    app_settings::bind(MD_STR_LIT("ray_tracing_frame_ms"), &state.visuals.ray_tracing.frame_ms);
     app_settings::bind(MD_STR_LIT("anti_aliasing"), &state.visuals.anti_aliasing.enabled);
     app_settings::bind_enum(MD_STR_LIT("anti_aliasing_mode"), &state.visuals.anti_aliasing.mode);
     app_settings::bind(MD_STR_LIT("taa_jitter_samples"), &state.visuals.temporal_aa.jitter_samples);
@@ -693,8 +798,6 @@ int main(int argc, char** argv) {
     app_settings::bind(MD_STR_LIT("taa_history_max"), &state.visuals.temporal_aa.feedback_max);
     app_settings::bind(MD_STR_LIT("motion_blur"), &state.visuals.temporal_aa.motion_blur.enabled);
     app_settings::bind(MD_STR_LIT("motion_blur_strength"), &state.visuals.temporal_aa.motion_blur.motion_scale);
-    app_settings::bind(MD_STR_LIT("sharpen"), &state.visuals.sharpen.enabled);
-    app_settings::bind(MD_STR_LIT("sharpen_strength"), &state.visuals.sharpen.weight);
     // The look a session starts with (Visuals > Save as Default)
     {
         auto& look = state.settings.look;
@@ -926,6 +1029,7 @@ int main(int argc, char** argv) {
         if (state.animation.show_window) draw_animation_window(&state);
 
         draw_async_task_window(&state);
+        draw_convergence_bar(&state);
         draw_main_menu(&state);
         draw_notifications_window();
 
@@ -1620,6 +1724,8 @@ int main(int argc, char** argv) {
         update_md_buffers(&state);
         POP_GPU_SECTION();
 
+        measure_update(&state);
+
         PUSH_GPU_SECTION("Render");
         render(&state);
         POP_GPU_SECTION();
@@ -1627,6 +1733,7 @@ int main(int argc, char** argv) {
         PUSH_GPU_SECTION("Main thread tasks");
         task_system::run_main_queue();
         POP_GPU_SECTION();
+        measure_frame_end();
         profiler::frame_end();
 
         // Reset frame allocator
@@ -1664,6 +1771,7 @@ int main(int argc, char** argv) {
     }
     iso_meshes_shutdown(&state);    // what the isosurface meshes' pool tasks made, on the GPU stream
     isomesh::shutdown();
+    raytrace::shutdown();
     // Its preload is a pool job: before the pool goes. Whatever else reads it was waited for above (the fields' builds)
     density_cache_destroy(state.mold.density_cache);
     state.mold.density_cache = nullptr;
@@ -1673,6 +1781,7 @@ int main(int argc, char** argv) {
     md_gl_gbuffer_free(&state.gbuffer);
     md_gl_marks_free(&state.marks);
     image_free(&state);
+    lens_free();
 #if MD_ENABLE_GPU
     if (state.gpu_device) {
         // A queued readback writes into a GL texture and frees its staging memory, so nothing
@@ -1742,8 +1851,9 @@ static void update_view_param(ApplicationState* data) {
     const float aspect_ratio = (float)data->gbuffer.width / (float)data->gbuffer.height;
 
     if (taa_active(data) && data->visuals.temporal_aa.jitter) {
-        static uint32_t i = 0;
-        i = (i+1) % jitter_count(data);
+        // Those through the lens by their number: the frames of the light come between them, and would take some of the positions
+        static uint32_t frame = 0;
+        const uint32_t i = (lens.on ? (uint32_t)lens.count : ++frame) % jitter_count(data);
         param.jitter.curr = data->view.jitter.sequence[i] - 0.5f;
         if (data->view.mode == CameraMode::Perspective) {
             const md_float2_t j = param.jitter.curr;
@@ -1772,6 +1882,23 @@ static void update_view_param(ApplicationState* data) {
             param.matrix.inv.proj = camera_clip_to_view_matrix_ortho(-w, w, -h, h, n, f);
         }
         param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
+    }
+
+    if (data->view.mode == CameraMode::Perspective && (data->view.lens.x != 0.0f || data->view.lens.y != 0.0f)) {
+        // The radius of the lens is that by which what is at infinity moves by the aperture, a part of the height of the view
+        const float focus = MD_MAX(data->visuals.dof.focus_depth, 1.0e-3f);
+        const float radius = 2.0f * focus * data->visuals.dof.aperture * 0.01f / param.matrix.curr.proj_no_jitter.elem[1][1];
+        const float x = data->view.lens.x * radius, y = data->view.lens.y * radius;
+        md_float4x4_t skew = md_float4x4_ident(), skew_inv = skew;
+        skew.elem[2][0] = -x / focus;
+        skew.elem[2][1] = -y / focus;
+        skew_inv.elem[2][0] = x / focus;
+        skew_inv.elem[2][1] = y / focus;
+        param.matrix.curr.view = md_float4x4_translate(-x, -y, 0.0f) * param.matrix.curr.view;
+        param.matrix.inv.view  = param.matrix.inv.view * md_float4x4_translate(x, y, 0.0f);
+        param.matrix.curr.proj = param.matrix.curr.proj * skew;
+        param.matrix.inv.proj  = skew_inv * param.matrix.inv.proj;
+        param.matrix.curr.proj_no_jitter = param.matrix.curr.proj_no_jitter * skew;
     }
 
     param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
@@ -2040,8 +2167,12 @@ static void draw_main_menu(ApplicationState* data) {
                         data->visuals.ssao.mode = (md_gl_ao_mode_t)mode;
                         machine_dirty = true;
                     }
-                    prop::row("occlusion strength", "How much the ambient occlusion darkens. The shadows have no such setting: they are as dark as the light is strong.");
+                    const bool traced = data->visuals.ray_tracing.enabled;
+                    prop::row("occlusion strength", traced ? "Not used by Ray Tracing, which finds how much light is occluded and how much is passed on together"
+                                                           : "How much the ambient occlusion darkens. The shadows have no such setting: they are as dark as the light is strong.");
+                    ImGui::BeginDisabled(traced);
                     machine_dirty |= ImGui::SliderFloat("##ssao_intensity", &data->visuals.ssao.intensity, 0.0f, 8.f, "%.2f");
+                    ImGui::EndDisabled();
                 }
 
                 if (shadows_on || ao_on) {
@@ -2066,6 +2197,40 @@ static void draw_main_menu(ApplicationState* data) {
                 prop::section_end();
             }
             machine_dirty |= occlusion_toggled;
+
+            // All of the light, in the place of the above where it has been found
+            auto& rt = data->visuals.ray_tracing;
+            bool rt_toggled = false;
+            if (prop::section_toggle("Ray Tracing", &rt.enabled, &rt_toggled, false,
+                                     "Trace the light through the whole scene: the shadows, the ambient occlusion and the light the surfaces pass on to each other.\n"
+                                     "It starts from what is found on screen, goes along when the view or the atoms move, and converges over many frames\n"
+                                     "once they stand still. Whether the light casts shadows, and how soft they are, is set under Shadows & Occlusion.\n"
+                                     "Transparent surfaces and volumes dim the light that passes through them, and are lit by it.\n"
+                                     "Not traced: isosurfaces drawn without a mesh, and volumes beyond the third.")) {
+                prop::row("bounces", "How many surfaces the light may meet on its way. 0: shadows and ambient occlusion alone.");
+                machine_dirty |= ImGui::SliderInt("##bounces", &rt.bounces, 0, RAY_TRACING_BOUNCES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp);
+                if (rt.bounces > 0) {
+                    prop::row("bounced light", "How much surfaces pass on to each other of the light that their colors reflect.\n"
+                                               "The more, the brighter and the more colored what lies between them: with all of it, bright colors glow there.");
+                    float percent = 100.0f * rt.bounce_light;
+                    if (ImGui::SliderFloat("##bounce_light", &percent, 0.0f, 100.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+                        rt.bounce_light = 0.01f * percent;
+                        machine_dirty = true;
+                    }
+                }
+                prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
+                machine_dirty |= ImGui::SliderInt("##samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+                prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
+                machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
+                prop::row("progress");
+                if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, data->visuals.ray_tracing.samples);
+                else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : ray_tracing.traced.done ? "too much in the scene" : "waits for the view to stand still");
+                const raytrace::SceneInfo& info = raytrace::scene_info();
+                ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
+                                      info.copies, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
+                prop::section_end();
+            }
+            machine_dirty |= rt_toggled;
 #if EXPERIMENTAL_CONE_TRACED_AO == 1
             if (prop::section_toggle("Cone Traced AO", &data->visuals.cone_traced_ao.enabled)) {
                 prop::row("intensity");
@@ -2143,19 +2308,12 @@ static void draw_main_menu(ApplicationState* data) {
                     prop::row("history max", "How much of the previous frames is kept where the image is still");
                     machine_dirty |= ImGui::SliderFloat("##history_max", &data->visuals.temporal_aa.feedback_max, 0.5f, 1.0f, "%.2f");
                     // On, and how much, on one row each: the amount means nothing while off
-                    prop::row("motion blur");
+                    prop::row("motion blur", "Of the atoms while they move. A view that turns about a scene that stands still stays sharp");
                     machine_dirty |= ImGui::Checkbox("##motion_blur", &data->visuals.temporal_aa.motion_blur.enabled);
                     if (data->visuals.temporal_aa.motion_blur.enabled) {
                         ImGui::SameLine(0.0f, gap);
                         ImGui::SetNextItemWidth(-FLT_MIN);
                         machine_dirty |= ImGui::SliderFloat("##motion_blur_strength", &data->visuals.temporal_aa.motion_blur.motion_scale, 0.f, 2.0f, "strength %.2f");
-                    }
-                    prop::row("sharpen");
-                    machine_dirty |= ImGui::Checkbox("##sharpen", &data->visuals.sharpen.enabled);
-                    if (data->visuals.sharpen.enabled) {
-                        ImGui::SameLine(0.0f, gap);
-                        ImGui::SetNextItemWidth(-FLT_MIN);
-                        machine_dirty |= ImGui::SliderFloat("##sharpen_strength", &data->visuals.sharpen.weight, 0.0f, 4.0f, "strength %.2f");
                     }
                 }
                 prop::section_end();
@@ -2273,6 +2431,15 @@ static void draw_main_menu(ApplicationState* data) {
         }
         if (ImGui::BeginMenu("Screenshot")) {
             ImGui::Checkbox("Hide GUI", &data->screenshot.hide_gui);
+            ImGui::BeginDisabled(!data->screenshot.hide_gui);
+            ImGui::Checkbox("Transparent background", &data->screenshot.transparent);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Leave out the background, to put the image over something else: a PNG, without the GUI.\n"
+                                  "Soft edges, what is out of focus and transparent surfaces let through what is behind them.\n"
+                                  "Over the background color set here it looks as in the view.");
+            }
+            const bool transparent = data->screenshot.hide_gui && data->screenshot.transparent;
             if (data->screenshot.hide_gui) {
                 data->screenshot.resolution = (ScreenshotResolution)MD_MIN((int)data->screenshot.resolution, (int)ScreenshotResolution::Count - 1);
                 if (ImGui::BeginCombo("Resolution", screenshot_resolution_str[(int)data->screenshot.resolution])) {
@@ -2323,12 +2490,12 @@ static void draw_main_menu(ApplicationState* data) {
                 data->screenshot.res_y = data->app.framebuffer.height;
             }
             if (ImGui::MenuItem("Take Screenshot")) {
-                if (application::file_dialog(path_buf, sizeof(path_buf), application::FileDialogFlag_Save, MD_STR_LIT("jpg,jpeg,png,bmp"))) {
+                if (application::file_dialog(path_buf, sizeof(path_buf), application::FileDialogFlag_Save, transparent ? MD_STR_LIT("png") : MD_STR_LIT("jpg,jpeg,png,bmp"))) {
                     size_t path_len = strnlen(path_buf, sizeof(path_buf));
                     md_str_t ext = md_path_ext({path_buf, path_len});
                     if (md_str_empty(ext)) {
-                        path_len += snprintf(path_buf + path_len, sizeof(path_buf) - path_len, ".jpg");
-                        ext = MD_STR_LIT("jpg");
+                        ext = transparent ? MD_STR_LIT("png") : MD_STR_LIT("jpg");
+                        path_len += snprintf(path_buf + path_len, sizeof(path_buf) - path_len, "." MD_STR_FMT, MD_STR_ARG(ext));
                     }
                     if (image_format_from_ext(ext) != ImageFormat_Unknown) {
                         data->screenshot.path_to_file = md_alloc_str(persistent_alloc, {path_buf, path_len});
@@ -3614,6 +3781,22 @@ static void draw_animation_window(ApplicationState* data) {
         ImGui::PopItemWidth();
     }
     ImGui::End();
+}
+
+// A thin one along the lower edge of the main view, under the windows, once the view has stood still for a moment
+static void draw_convergence_bar(const ApplicationState* state) {
+    constexpr double MIN_SECONDS = 0.75;
+    constexpr float  FADE_SECONDS = 0.25f, HEIGHT = 3.0f;
+    const bool  still = ImGui::GetTime() - convergence.since > MIN_SECONDS && !screenshot_pending(state);
+    const float step  = ImGui::GetIO().DeltaTime / FADE_SECONDS;
+    convergence.alpha = still ? MD_CLAMP(convergence.alpha + (convergence.fraction < 1.0f ? step : -step), 0.0f, 1.0f) : 0.0f;
+    if (convergence.alpha == 0.0f) return;
+
+    const ImVec2 p0 = {state->view.screen_pos.x, state->view.screen_pos.y + state->view.screen_size.y - HEIGHT};
+    const ImVec2 p1 = {p0.x + state->view.screen_size.x, p0.y + HEIGHT};
+    ImDrawList* list = ImGui::GetBackgroundDrawList();
+    list->AddRectFilled(p0, p1, ImGui::GetColorU32(ImVec4(0.5f, 0.5f, 0.5f, 0.35f * convergence.alpha)));
+    list->AddRectFilled(p0, {p0.x + (p1.x - p0.x) * convergence.fraction, p1.y}, ImGui::GetColorU32(ImGuiCol_PlotHistogram, convergence.alpha));
 }
 
 static void draw_async_task_window(ApplicationState* data) {
@@ -6943,6 +7126,7 @@ static void update_md_buffers(ApplicationState* data) {
     const md_system_t& sys = data->mold.sys;
 	const md_system_state_t& state = data->mold.state;
 
+    data->render.atoms_moved = false;
     if (sys.atom.count == 0) return;
 
     if (data->mold.dirty_gpu_buffers) {
@@ -6958,6 +7142,8 @@ static void update_md_buffers(ApplicationState* data) {
     md_float3_t pbc_ext = {0};
     md_unitcell_diag_extract_float(pbc_ext.elem, &state.unitcell);
     const bool   moved = (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) && !(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity);
+    data->render.atoms_moved = moved;
+    data->render.atoms_moving = moved ? data->render.atoms_moving + 1 : 0;
     const float* atoms_from  = moved ? pbc_ext.elem : nullptr;
     const float* glyphs_from = moved && glyphs.positions_valid ? pbc_ext.elem : nullptr;
 
@@ -7190,11 +7376,19 @@ static bool input_activity() {
     return false;
 }
 
+static bool drawn_as_volume(const ApplicationState* state, const Representation& rep);
+
+// Volumes are drawn at half the resolution until they, and the view, have been the same for so many frames
+static constexpr int VOLUMES_STILL_FRAMES = 2;
+
 // The frames the image takes to settle after a change: the TAA's history to within a percent of the new image (by its
 // feedback on a still view) and twice through the jitter, the shadows and the ambient occlusion likewise when they are
-// filtered over time; else the one frame
+// filtered over time, volumes until they are drawn at the full resolution; else the one frame
 static uint32_t settle_frames(const ApplicationState* state) {
     uint32_t n = 1;
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        if (drawn_as_volume(state, state->representation.reps[i])) n = VOLUMES_STILL_FRAMES + 1;
+    }
     if (taa_active(state)) {
         const double feedback = MD_CLAMP((double)state->visuals.temporal_aa.feedback_max, 0.5, 0.99);
         n = (uint32_t)ceil(log(0.01) / log(feedback));
@@ -7298,6 +7492,41 @@ static void draw_script_visualization(ApplicationState* state, const script::Dra
     }
 }
 
+constexpr int   LENS_VIEWS = 128;
+constexpr int   LENS_STILL_FRAMES = 6;      // before it begins
+constexpr int   LENS_LIGHT_SAMPLES = 8;     // and samples of the traced light, which gets the others meanwhile
+constexpr int   LENS_LIGHT_PART = 64;       // The next view, once there are LENS_VIEWS, is at one in so many samples more
+constexpr float LENS_BLUR  = 0.16f;         // About the distance between as many points of a unit disk
+
+// Depth of field as of a camera is of a view that stands still. Else, and until there are enough views, it is that of post-processing
+static bool lens_wanted(const ApplicationState* state) {
+    return state->visuals.dof.enabled && state->visuals.dof.aperture > 0.0f && state->view.mode == CameraMode::Perspective && !lens.off && !measure_quick();
+}
+
+static void lens_free() {
+    lens_mean::shutdown();
+    raytrace::drop_beside();
+    if (lens.gbuffer.fbo) md_gl_gbuffer_free(&lens.gbuffer);
+}
+
+static bool lens_settled(const ApplicationState* state) {
+    return !lens_wanted(state) || (lens.count >= LENS_VIEWS && !lens.again);
+}
+
+// The first ones at once. They all have the noise of the light there is, so that more follow as it gets less, until the light is done:
+// about as many each time its samples double, or the last few would make up most of the mean and not be spread evenly over the lens
+static bool lens_due(const ApplicationState* state) {
+    if (lens.count < LENS_VIEWS) return true;
+    if (!state->render.traced) return abs(ray_tracing.traced.samples - lens.samples) >= MD_MAX(1, lens.samples / LENS_LIGHT_PART);
+    return lens.again || !state->settings.lazy_rendering;
+}
+
+// Evenly spread over the unit disk however many there are (the R2 sequence)
+static md_float2_t lens_point(int i) {
+    const float r = sqrtf((float)fmod(0.5 + i * 0.7548776662466927, 1.0)), a = (float)(fmod(0.5 + i * 0.5698402909980532, 1.0) * 2.0 * MD_PI);
+    return {r * cosf(a), r * sinf(a)};
+}
+
 // How the main view is made into an image
 static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     const auto& v = state->visuals;
@@ -7308,7 +7537,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     s.occlusion.shadow.softness = v.shadows.softness;
     s.occlusion.ao.enabled      = v.ssao.enabled;
     s.occlusion.ao.mode         = v.ssao.mode;
-    s.occlusion.ao.intensity    = v.ssao.intensity;
+    // Traced light starts from this and has no strength: what is occluded and what is passed on are in balance as they are found
+    s.occlusion.ao.intensity    = v.ray_tracing.enabled ? decltype(v.ssao){}.intensity : v.ssao.intensity;
 
     s.dof.enabled     = v.dof.enabled;
     s.dof.focus_depth = v.dof.focus_depth;
@@ -7319,22 +7549,357 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
         s.taa.enabled      = true;
         s.taa.feedback_min = v.temporal_aa.feedback_min;
         s.taa.feedback_max = v.temporal_aa.feedback_max;
-        if (v.temporal_aa.motion_blur.enabled) {
+        // Of atoms that move, not of a view that does: of a scene that stands still it would only take time and hide what turns
+        if (v.temporal_aa.motion_blur.enabled && state->render.atoms_moved) {
             // That of a frame of 1/60 s, whatever this one takes
             constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
             s.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
         }
-        s.sharpen = v.sharpen.enabled ? v.sharpen.weight : 0.0f;
+    }
+
+    if (lens.on) {
+        // Each frame by itself, which are averaged. What is far out of focus would show as so many images: each is blurred by as much as
+        // they are apart
+        s.taa.enabled = false;
+        s.occlusion.temporal = false;   // The frames of the view from the middle go on from the last of it
+        s.dof.aperture *= LENS_BLUR;
     }
 
     // Kept, and presented after (render())
-    s.keep = true;
+    s.keep  = true;
+    s.matte = state->image.matte;
     return s;
 }
+
+// ### RAY TRACING ###
+
+// How many samples of a slice (trace_light): for each pixel, or over so many slices, each of a part of the image
+static constexpr struct { int samples, parts; } RAY_TRACING_PACES[] = {{1, 16}, {1, 8}, {1, 4}, {1, 3}, {1, 2}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {6, 1}, {8, 1}, {12, 1}, {16, 1}, {24, 1}, {32, 1}};
+
+// And while the view moves, when all frames are filtered: those of the key light are of all pixels. The pixels are those of the coarse
+// grid, one for so many of the image along either side (raytrace::Desc::moving_scale): a coarser one takes less for the filters too, and
+// is hardly seen in a view that moves
+static constexpr struct { int scale, parts, samples, key_samples; } RAY_TRACING_PACES_MOVING[] = {{4, 8, 1, 1}, {4, 4, 1, 1}, {3, 4, 1, 1}, {2, 4, 1, 1}, {2, 2, 1, 2}, {2, 1, 1, 3}, {2, 1, 2, 4}, {2, 1, 3, 6}, {2, 1, 4, 8}, {2, 1, 6, 12}};
+
+// Longer frames converge sooner, as less of each goes to drawing the scene again: a view that is left alone may take so many times as
+// long. Not while anything is touched, the windows neither: they would answer late
+static constexpr double RAY_TRACING_PATIENT_AFTER = 1.0;    // seconds
+static constexpr float  RAY_TRACING_PATIENCE = 2.0f;
+static constexpr float  RAY_TRACING_SLICE_MS = 32.0f;       // at most
+static constexpr int    RAY_TRACING_PACE_FIRST = 2;         // of a view: what the last one had time for may take seconds in this one
+
+// Between the slices of a view that stands still (raytrace::Desc::more): one at a time on the GPU, so that a frame ends when its time
+// is up, or as soon as someone wants another view. What was asked of the GPU can not be taken back
+static bool ray_tracing_more() {
+    auto& v = ray_tracing.still_view;
+    glFinish();
+    const md_tick_t now = md_tick_now();
+    const float ms = (float)md_tick_to_milliseconds(now - v.asked);
+    v.slices_ms += ms;
+    v.slices += 1;
+    v.asked = now;
+    const int input = application::input_waiting();
+    if (input == application::Input_Pressed || (input != application::Input_None && v.patient)) return false;
+    return (float)md_tick_to_milliseconds(now - v.began) + 0.5f * ms < v.budget_ms;
+}
+
+// Of a view that moves: as many samples as there is time for. The time of a frame does not tell how much of it is left, as it is waited
+// out for the display: so more, a step at a time, until the frames are late. What made them late is not tried again for a while
+static void ray_tracing_pace(RayTracingPace& p, int count, float ms, float target_ms) {
+    constexpr int   N = RayTracingPace::FRAMES;
+    constexpr int   HOLD_FRAMES = 300;
+    constexpr float LATE = 1.12f;       // 60 frames a second, by default, also where the display makes them wait for it
+    if (p.hold > 0) p.hold -= 1;
+    p.frame_ms[p.frames % N] = ms;
+    if (++p.frames < N + 1) return;             // The first after a change is still of what was before
+    p.frames = 0;
+    std::sort(p.frame_ms, p.frame_ms + N);
+    const float median = p.frame_ms[N / 2];
+    if (median > LATE * target_ms) {
+        const int steps = MD_MAX(1, (int)log2f(median / target_ms));
+        p.pace = MD_MAX(p.pace - steps, 0);
+        p.pace_max = p.pace;
+        p.hold = HOLD_FRAMES;
+    } else if (p.pace < (p.hold > 0 ? p.pace_max : count - 1)) {
+        p.pace += 1;
+    }
+}
+
+// How far the splines that are traced may be from those drawn: so much of a pixel
+static constexpr float RAY_TRACING_TOLERANCE = 0.5f;
+
+static raytrace::Tolerance ray_tracing_tolerance(const ApplicationState* state) {
+    const auto& m = state->view.param.matrix;
+    const md_float4x4_t& proj = m.curr.proj_no_jitter;
+    const float pixels = proj.elem[1][1] * 0.5f * (float)state->gbuffer.height;     // of 1 Å, at a distance of 1 unless orthographic
+    const float error  = RAY_TRACING_TOLERANCE / MD_MAX(pixels, 1.0e-6f);
+    const bool  ortho  = proj.elem[2][3] == 0.0f;
+    return {.error = ortho ? error : 0.0f, .error_distance = ortho ? 0.0f : error, .eye = md_float3_from_float4(m.inv.view.col[3])};
+}
+
+// Whether the view is another one than what is traced is as detailed as it should be for, by twice as much or half: from how much
+// closer to any of it, or farther, the eye is. Not within the distance at which all is as fine as it gets
+static bool ray_tracing_detail_off(const raytrace::Tolerance& now) {
+    constexpr float FINEST = 0.04f;     // what the next coarser splines are off, Å
+    const SceneDetail& detail = ray_tracing.detail;
+    if (!detail.key) return false;
+    const float ratio = (now.error + now.error_distance) / (detail.asked.error + detail.asked.error_distance);
+    if (ratio > 1.5f || ratio < 1.0f / 1.5f) return true;
+    if (now.error_distance == 0.0f) return false;
+    const md_float3_t* box = raytrace::scene_info().box;
+    const float nearest = md_float3_distance(now.eye, md_float3_max(box[0], md_float3_min(box[1], now.eye)));
+    return md_float3_distance(now.eye, detail.asked.eye) > MD_MAX(nearest, 0.5f * FINEST / now.error_distance);
+}
+
+static constexpr size_t RAY_TRACING_SOLIDS_MAX = 5000000;           // which take 350 MB, and half a second to make,
+static constexpr size_t RAY_TRACING_SOLIDS_MAX_FOLLOWED = 300000;   // and in every frame, 6 ms
+
+static bool ray_tracing_on(const ApplicationState* state) {
+    return state->visuals.ray_tracing.enabled;
+}
+
+// About how far the atoms shown moved since it was asked for the last time, Å: some of them
+static float ray_tracing_moved(const ApplicationState* state) {
+    constexpr size_t SOME = 4096;
+    constexpr float  JUMP = 5.0f;       // Those that go farther came through the side of the box
+    std::vector<md_float3_t>& was = ray_tracing.atoms;
+    const md_bitmask_t* shown = &state->representation.visibility_mask;
+    const size_t step = md_bitmask_count(shown) / SOME + 1;
+    double sum = 0.0;
+    size_t i = 0, count = 0, moved = 0;
+    md_bitset_iter_t it = md_bitmask_iter(shown);
+    while (md_bitset_iter_next(&it)) {
+        if (i++ % step != 0 || it.idx >= state->mold.state.num_atoms) continue;
+        const md_float3_t p = state->mold.state.xyz[it.idx];
+        if (count == was.size()) {
+            was.push_back(p);
+        } else {
+            const float d2 = md_float3_distance_squared(p, was[count]);
+            if (d2 < JUMP * JUMP) { sum += d2; ++moved; }
+            was[count] = p;
+        }
+        ++count;
+    }
+    was.resize(count);
+    return moved > 0 ? sqrtf((float)(sum / (double)moved)) : 0.0f;
+}
+
+static uint64_t ray_tracing_scene(const ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    return md_hash64_combine(opaque_scene_hash(state), translucent_scene_hash(state, meshes));
+}
+
+// The scene goes with the atoms: from frame to frame as they are drawn, for as long as there is time for it. Its isosurfaces go
+// with them where they are made anew, every few frames. Not with volumes, unless they stay as they are. This before the image is
+// begun, so that the GPU is done with it by the time that it is read (ray_tracing_followed), and goes on with the image meanwhile
+static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    auto& rt = ray_tracing;
+    // Not in every frame that they do where they jump from one of the trajectory to the next
+    if (!state->render.atoms_moved && state->animation.mode != PlaybackMode::Playing) {
+        rt.follows_late = false;
+        if (!rt.follows) return false;      // Else this may be the frame in which they come to rest, somewhere else (playback_stride)
+    }
+    if (rt.follows_late || !ray_tracing_on(state)) return false;
+    if (volumes_hash(state) != rt.volumes) return false;
+    const uint64_t scene = ray_tracing_scene(state, meshes);
+    if (scene == rt.scene) return false;
+    const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
+    rt.moved_atoms = ray_tracing_moved(state);
+    if (rt.given) {
+        // What is being made is of where they were
+        if (!raytrace::scene_made()) return false;
+        raytrace::scene_drop();
+        rt.given = 0;
+    }
+    if (!rt.follows) rt.follows_ms = 0.0f;
+    if (!rt.follows || ray_tracing_detail_off(tolerance)) {
+        const SceneDetail detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
+        // Known before it is tried: unlike splines, the others are as many whatever the detail
+        rt.follows_late = detail.solids > RAY_TRACING_SOLIDS_MAX_FOLLOWED;
+        if (rt.follows_late) return false;
+        rt.detail = detail;
+    }
+    // First, as OpenGL on macOS waits for the GPU where a capture begins: they are grouped meanwhile
+    if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || !rt.follows) {
+        isomesh::Surface* all = nullptr;
+        for (const isomesh::Surface* some : {meshes.opaque, meshes.translucent}) {
+            for (size_t i = 0; i < md_array_size(some); ++i) md_array_push(all, some[i], frame_alloc);
+        }
+        raytrace::meshes_follow(isomesh::capture(all, md_array_size(all)));
+        rt.meshes = key;
+    }
+    raytrace::scene_begin();
+    capture_scene(state, meshes, rt.detail, true);
+    if (rt.captured) glDeleteSync(rt.captured);
+    rt.captured = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    rt.scene = scene;
+    return true;
+}
+
+// Once the surfaces are drawn, which the GPU does while it is read what it captured before
+static void ray_tracing_followed() {
+    constexpr float LATE_MS = 8.0f;
+    auto& rt = ray_tracing;
+    glFlush();
+    // For the last frame too, which is not of the time it takes
+    glClientWaitSync(rt.captured, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
+    glDeleteSync(rt.captured);
+    rt.captured = 0;
+    const md_tick_t began = md_tick_now();
+    md_gl_capture_read();
+    raytrace::scene_follow(rt.detail.used);
+    const float ms = (float)md_tick_to_milliseconds(md_tick_now() - began);
+    rt.follows_ms = rt.follows_ms > 0.0f ? lerp(rt.follows_ms, MD_MIN(ms, 4.0f * LATE_MS), 0.1f) : 0.01f;     // The first has to get its memory
+    rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_pace_moving < 0;
+}
+
+// The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
+// goes along with the view, for as long as the scene stays as it is, and with the atoms (ray_tracing_follow). The scene is given
+// again when it changed and has stood still for a moment, as that takes tens of milliseconds, and so it is when it is not as
+// detailed as the view would have it
+static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    const raytrace::Settings& settings = state->visuals.ray_tracing;
+    auto& rt = ray_tracing;
+    if (!ray_tracing_on(state)) {
+        raytrace::shutdown();
+        rt.scene = rt.volumes = rt.meshes = rt.given = 0;
+        return {.done = true};
+    }
+
+    const ViewParam& view = state->view.param;
+    const uint64_t scene = ray_tracing_scene(state, meshes);
+    raytrace::Desc desc = {
+        .gbuffer = &state->gbuffer,
+        .view = &view,
+        .shading = visuals_shading(*state),
+        .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
+        .shadows = state->visuals.shadows.enabled,
+        .scene_key = scene,
+        .bounces = settings.bounces,
+        .bounce_light = settings.bounce_light,
+    };
+    if (lens.on) {
+        // By that of the view from the middle
+        desc.samples = desc.key_samples = 2;
+        desc.moving  = desc.beside = true;
+        desc.carry_most = settings.samples;
+        desc.moving_scale = 2;
+        rt.still_view.asked = 0;    // The time it takes is not what drawing leaves of the next slice's frame
+        return raytrace::trace(desc);
+    }
+
+    if (rt.follows) ray_tracing_followed();
+    uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
+    seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
+
+    constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4, STILL_FRAMES_DETAIL = 15;
+    rt.scene_still = scene == rt.last_scene ? rt.scene_still + 1 : 0;
+    rt.still       = seen  == rt.last_seen  ? rt.still + 1 : 0;
+    rt.last_scene  = scene;
+    rt.last_seen   = seen;
+
+    const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
+    const bool fixed = rt.fixed_pace_moving >= 0;
+    const bool follows = rt.follows && scene == rt.scene;
+    const bool detail_off = scene == rt.scene && !follows && (rt.detail.solids_max < RAY_TRACING_SOLIDS_MAX || ray_tracing_detail_off(tolerance));
+    if (!rt.given && rt.still >= STILL_FRAMES && (scene != rt.scene ? rt.scene_still >= STILL_FRAMES_SCENE : detail_off && (fixed || rt.still >= STILL_FRAMES_DETAIL))) {
+        const SceneDetail detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX);
+        // One that went with the atoms was grouped in a hurry, and is made again of the same too
+        if (scene == rt.scene && detail.key == rt.detail.key && rt.detail.solids_max == RAY_TRACING_SOLIDS_MAX) {
+            rt.detail.asked = tolerance;
+        } else {
+            raytrace::scene_begin();
+            if (raytrace::scene_fits(detail.solids)) {
+                capture_scene(state, meshes, detail);
+                raytrace::scene_end(detail.used);
+            }
+            ray_tracing_moved(state);   // From there on
+            rt.given = scene;
+            rt.given_detail = detail;
+        }
+    }
+    if (rt.given && raytrace::scene_made(fixed)) {
+        if (rt.given == scene) {
+            raytrace::scene_take();
+            rt.scene  = scene;
+            rt.detail = rt.given_detail;
+            rt.volumes = volumes_hash(state);
+            rt.meshes  = iso_meshes_hash(meshes);
+        } else {
+            raytrace::scene_drop();
+        }
+        rt.given = 0;
+    }
+    if (scene != rt.scene) return {};
+    // While the view moves the light goes along, once there is some
+    const bool goes_on = rt.traced.light || follows;
+    const bool moving  = goes_on && rt.still < STILL_FRAMES;
+    if (rt.still < STILL_FRAMES && !goes_on) return {};
+
+    // By the frame before this one
+    if (!fixed && rt.moved && moving) {
+        ray_tracing_pace(rt.pace_moving, (int)MD_COUNTOF(RAY_TRACING_PACES_MOVING), (float)(state->app.timing.delta_s * 1000.0), settings.frame_ms * 0.5f);
+    }
+    const bool sliced = !moving && !fixed;
+    const ImGuiIO& io = ImGui::GetIO();
+    if (moving || input_activity() || io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.InputQueueCharacters.Size > 0) rt.touched = ImGui::GetTime();
+    auto& v = rt.still_view;
+    if (sliced) {
+        // What the drawing leaves of the frame, by what it took since the last slice. Where it takes most of the time itself they get half
+        // as much: fewer would not make the frames shorter, only more of them
+        glFinish();
+        const md_tick_t now = md_tick_now();
+        const float drawn_ms = rt.moved || !rt.traced.light || !v.asked ? 0.0f : (float)md_tick_to_milliseconds(now - v.asked);
+        v.patient   = ImGui::GetTime() - rt.touched > RAY_TRACING_PATIENT_AFTER;
+        v.budget_ms = settings.frame_ms * (v.patient ? RAY_TRACING_PATIENCE : 1.0f);
+        v.budget_ms = MD_MAX(v.budget_ms - drawn_ms, 0.5f * v.budget_ms);
+        if (rt.moved || !rt.traced.light) {
+            v.pace = RAY_TRACING_PACE_FIRST;
+            v.slices = 0;
+            v.slices_ms = 0.0f;
+        }
+        // The largest that are short enough, by whole samples of them: the parts of the image take more or less. Each takes some time by
+        // itself, all targets being loaded and stored (5 ms of an image of 5 million pixels with translucent surfaces), so that twice
+        // as much is done in less than twice the time
+        if (v.slices >= RAY_TRACING_PACES[v.pace].parts) {
+            const auto work = [](int pace) { return (float)RAY_TRACING_PACES[pace].samples / (float)RAY_TRACING_PACES[pace].parts; };
+            const float ms = v.slices_ms / (float)v.slices, most = MD_MIN(RAY_TRACING_SLICE_MS, v.budget_ms);
+            if (ms > most) v.pace = MD_MAX(v.pace - 1, 0);
+            else if (v.pace + 1 < (int)MD_COUNTOF(RAY_TRACING_PACES) && ms * work(v.pace + 1) / work(v.pace) < most) v.pace += 1;
+            v.slices = 0;
+            v.slices_ms = 0.0f;
+        }
+        v.began = v.asked = now;
+    }
+    rt.moved = moving;
+    const auto& pace_moving = RAY_TRACING_PACES_MOVING[fixed ? rt.fixed_pace_moving : rt.pace_moving.pace];
+    desc.samples = moving ? pace_moving.samples : fixed ? 1 : RAY_TRACING_PACES[v.pace].samples;
+    desc.parts   = moving ? pace_moving.parts   : fixed ? 1 : RAY_TRACING_PACES[v.pace].parts;
+    desc.more    = sliced ? ray_tracing_more : nullptr;
+    desc.samples_max = settings.samples;
+    desc.carry_most  = fixed ? 24 : MD_MIN(24, settings.samples / 8);     // outnumbered by those to come
+    desc.followed = follows;
+    desc.moved    = rt.moved_atoms;
+    desc.moving   = moving;
+    desc.moving_scale = pace_moving.scale;
+    desc.key_samples  = pace_moving.key_samples;
+    raytrace::Light light = raytrace::trace(desc);
+    if (rt.given || detail_off) {
+        // It begins anew with what is to come
+        light.done = false;
+        light.samples = 0;
+    }
+    return light;
+}
+
+#include "raytrace_measure.inl"
 
 // The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
 static void render_scene(ApplicationState* state) {
     update_view_param(state);
+    IsoMeshSurfaces iso_meshes;
+    iso_mesh_surfaces_update(&iso_meshes, state);
+    ray_tracing.follows = ray_tracing_follow(state, iso_meshes);
 
     PUSH_GPU_SECTION("G-Buffer fill")
     md_gl_gbuffer_begin(&state->gbuffer);
@@ -7344,16 +7909,25 @@ static void render_scene(ApplicationState* state) {
     }
 
     PUSH_GPU_SECTION("Draw Opaque")
-    IsoMeshSurfaces iso_meshes;
-    iso_mesh_surfaces_update(&iso_meshes, state);
     draw_representations_opaque(state);
     draw_isosurfaces_opaque(state, iso_meshes);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderOpaque, viamd::EventPayloadType_ApplicationState, state);
     draw_list(state, &state->gfx.world);
     POP_GPU_SECTION()
 
-    // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance
-    const bool radiance_written = draw_representations_transparent(state, iso_meshes);
+    // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance. Before the light, so
+    // that the GPU has something to do while what it is traced through is made to follow the atoms
+    // How far away they are is for the depth of field. The isosurfaces raycast through their volume do not tell: then all stay sharp
+    bool distances = state->visuals.dof.enabled;
+    for (size_t i = 0; i < md_array_size(state->representation.reps) && distances; ++i) {
+        distances = !isosurfaces_are_raycast(state, state->representation.reps[i]);
+    }
+    const uint32_t radiance_depth = distances ? md_gl_gbuffer_radiance_depth(&state->gbuffer) : 0;
+    const bool radiance_written = draw_representations_transparent(state, iso_meshes, radiance_depth);
+
+    ray_tracing.traced = measure_trace(state, iso_meshes);
+    state->render.traced = ray_tracing.traced.done;
+    if (radiance_written) raytrace::shade_layers(ray_tracing.traced, state->gbuffer.radiance);
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderTransparent, viamd::EventPayloadType_ApplicationState, state);
 
     PUSH_GPU_SECTION("Overlay")
@@ -7368,6 +7942,8 @@ static void render_scene(ApplicationState* state) {
         .gbuffer  = &state->gbuffer,
         .camera   = gl_camera(state->view.param),
         .radiance = radiance_written ? state->gbuffer.radiance : 0,
+        .radiance_depth = radiance_depth,
+        .traced   = {.light = ray_tracing.traced.light, .visibility = ray_tracing.traced.visibility},
     };
     const md_gl_post_settings_t settings = main_view_settings(state);
 
@@ -7378,11 +7954,70 @@ static void render_scene(ApplicationState* state) {
     POP_GPU_SECTION()
 }
 
+// The mean of the views through the lens in the place of the image kept
+static void lens_show(ApplicationState* state) {
+    iso_mesh_converged = true;      // By the mean of the views
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, state->image.width, state->image.height);
+    // Soon, although few are seen as so many images: from about 6 on the mean is closer to what it comes to than post-processing is.
+    // Later if there is a mean already, to one that is most likely the same
+    const float from = lens.renews ? 0.5f * LENS_VIEWS : 0.0f, to = lens.renews ? 1.0f * LENS_VIEWS : 8.0f;
+    const float t = MD_CLAMP(((float)lens.count - from) / (to - from), 0.0f, 1.0f);
+    lens_mean::draw(t * t * (3.0f - 2.0f * t));
+}
+
+// The scene from the next point of the lens, into the mean of those there are
+static void render_lens(ApplicationState* state) {
+    if (lens.count == 0 || (lens.count >= LENS_VIEWS && state->render.traced)) {
+        lens.renews = lens.count > 0;
+        lens.count = 0;
+        lens.again = false;
+        lens.param = state->view.param;
+        if (!lens_mean::begin(state->image.tex, state->image.width, state->image.height, state->visuals.background.color)) {
+            lens.off = true;
+            return;
+        }
+    }
+    const ViewParam param = state->view.param;
+    const raytrace::Light light = ray_tracing.traced;
+    const bool traced = state->render.traced;
+
+    lens.on = true;
+    md_gl_gbuffer_resize(&lens.gbuffer, state->gbuffer.width, state->gbuffer.height);
+    std::swap(state->gbuffer, lens.gbuffer);
+    state->view.param = lens.param;
+    state->view.lens  = lens_point(lens.count);
+    render_scene(state);
+    state->view.lens  = {0, 0};
+    std::swap(state->gbuffer, lens.gbuffer);
+    lens.param = state->view.param;
+    state->view.param = param;
+    lens.on = false;
+    state->render.traced = traced;
+    ray_tracing.traced = light;
+
+    // Worth as much as its light: those with little of it soon make up little of the mean
+    lens_mean::add(state->image.tex, (float)MD_MAX(light.samples, 1));
+    lens.samples = light.samples;
+    lens.count += 1;
+    lens_show(state);
+}
+
 // Saves the screenshot from the framebuffer bound (create_screenshot), and it is no longer pending
 static void screenshot_save(ApplicationState* state) {
     create_screenshot(state->screenshot.path_to_file);
     md_free_str(state->allocator.persistent, state->screenshot.path_to_file);
     state->screenshot.path_to_file = {};
+}
+
+// How much there is of the traced light and the views through the lens, by about the time they take
+static float converged(const ApplicationState* state) {
+    constexpr float LENS_VIEW = 0.25f;      // in samples of the light
+    const float samples = ray_tracing_on(state) ? (float)state->visuals.ray_tracing.samples : 0.0f;
+    const float views   = lens_wanted(state) ? LENS_VIEW * LENS_VIEWS : 0.0f;
+    const float done    = (state->render.traced ? samples : MD_MIN((float)ray_tracing.traced.samples, samples)) + MD_MIN(LENS_VIEW * (float)lens.count, views);
+    return samples + views > 0.0f ? done / (samples + views) : 1.0f;
 }
 
 static void render(ApplicationState* state) {
@@ -7410,30 +8045,57 @@ static void render(ApplicationState* state) {
         }
         md_gl_gbuffer_resize(&state->gbuffer, (int)gbuffer_target_width, (int)gbuffer_target_height);
         md_gl_marks_resize(&state->marks, (int)out_width, (int)out_height);
-        image_resize(state, (int)out_width, (int)out_height);
+        image_resize(state, (int)out_width, (int)out_height, screenshot_transparent(state));
     }
 
-    // The scene is made when something in it changed, until it settles (and the isosurface meshes' mean has converged);
+    // The scene is made when something in it changed, until it settles (and the isosurface meshes' mean has converged, and the
+    // ray traced light has its samples, which takes far more frames than all else);
     // else the image kept is shown again. Always without lazy rendering. Input may change what the key does not show, so
     // it starts the settling again, but not while a screenshot waits for it.
     auto& lazy = state->render;
     const uint64_t key = scene_key(state);
-    if (key != lazy.scene_key || !lazy.image_valid || (!screenshot && input_activity())) {
-        lazy.scene_key = key;
-        lazy.settle_frames = settle_frames(state);
+    const bool changed = key != lazy.scene_key || !lazy.image_valid;
+    if (changed) {
+        lens.count = lens.still = 0;
+        lens.again = false;
+        convergence.fraction = 0.0f;
+        convergence.since = ImGui::GetTime();
     }
-    const bool scene = !state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged;
+    if (changed || (!screenshot && input_activity())) {
+        lazy.scene_key = key;
+        if (lens.count > 0) lens.again = true;
+        else lazy.settle_frames = settle_frames(state);
+    }
+    // Once it stands still, from many points of the lens. That settles all else too, but for the ray traced light, which these go by:
+    // it goes on between them
+    const bool by_lens = lens_wanted(state);
+    lens.still = by_lens && !changed ? lens.still + 1 : 0;
+    const bool lens_ready = lens.still > LENS_STILL_FRAMES && (lazy.traced || ray_tracing.traced.samples >= LENS_LIGHT_SAMPLES);
+    const bool lens_view = lens_ready && lens_due(state);
+    if (lens_ready) lazy.settle_frames = 0;
+    if (!by_lens) {
+        lens_free();
+    }
+
+    const bool scene = lens_view || !lazy.traced || (lens.count == 0 && (!state->settings.lazy_rendering || lazy.settle_frames > 0 || !lazy.image_valid || !iso_mesh_converged));
     lazy.history = (lazy.history << 1) | (scene ? 1 : 0);
-    if (scene) {
+    if (lens_view) {
+        PUSH_GPU_SECTION("Lens")
+        render_lens(state);
+        POP_GPU_SECTION()
+    } else if (scene) {
         PUSH_GPU_SECTION("Scene")
         render_scene(state);
+        if (lens.count > 0) lens_show(state);
         POP_GPU_SECTION()
         lazy.image_valid = true;
         if (lazy.settle_frames > 0) lazy.settle_frames -= 1;
     }
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
-    const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES;
-    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled;
+    const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES || measure_quick();
+    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced && lens_settled(state);
+    // Not back where only input makes the views through the lens once more
+    convergence.fraction = settled ? 1.0f : MD_MAX(convergence.fraction, converged(state));
 
     // The marks of the selection and the highlight: the selected and highlighted atoms drawn once, both, into a target
     // of the size of the image made, unjittered, each fragment marked in view or behind the scene (its depth, from the
@@ -7450,7 +8112,7 @@ static void render(ApplicationState* state) {
         marks_key = md_hash64(&lazy.highlight_hash, sizeof(lazy.highlight_hash), marks_key);
         marks_key = md_hash64(&state->selection.highlight_groups.key, sizeof(state->selection.highlight_groups.key), marks_key);
         marks_key = marks_key ? marks_key : 1;
-        if (scene || marks_key != lazy.marks_key) {
+        if ((scene && !lens_view) || marks_key != lazy.marks_key) {
             PUSH_GPU_SECTION("Marks")
             md_gl_marks_begin(&state->marks, &state->gbuffer);
             draw_representations_marks(state);
@@ -7473,7 +8135,7 @@ static void render(ApplicationState* state) {
             const int outline_step = MD_MAX(1, (int)roundf(ImGui::GetIO().DisplayFramebufferScale.x));
             style = marks_style(*state, t * t * (3.0f - 2.0f * t), outline_step);
         }
-        md_gl_post_present(state->gl.post, state->image.tex, draw_marks ? &state->marks : nullptr, &style);
+        md_gl_post_present(state->gl.post, state->image.tex, draw_marks ? &state->marks : nullptr, &style, state->image.matte ? &state->visuals.background.color : nullptr);
         POP_GPU_SECTION()
     };
 
@@ -7507,7 +8169,7 @@ static void render(ApplicationState* state) {
         glViewport(0, 0, state->app.framebuffer.width, state->app.framebuffer.height);
     } else {
         const uint32_t total = MD_MAX(settle_frames(state), 1u);
-        float fraction = screenshot_pending(state) ? 1.0f - (float)lazy.settle_frames / (float)total : 1.0f;
+        float fraction = screenshot_pending(state) ? MD_MIN(convergence.fraction, 1.0f - (float)lazy.settle_frames / (float)total) : 1.0f;
         if (!meshes_settled) fraction = MD_MIN(fraction, (float)iso_mesh_target.frame / (float)isomesh::MAX_FRAMES);
         if (screenshot_pending(state)) ImGui::OpenPopup("Capturing Frame");
         ImVec2 size = ImGui::CalcTextSize("Capturing Frame");
@@ -7804,7 +8466,8 @@ static void draw_representations_opaque(ApplicationState* state) {
                 }
             }
         } else if (rep.type == RepresentationType::SimulationBox) {
-            if (representation_shown(*state, rep) && rep.type_is_valid) {
+            // As thick on screen wherever it is seen from, which no light can go by
+            if (representation_shown(*state, rep) && rep.type_is_valid && !md_gl_capturing()) {
                 draw_simulation_box(state, rep);
             }
         } else if (rep.type == RepresentationType::Glyphs) {
@@ -7819,6 +8482,8 @@ static void draw_representations_opaque(ApplicationState* state) {
     }
 
     draw_batches(state, batches);
+
+    if (md_gl_capturing()) return;      // (capture_drawn)
 
     // The VdW surfaces, ray cast sphere by sphere, picking as the atoms (updated where the picking is reserved)
     for (size_t i = 0; i < num_representations; ++i) {
@@ -7994,7 +8659,7 @@ static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* sta
 }
 
 // The translucent ones, in one composite
-static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance) {
     if (md_array_size(meshes.translucent) == 0) {
         isomesh::target_free(&iso_mesh_target);
         return false;
@@ -8003,6 +8668,7 @@ static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSu
         .render_target = {
             .depth = state->gbuffer.depth,
             .color = md_gl_gbuffer_radiance(&state->gbuffer),
+            .distance = distance,
             .width = (uint32_t)state->gbuffer.width,
             .height = (uint32_t)state->gbuffer.height,
             .clear_color = true,
@@ -8091,11 +8757,123 @@ static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfac
     }
 }
 
+// Whether a representation is drawn as a volume, by direct volume rendering
+static bool drawn_as_volume(const ApplicationState* state, const Representation& rep) {
+    const ElectronicStructureRepresentation& es = rep.electronic_structure;
+    return rep.type == RepresentationType::ElectronicStructure && representation_shown(*state, rep) && rep.type_is_valid &&
+           es.display == ElectronicStructureDisplay::Volume && es.has_box && es.density_vol.tex_id;
+}
+
+static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes) {
+    uint64_t h = meshes.colors_hash;
+    for (const isomesh::Surface* surfaces : {meshes.opaque, meshes.translucent}) {
+        for (size_t i = 0; i < md_array_size(surfaces); ++i) {
+            const isomesh::Surface& s = surfaces[i];
+            const uint64_t mesh[4] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0, s.index_offset, s.index_count};
+            const float    look[4] = {s.optical_density, s.field_range_beg, s.field_range_end, (float)s.coloring};
+            h = md_hash64(mesh, sizeof(mesh), h);
+            h = md_hash64(look, sizeof(look), h);
+            h = md_hash64(&s.model, sizeof(s.model), h);
+            h = md_hash64(&s.color, sizeof(s.color), h);
+        }
+    }
+    return h;
+}
+
+static uint64_t volumes_hash(const ApplicationState* state) {
+    uint64_t h = 0;
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        const Representation& rep = state->representation.reps[i];
+        if (!drawn_as_volume(state, rep)) continue;
+        const ElectronicStructureRepresentation& es = rep.electronic_structure;
+        const uint64_t volume[3] = {es.density_vol.tex_id, volume::data_version(es.density_vol.tex_id), transfer_function_hash(es.volume.tf)};
+        h = md_hash64(volume, sizeof(volume), h);
+        h = md_hash64(&es.box_to_world, sizeof(es.box_to_world), h);
+        h = md_hash64(&es.cuts, sizeof(es.cuts), h);
+    }
+    return h;
+}
+
+static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoMeshSurfaces& meshes) {
+    return md_hash64_combine(iso_meshes_hash(meshes), volumes_hash(state));
+}
+
+static md_gl_capture_info_t capture_drawn(ApplicationState* state, const raytrace::Tolerance& tolerance, md_gl_capture_fn fn, bool later) {
+    const md_gl_capture_desc_t desc = {
+        .fn = fn,
+        .error = tolerance.error,
+        .error_distance = tolerance.error_distance,
+        .eye = {tolerance.eye.x, tolerance.eye.y, tolerance.eye.z},
+        .copies = true,
+        .later = later,
+    };
+    md_gl_capture_begin(&desc);
+    draw_representations_opaque(state);         // which adds to the list what it did for the image
+    draw_list(state, &state->gfx.world);
+    return md_gl_capture_end();
+}
+
+// How coarse the splines are to be: as asked for, or else coarser, until there are not too many triangles
+static SceneDetail capture_detail(ApplicationState* state, const raytrace::Tolerance& asked, size_t solids_max) {
+    constexpr float  STEP = 1.5f;
+    constexpr int    STEPS = 8;                 // to where they are as coarse as they get in any view
+    SceneDetail detail = {.asked = asked, .used = asked, .solids_max = solids_max};
+    for (int i = 0; ; ++i) {
+        const md_gl_capture_info_t info = capture_drawn(state, detail.used, nullptr, false);
+        detail.used.error_max = info.error;
+        detail.key    = info.detail;
+        detail.solids = info.count;
+        if (!info.detail || info.count <= solids_max || i == STEPS) break;
+        detail.used.error          *= STEP;
+        detail.used.error_distance *= STEP;
+    }
+    return detail;
+}
+
+// Not: the isosurfaces raycast through their volume, and fields drawn on planes. Later: only what goes with the atoms, by md_gl_capture_read
+static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes, const SceneDetail& detail, bool later) {
+    capture_drawn(state, detail.used, raytrace::scene_add, later);
+    for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
+        Representation& rep = state->representation.reps[i];
+        if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) {
+            vdw_surface_capture(rep.vdw, raytrace::scene_add, nullptr);
+        }
+        if (drawn_as_volume(state, rep) && !later) {
+            ElectronicStructureRepresentation& es = rep.electronic_structure;
+            raytrace::Volume volume = {
+                .values    = es.density_vol.tex_id,
+                .transfer  = es_volume_transfer_function(&es),
+                .range_beg = es.volume.tf.range_beg,
+                .range_end = es.volume.tf.range_end,
+                .texture_to_world = es.box_to_world,
+            };
+            static_assert(ES_MAX_PLANES <= MD_COUNTOF(volume.planes));
+            volume.plane_count = es_volume_clip_planes(volume.planes, es);
+            raytrace::scene_add_volume(volume);
+        }
+    }
+    if (later) return;
+    isomesh::capture(meshes.opaque,      md_array_size(meshes.opaque))(raytrace::scene_add_mesh);
+    isomesh::capture(meshes.translucent, md_array_size(meshes.translucent))(raytrace::scene_add_mesh);
+}
+
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same
 // (HDR) target: a volume display by direct volume rendering of the field through the colour map and alpha ramp of
 // each, cut by its planes; a planes display as the field on its planes through the colour map, each of its opacity. True when anything was
 // drawn.
-static bool draw_representations_volumes(ApplicationState* state, bool target_written) {
+static bool draw_representations_volumes(ApplicationState* state, bool target_written, uint32_t distance) {
+    // At half the resolution while anything about them moves or changes
+    static uint64_t last_seen = 0;
+    static int      still = 0;
+    if (!lens.on) {
+        const auto& m = state->view.param.matrix.curr;
+        uint64_t seen = md_hash64(&m.view, sizeof(m.view), volumes_hash(state));
+        seen  = md_hash64(&m.proj_no_jitter, sizeof(m.proj_no_jitter), seen);
+        still = seen == last_seen && !state->render.atoms_moved ? still + 1 : 0;
+        last_seen = seen;
+    }
+    const bool quickly = !lens.on && still < VOLUMES_STILL_FRAMES;
+
     bool written = false;
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
@@ -8135,6 +8913,7 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
         volume::DvrRenderDesc desc = {};
         desc.render_target.depth = state->gbuffer.depth;
         desc.render_target.color = md_gl_gbuffer_radiance(&state->gbuffer);
+        desc.render_target.distance = distance;
         desc.render_target.width = state->gbuffer.width;
         desc.render_target.height = state->gbuffer.height;
         desc.render_target.clear_color = !(target_written || written);
@@ -8149,6 +8928,7 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
         desc.planes.count = num_planes;
         desc.planes.equations = planes;
         desc.linear_output = true;
+        desc.quickly = quickly;
         desc.slice = slice;
         desc.slice_opacity = slice ? slice_opacity : nullptr;
         desc.slice_images = slice && on_planes ? images : nullptr;
@@ -8162,11 +8942,12 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
     return written;
 }
 
-static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+// distance: of the G-buffer's radiance_depth, or 0
+static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance) {
     MD_ASSERT(state);
     // The isosurfaces drawn as meshes first, then those raycast through their volume over them
     iso_mesh_converged = true;
-    bool written = draw_iso_meshes_transparent(state, meshes);
+    bool written = draw_iso_meshes_transparent(state, meshes, distance);
 
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
@@ -8188,7 +8969,7 @@ static bool draw_representations_transparent(ApplicationState* state, const IsoM
         desc.render_target.clear_color = !written;
         written |= volume::render_isosurfaces(desc);
     }
-    return draw_representations_volumes(state, written) || written;
+    return draw_representations_volumes(state, written, distance) || written;
 }
 
 static void draw_representations_marks(ApplicationState* state) {

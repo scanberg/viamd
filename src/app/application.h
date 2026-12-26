@@ -50,6 +50,14 @@ void update(Context* ctx);
 void render_imgui(Context* ctx);
 void swap_buffers(Context* ctx);
 
+// What input has come since the last update, which the next one takes in: for work within a frame that is to make way for it
+enum Input_ {
+    Input_None,
+    Input_Moved,        // the mouse, nothing else
+    Input_Pressed,      // or a button, a key, the wheel
+};
+int input_waiting();
+
 // File Dialog
 typedef unsigned int FileDialogFlag;
 

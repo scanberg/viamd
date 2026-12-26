@@ -7,7 +7,8 @@
 // SAMPLES_PER_VOXEL along it, each classified on its own (one fetch per sample), with the transfer
 // function's alpha corrected for the step length: the alpha of the transfer function is the opacity
 // of a slab 1/REF_SAMPLING_RATE of the volume thick. The output is premultiplied colour + coverage,
-// in display space (the colours are the colour map's own).
+// in display space (the colours are the colour map's own). Blocks of the volume which the transfer function shows nothing of are
+// passed over: the samples are where they would be.
 //
 // As slices, where the ray meets each plane within its rectangle and in front of the opaque depth, the transfer
 // function's colour of the value there with the plane's opacity, composited front to back; the value from the volume
@@ -34,14 +35,20 @@ layout(std140) uniform DvrUniforms {
     vec4  u_slice_image[2];     // 1: slice i's values from its own image (u_tex_slices[i]), not the volume
     mat4  u_slice_rect_from_model[8];   // to its rectangle's unit square (x, y in [0, 1] on it), its image's too
     vec4  u_slice_edge[8];      // its edge's colour and alpha (0: none)
+    vec4  u_view_distance;      // dot with (x, 1), x in model space: how far away that is along the view axis
 };
 
 uniform sampler3D u_tex_volume;
 uniform sampler2D u_tex_depth;
 uniform sampler2D u_tex_tf;
+uniform sampler3D u_tex_minmax;     // The least and the most in each block of the volume (block_minmax.frag)
+uniform sampler2D u_tex_tf_shown;   // How many entries of the transfer function up to each have an opacity
+uniform float u_block_size;         // Voxels along the side of a block, 0: none are passed over
+uniform int   u_scale;              // Pixels of the depth along either side of one of these: 1, or 2 (enlarge_frag, volumerender_utils.cpp)
 uniform sampler3D u_tex_slices[8];  // W x H x 1: each slice's image, evaluated on its plane
 
 layout(location = 0) out vec4 out_color;
+layout(location = 1) out vec4 out_distance;     // How far away what is seen is (md_gl_gbuffer_t::radiance_depth), where asked for
 
 const float REF_SAMPLING_RATE = 150.0;
 const float SAMPLES_PER_VOXEL = 2.0;
@@ -54,6 +61,12 @@ vec3 unproject(vec2 ndc_xy, float depth) {
 
 vec3 srgb_to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+// p: the mean of where what is seen is
+void write(vec3 color, float alpha, vec3 p) {
+    out_color    = vec4(color, alpha);
+    out_distance = vec4(alpha / max(dot(u_view_distance, vec4(p, 1.0)), 1.0e-3), alpha, 0.0, alpha);
 }
 
 // The value of slice i at p (model space), q on its rectangle: from its image, or the volume. The images by constant
@@ -81,13 +94,25 @@ vec2 slice_rect_hit(int i, vec3 o, vec3 d) {
     return (u_slice_rect_from_model[i] * vec4(o + d * s, 1.0)).xy;
 }
 
+// Whether the transfer function shows nothing of any value in the block, interpolated between its entries as it is
+bool block_empty(ivec3 block) {
+    vec2 t = clamp((texelFetch(u_tex_minmax, block, 0).rg - u_tf_min) * u_tf_inv_ext, 0.0, 1.0);
+    if (u_tf_inv_ext < 0.0) t = t.yx;
+    int  size = textureSize(u_tex_tf_shown, 0).x;
+    int  lo = int(floor(t.x * float(size) - 0.5)), hi = min(int(floor(t.y * float(size) - 0.5)) + 1, size - 1);
+    float before = lo > 0 ? texelFetch(u_tex_tf_shown, ivec2(lo - 1, 0), 0).r : 0.0;
+    return texelFetch(u_tex_tf_shown, ivec2(hi, 0), 0).r == before;
+}
+
 float PDnrand(vec2 n) {
     return fract(sin(dot(n, vec2(12.9898, 78.233))) * 43758.5453);
 }
 
 void main() {
     ivec2 px  = ivec2(gl_FragCoord.xy);
-    vec2  ndc = (gl_FragCoord.xy * u_inv_res) * 2.0 - 1.0;
+    vec2  ndc = (gl_FragCoord.xy * float(u_scale) * u_inv_res) * 2.0 - 1.0;
+    // One of its four, not the same as of the next
+    if (u_scale > 1) px = min(px * 2 + ((px.x + px.y) & 1), textureSize(u_tex_depth, 0) - 1);
 
     float depth = (u_use_depth > 0.5) ? texelFetch(u_tex_depth, px, 0).r : 1.0;
     vec3 pn  = unproject(ndc, 0.0);
@@ -148,8 +173,9 @@ void main() {
         }
         if (num_hits == 0) discard;
         vec3  L = vec3(0.0);
-        float T = 1.0;
+        float T = 1.0, at = 0.0;    // The sum of where along the ray, by how much of it is seen
         for (int h = 0; h < num_hits; ++h) {
+            float before = T;
             int   i = hit_i[h];
             float d = hit_d[h];
             // its edge, in front of it: the line over its halo (black), each feathered over a pixel
@@ -170,8 +196,9 @@ void main() {
                 L += T * a * c;
                 T *= 1.0 - a;
             }
+            at += (before - T) * hit_s[h];
         }
-        out_color = vec4(L, 1.0 - T);
+        write(L, 1.0 - T, pn + seg * (at / max(1.0 - T, 1.0e-6)));
         return;
     }
     for (int i = 0; i < u_num_planes; ++i) {
@@ -198,18 +225,36 @@ void main() {
     float w   = (len / float(n)) * REF_SAMPLING_RATE;   // opacity correction exponent, the same for every step
     float jitter = PDnrand(gl_FragCoord.xy + vec2(u_time));
 
+    // The same in blocks
+    vec3  to_blocks = u_block_size > 0.0 ? dim / u_block_size : vec3(0.0);
+    vec3  q0 = p0 * to_blocks, dq = dp * to_blocks;
+    vec3  inv_dq = 1.0 / mix(dq, vec3(1e-20), equal(dq, vec3(0.0)));
+    ivec3 last = u_block_size > 0.0 ? textureSize(u_tex_minmax, 0) - 1 : ivec3(0), block = ivec3(-1);
+
     vec3  L = vec3(0.0);
-    float T = 1.0;
+    float T = 1.0, at = 0.0;    // As above
     for (int i = 0; i < n; ++i) {
-        float d  = texture(u_tex_volume, p0 + dp * (float(i) + jitter)).r;
+        float s = float(i) + jitter;
+        ivec3 b = clamp(ivec3(floor(q0 + dq * s)), ivec3(0), last);
+        if (u_block_size > 0.0 && b != block) {
+            block = b;
+            if (block_empty(b)) {
+                vec3 leave = (vec3(b) + step(vec3(0.0), dq) - q0) * inv_dq;
+                i = max(i, int(ceil(min(leave.x, min(leave.y, leave.z)) - jitter)) - 1);
+                continue;
+            }
+        }
+        float d  = texture(u_tex_volume, p0 + dp * s).r;
         float t  = clamp((d - u_tf_min) * u_tf_inv_ext, 0.0, 1.0);
         vec4  tf = texture(u_tex_tf, vec2(t, 0.5));
+        if (tf.a <= 0.0) continue;
         float a  = 1.0 - pow(max(1.0 - tf.a, 1e-6), w);
         vec3  c  = (u_linear_out > 0.5) ? srgb_to_linear(tf.rgb) : tf.rgb;
-        L += T * a * c;
-        T *= 1.0 - a;
+        L  += T * a * c;
+        at += T * a * s;
+        T  *= 1.0 - a;
         if (T < T_MIN) break;
     }
 
-    out_color = vec4(L, 1.0 - T);
+    write(L, 1.0 - T, p0 + dp * (at / max(1.0 - T, 1.0e-6)));
 }
