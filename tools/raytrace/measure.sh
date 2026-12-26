@@ -15,5 +15,5 @@ for i in {1..$((${T:-60} * 5))}; do
     kill -0 $pid 2>/dev/null || break
     grep -aq "GPU Hang" log.txt && { echo "the GPU hung"; break; }
 done
-kill $pid 2>/dev/null && echo "stopped after ${T:-60} s"
+kill $pid 2>/dev/null && echo "stopped before it was done"
 grep -aE "^MEASURE|Ray tracing|[Ee]rror" log.txt | sort -u | head -${LINES_MAX:-30}

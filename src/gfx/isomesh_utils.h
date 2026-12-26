@@ -21,7 +21,7 @@
 // program of its own, into a target of a sample per pixel, and one pass into the mean that also puts it over the caller's target
 // (once the mean is kept, or in the first frame of a view, that alone), all over the pixels the surfaces' bounds cover. The mean
 // antialiases the edges: it is of the caller's jittered projections, or when there are none (proj as proj_no_jitter) of a
-// jitter of its own over the pixel. A Target holds 50 bytes per pixel for the frame and 24 for the history.
+// jitter of its own over the pixel. A Target holds 58 bytes per pixel for the frame and 24 for the history.
 //
 // The triangles are drawn as curved patches, divided until they are smooth at the size they are seen (isomesh.tesc, isomesh.tese):
 // the vertices, their normals and values are all that takes.

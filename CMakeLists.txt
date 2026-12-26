@@ -290,6 +290,8 @@ set(GFX_FILES
     src/gfx/volumerender_utils.h
     src/gfx/isomesh_utils.h
     src/gfx/raytrace.h
+    src/gfx/lens_mean.h
+    src/gfx/in_parts.h
     src/gfx/profiler.h
 )
 

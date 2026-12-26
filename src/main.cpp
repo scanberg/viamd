@@ -2208,7 +2208,7 @@ static void draw_main_menu(ApplicationState* data) {
                 machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
                 prop::row("progress");
                 if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
-                else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : "waits for the view to stand still");
+                else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : ray_tracing.traced.done ? "too much in the scene" : "waits for the view to stand still");
                 const raytrace::SceneInfo& info = raytrace::scene_info();
                 ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
                                       info.copies, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
@@ -7518,6 +7518,7 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
         // Each frame by itself, which are averaged. What is far out of focus would show as so many images: each is blurred by as much as
         // they are apart
         s.taa.enabled = false;
+        s.occlusion.temporal = false;   // The frames of the view from the middle go on from the last of it
         s.dof.aperture *= LENS_BLUR;
     }
 
@@ -7658,12 +7659,6 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
     if (volumes_hash(state) != rt.volumes) return false;
     const uint64_t scene = ray_tracing_scene(state, meshes);
     if (scene == rt.scene) return false;
-    // Known before it is tried: unlike splines, these are as many whatever the detail
-    const raytrace::SceneInfo& info = raytrace::scene_info();
-    if (info.spheres + info.capsules > RAY_TRACING_SOLIDS_MAX_FOLLOWED) {
-        rt.follows_late = true;
-        return false;
-    }
     const raytrace::Tolerance tolerance = ray_tracing_tolerance(state);
     rt.moved_atoms = ray_tracing_moved(state);
     if (rt.given) {
@@ -7673,7 +7668,13 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
         rt.given = 0;
     }
     if (!rt.follows) rt.follows_ms = 0.0f;
-    if (!rt.follows || ray_tracing_detail_off(tolerance)) rt.detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
+    if (!rt.follows || ray_tracing_detail_off(tolerance)) {
+        const SceneDetail detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX_FOLLOWED);
+        // Known before it is tried: unlike splines, the others are as many whatever the detail
+        rt.follows_late = detail.solids > RAY_TRACING_SOLIDS_MAX_FOLLOWED;
+        if (rt.follows_late) return false;
+        rt.detail = detail;
+    }
     // First, as OpenGL on macOS waits for the GPU where a capture begins: they are grouped meanwhile
     if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || !rt.follows) {
         isomesh::Surface* all = nullptr;
@@ -7683,7 +7684,7 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
         raytrace::meshes_follow(isomesh::capture(all, md_array_size(all)));
         rt.meshes = key;
     }
-    raytrace::scene_begin(rt.detail.solids);
+    raytrace::scene_begin();
     capture_scene(state, meshes, rt.detail, true);
     if (rt.captured) glDeleteSync(rt.captured);
     rt.captured = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -7737,7 +7738,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     };
     if (lens.on) {
         // By that of the view from the middle, which has all of its samples
-        desc.samples = 2;
+        desc.samples = desc.key_samples = 2;
         desc.moving  = desc.beside = true;
         desc.carry_most = settings.samples;
         desc.moving_scale = 2;
@@ -7760,13 +7761,15 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     const bool detail_off = scene == rt.scene && !follows && (rt.detail.solids_max < RAY_TRACING_SOLIDS_MAX || ray_tracing_detail_off(tolerance));
     if (!rt.given && rt.still >= STILL_FRAMES && (scene != rt.scene ? rt.scene_still >= STILL_FRAMES_SCENE : detail_off && (fixed || rt.still >= STILL_FRAMES_DETAIL))) {
         const SceneDetail detail = capture_detail(state, tolerance, RAY_TRACING_SOLIDS_MAX);
-        if (scene == rt.scene && detail.key == rt.detail.key) {
+        // One that went with the atoms was grouped in a hurry, and is made again of the same too
+        if (scene == rt.scene && detail.key == rt.detail.key && rt.detail.solids_max == RAY_TRACING_SOLIDS_MAX) {
             rt.detail.asked = tolerance;
-            rt.detail.solids_max = RAY_TRACING_SOLIDS_MAX;
         } else {
-            raytrace::scene_begin(detail.solids);
-            capture_scene(state, meshes, detail);
-            raytrace::scene_end(detail.used);
+            raytrace::scene_begin();
+            if (raytrace::scene_fits(detail.solids)) {
+                capture_scene(state, meshes, detail);
+                raytrace::scene_end(detail.used);
+            }
             ray_tracing_moved(state);   // From there on
             rt.given = scene;
             rt.given_detail = detail;
@@ -8387,7 +8390,8 @@ static void draw_representations_opaque(ApplicationState* state) {
                 }
             }
         } else if (rep.type == RepresentationType::SimulationBox) {
-            if (representation_shown(*state, rep) && rep.type_is_valid) {
+            // As thick on screen wherever it is seen from, which no light can go by
+            if (representation_shown(*state, rep) && rep.type_is_valid && !md_gl_capturing()) {
                 draw_simulation_box(state, rep);
             }
         } else if (rep.type == RepresentationType::Glyphs) {
@@ -8403,7 +8407,7 @@ static void draw_representations_opaque(ApplicationState* state) {
 
     draw_batches(state, batches);
 
-    if (md_gl_capturing()) return;      // (capture_opaque)
+    if (md_gl_capturing()) return;      // (capture_drawn)
 
     // The VdW surfaces, ray cast sphere by sphere, picking as the atoms (updated where the picking is reserved)
     for (size_t i = 0; i < num_representations; ++i) {

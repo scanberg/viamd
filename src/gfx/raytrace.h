@@ -50,9 +50,11 @@ struct Tolerance {
     md_float3_t eye = {};
 };
 
+// Not every scene does: of so many solids
+bool scene_fits(size_t solid_count);
 // The solids of all that is drawn (md_gl_capture_begin), given again whenever any of it changes. From the end on it is made into a
 // hierarchy, on another thread: what there was before is traced until it is taken in its place
-void scene_begin(size_t solid_count = 0);   // About so many
+void scene_begin();
 // md_gl_capture_fn. What is in copies is kept once, with where these are (md_gl_capture_desc_t copies)
 void scene_add(void* unused, const md_gl_solid_t* solids, size_t count, const md_gl_copies_t* copies);
 // Triangles in world space, counter-clockwise seen from outside

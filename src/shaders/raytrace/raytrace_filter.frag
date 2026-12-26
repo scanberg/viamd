@@ -133,7 +133,8 @@ float last_view(sampler2D light_of, sampler2D seen_of, vec2 at, vec3 P, vec3 N, 
 
 #if PASS == PASS_FIT
 uniform float u_expected;       // The variance screen space has: how far off it is, squared
-uniform float u_strength;       // The power of the ambient occlusion
+uniform float u_strength;       // The power of the ambient occlusion: of the light too, but
+uniform float u_open;           // to no more than this, of a surface where nothing is occluded, by a power below 1
 uniform float u_shadows;        // 0: the key light is left as it is
 uniform int   u_output;         // What is written: 0, for a guide, the luminance of the light, the visibilities and the depth along
                                 // the view axis, then the variances of the three; 1, how much of it to use
@@ -145,8 +146,9 @@ void write(vec4 light, vec4 seen, float z) {
         light = values;
     } else {
         vec3  share = light.w < 0.0 ? vec3(0.0) : u_expected / (u_expected + vec3(light.w, seen.zw));
-        float ao    = clamp(seen.x, 0.0, 1.0);
-        light = vec4(light.rgb * (u_strength == 1.0 ? 1.0 : pow(max(ao, 1.0e-3), u_strength - 1.0)), share.x);
+        float ao    = clamp(seen.x, 1.0e-3, 1.0);
+        float most  = max(u_open / max(luminance(light.rgb), 1.0e-6), 1.0);
+        light = vec4(light.rgb * min(pow(ao, u_strength - 1.0), most), share.x);
         seen  = vec4(pow(ao, u_strength), seen.y, share.y, share.z * u_shadows);
     }
     out_light = light;
@@ -351,8 +353,6 @@ void main() {
 
 layout(location = 2) out uvec2 out_surface;     // For the next view: z of view space, the normal
 
-uniform float u_any;                // 0: there is nothing, all begins anew
-
 // By hand: packUnorm2x16 and its inverse do not give back what they were given, in the OpenGL of macOS
 uint pack_normal(vec2 enc) {
     uvec2 e = uvec2(clamp(enc, 0.0, 1.0) * 65535.0 + 0.5);
@@ -362,8 +362,7 @@ uint pack_normal(vec2 enc) {
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     Surface here = surface_at(pixel);
-    bool any  = u_any > 0.5;         // Else what they hold may be anything
-    vec4 light = any ? texelFetch(u_light, pixel, 0) : vec4(0.0), seen = any ? texelFetch(u_visibility, pixel, 0) : vec4(0.0);
+    vec4 light = texelFetch(u_light, pixel, 0), seen = texelFetch(u_visibility, pixel, 0);
     out_light      = vec4(light.rgb * light.w, light.w);
     out_visibility = vec4(seen.xyz * vec3(light.w, seen.w, light.w), seen.w);
     out_surface    = uvec2(floatBitsToUint(here.there ? here.P.z : 0.0), pack_normal(texelFetch(u_normal, pixel, 0).xy));
@@ -399,7 +398,7 @@ Surface coarse_surface_at(ivec2 q) {
 uniform sampler2D u_still_light;        // Its result, of all pixels
 uniform sampler2D u_still_visibility;
 uniform mat4  u_to_last;                // As PASS_CARRY
-uniform mat4  u_last_proj;
+uniform mat4  u_last_proj;              // With the jitter
 
 void beside(Surface here) {
     vec3 P = (u_to_last * vec4(here.P, 1.0)).xyz, N = mat3(u_to_last) * here.N;
@@ -754,13 +753,11 @@ void main() {
 
 #else
 
-uniform float u_any;
-
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     out_light = out_reference = out_features = vec4(0.0);
-    if (u_any < 0.5) return;        // What they hold may be anything
     vec4  light = texelFetch(u_light, pixel, 0);
+    if (light.w == 0.0) return;     // Then the others hold anything
     out_light     = vec4(light.rgb * light.w, light.w);
     out_reference = texelFetch(u_reference, pixel, 0) * light.w;
     out_features  = texelFetch(u_features, pixel, 0) * light.w;

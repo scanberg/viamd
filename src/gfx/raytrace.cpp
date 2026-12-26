@@ -582,7 +582,6 @@ static struct {
     md_tick_t began = 0;
     std::vector<Model> models;                  // The first: what is neither of a mesh nor in copies. More than are used, for their memory:
     size_t    used = 1;                         // getting it anew takes as long as filling it
-    size_t    expected = 0;                     // Solids
     Meshes    meshes;
     std::future<void> making;
 } next;
@@ -592,8 +591,6 @@ static struct {
     Meshes meshes;
     std::future<Meshes> making;
 } followed;
-
-static bool scene_has_layers();
 
 static void scene_free(Scene& s) {
     glDeleteTextures(VOLUMES_MAX, s.bounds);
@@ -610,7 +607,14 @@ void scene_drop() {
     next = {};
 }
 
-void scene_begin(size_t solid_count) {
+bool scene_fits(size_t solid_count) {
+    constexpr size_t SOLIDS_MAX = 20000000;     // Which take 6 GB while they are read back and grouped
+    GLint texels_max = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels_max);
+    return solid_count <= MD_MIN(SOLIDS_MAX, (size_t)texels_max / 6);
+}
+
+void scene_begin() {
     std::vector<Model> kept;
     if (!next.making.valid()) kept.swap(next.models);
     scene_drop();
@@ -618,7 +622,6 @@ void scene_begin(size_t solid_count) {
     if (kept.empty()) kept.emplace_back();
     next.models.swap(kept);
     next.began = md_tick_now();
-    next.expected = solid_count;
 }
 
 void scene_add(void*, const md_gl_solid_t* solids, size_t count, const md_gl_copies_t* copies) {
@@ -633,7 +636,6 @@ void scene_add(void*, const md_gl_solid_t* solids, size_t count, const md_gl_cop
         }
     }
     std::vector<md_gl_solid_t>& to = next.models[i].solids;
-    if (to.capacity() == 0) to.reserve(next.expected);
     to.insert(to.end(), solids, solids + count);
 }
 
@@ -931,14 +933,9 @@ void scene_end(const Tolerance& tolerance) {
         meshes.faces.resize(meshes.solids.size());
         rest = {};
     }
-    GLint texels_max = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels_max);
     size_t count = meshes.solids.size();
     for (const Model& m : next.models) count += m.solids.size();
-    if (count * 6 > (size_t)texels_max || count >= (1u << 28)) {
-        MD_LOG_ERROR("Ray tracing: the scene has more than fits (%zu solids)", count);
-        return;
-    }
+    if (!scene_fits(count)) return;
     next.making = std::async(std::launch::async, scene_make);
 }
 
@@ -1371,10 +1368,15 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
         p.set("u_moved", desc.moved);
         p.set("u_scale", g.scale);
         draw_into(g.means);
+    } else {
+        // All begins anew: none of any pixel, nor of its layers
+        const float none[4] = {};
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.means.fbo);
+        glClearBufferfv(GL_COLOR, 0, none);
+        glClearBufferfv(GL_COLOR, 1, none);
     }
     Program p(BEGIN);
     set_input(p, desc, g, g.means);
-    p.set("u_any", from ? 1.0f : 0.0f);
     draw_into(g.fbo_begin);
     POP_GPU_SECTION()
 }
@@ -1409,7 +1411,6 @@ static void begin_layers(const Desc& desc, const md_gl_lighting_t& light, float 
     p.texture("u_light",     GL_TEXTURE_2D, g.means.light);
     p.texture("u_reference", GL_TEXTURE_2D, g.means.visibility);
     p.texture("u_features",  GL_TEXTURE_2D, g.guide.visibility);
-    p.set("u_any", from ? 1.0f : 0.0f);
     draw_into(g.layers.fbo);
     POP_GPU_SECTION()
 }
@@ -1423,6 +1424,7 @@ static void resolve(const Desc& desc) {
         p.set("u_output", on ? 1 : 0);
         p.set("u_expected", SCREEN_SPACE_ERROR * SCREEN_SPACE_ERROR);
         p.set("u_strength", desc.occlusion_power);
+        p.set("u_open", md_gl_lighting(desc.shading.mode).sky_radiance.y * MD_MAX(desc.shading.environment, 0.0f));
         p.set("u_shadows", desc.shadows ? 1.0f : 0.0f);
     };
 
@@ -1618,7 +1620,8 @@ Light trace(const Desc& desc) {
     glGetIntegerv(GL_VIEWPORT, viewport);
     PUSH_GPU_SECTION("Ray tracing")
     ensure_size(width, height);
-    Grid& g = ensure_grid(desc.moving && !desc.beside ? MD_CLAMP(desc.moving_scale, 1, GRID_SCALE_MAX) : 1);
+    Grid& all_pixels = ensure_grid(1);      // Which has the result of a coarser one too
+    Grid& g = desc.moving && !desc.beside ? ensure_grid(MD_CLAMP(desc.moving_scale, 1, GRID_SCALE_MAX)) : all_pixels;
     const bool layers = scene_has_layers();
 
     const md_gl_lighting_t light = md_gl_lighting(desc.shading.mode);

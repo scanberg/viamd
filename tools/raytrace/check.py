@@ -52,7 +52,7 @@ def draw(app, name, out, keys="", few_only=False):
     images = [f"few:n=4,quick=1,{view}"] + ([] if few_only else [f"many:n=400,quick=1,{view}"])
     subprocess.run([HERE / "measure.sh", app, workspace, out / name, *images], capture_output=True, env={**os.environ, "T": "90"})
     log = (out / name / "run/log.txt").read_text(errors="replace")
-    errors = [line[:160] for line in log.splitlines() if "GPU Hang" in line or "GL_INVALID" in line or "Failed to" in line]
+    errors = [line[:160] for line in log.splitlines() if any(e in line for e in ("GPU Hang", "GL_INVALID", "ailed to"))]
     return errors + ([] if "Ray tracing: " in log else ["nothing was ray traced"])
 
 
