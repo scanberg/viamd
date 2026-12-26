@@ -489,6 +489,16 @@ if (VIAMD_UNITTEST)
     add_subdirectory(test)
 endif()
 
+# Link time optimization of the release builds, of mdlib as well, which leaves the choice to the application. MSVC only:
+# GCC and Clang build without it.
+if (MSVC)
+    foreach(_target mdlib viamd_core viamd viamd_test)
+        if (TARGET ${_target})
+            set_target_properties(${_target} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+        endif()
+    endforeach()
+endif()
+
 # Every executable in the bin directory that reads VeloxChem files looks for the basis sets beside
 # itself (md_vlx.c), not only viamd. mdlib leaves the copy to us when embedded, so its tests and
 # benchmarks wait for this one too.
