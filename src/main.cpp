@@ -481,6 +481,14 @@ static struct {
 } lens;
 static void lens_free();
 
+// How far a view that stands still has come (render), for draw_convergence_bar
+static struct {
+    float  fraction = 1.0f;             // 1: it is done
+    double since = 0.0;                 // when what is seen last changed
+    float  alpha = 0.0f;                // of the bar
+} convergence;
+static void draw_convergence_bar(const ApplicationState* state);
+
 // How coarse the splines may be which are traced (capture_scene): by the view it was found for
 struct SceneDetail {
     raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
@@ -520,6 +528,7 @@ static struct {
     bool  moved = false;                // the last frame was one of those
     int   fixed_pace_moving = -1;       // measuring (raytrace_measure.inl): that instead, and a sample for each pixel in a frame of a view that stands still
 } ray_tracing;
+static int ray_tracing_samples(const ApplicationState* state);
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static void measure_frame_end();
 // Makes the images asked for, if any (raytrace_measure.inl)
@@ -1020,6 +1029,7 @@ int main(int argc, char** argv) {
         if (state.animation.show_window) draw_animation_window(&state);
 
         draw_async_task_window(&state);
+        draw_convergence_bar(&state);
         draw_main_menu(&state);
         draw_notifications_window();
 
@@ -2207,12 +2217,12 @@ static void draw_main_menu(ApplicationState* data) {
                         machine_dirty = true;
                     }
                 }
-                prop::row("samples", "Per pixel, after which the light is done and the image is kept.");
+                prop::row("samples", "Per pixel, after which the light is done and the image is kept.\nWith depth of field an eighth of them do, as the views it is made of add their own.");
                 machine_dirty |= ImGui::SliderInt("##samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
                 prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
                 machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
                 prop::row("progress");
-                if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, rt.samples);
+                if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, ray_tracing_samples(data));
                 else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : ray_tracing.traced.done ? "too much in the scene" : "waits for the view to stand still");
                 const raytrace::SceneInfo& info = raytrace::scene_info();
                 ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
@@ -3770,6 +3780,22 @@ static void draw_animation_window(ApplicationState* data) {
         ImGui::PopItemWidth();
     }
     ImGui::End();
+}
+
+// A thin one along the lower edge of the main view, under the windows, once the view has stood still for a moment
+static void draw_convergence_bar(const ApplicationState* state) {
+    constexpr double MIN_SECONDS = 0.75;
+    constexpr float  FADE_SECONDS = 0.25f, HEIGHT = 3.0f;
+    const bool  still = ImGui::GetTime() - convergence.since > MIN_SECONDS && !screenshot_pending(state);
+    const float step  = ImGui::GetIO().DeltaTime / FADE_SECONDS;
+    convergence.alpha = still ? MD_CLAMP(convergence.alpha + (convergence.fraction < 1.0f ? step : -step), 0.0f, 1.0f) : 0.0f;
+    if (convergence.alpha == 0.0f) return;
+
+    const ImVec2 p0 = {state->view.screen_pos.x, state->view.screen_pos.y + state->view.screen_size.y - HEIGHT};
+    const ImVec2 p1 = {p0.x + state->view.screen_size.x, p0.y + HEIGHT};
+    ImDrawList* list = ImGui::GetBackgroundDrawList();
+    list->AddRectFilled(p0, p1, ImGui::GetColorU32(ImVec4(0.5f, 0.5f, 0.5f, 0.35f * convergence.alpha)));
+    list->AddRectFilled(p0, {p0.x + (p1.x - p0.x) * convergence.fraction, p1.y}, ImGui::GetColorU32(ImGuiCol_PlotHistogram, convergence.alpha));
 }
 
 static void draw_async_task_window(ApplicationState* data) {
@@ -7716,6 +7742,13 @@ static void ray_tracing_followed() {
     rt.follows_late = rt.follows_ms > LATE_MS && rt.fixed_pace_moving < 0;
 }
 
+// Per pixel, after which the light is done. The views through the lens go by it but add some of their own, so that it is as good in their
+// mean with far fewer before
+static int ray_tracing_samples(const ApplicationState* state) {
+    const int samples = state->visuals.ray_tracing.samples;
+    return lens_wanted(state) ? MD_MIN(samples, MD_MAX(samples / 8, RAY_TRACING_SAMPLES_MIN)) : samples;
+}
+
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
 // goes along with the view, for as long as the scene stays as it is, and with the atoms (ray_tracing_follow). The scene is given
 // again when it changed and has stood still for a moment, as that takes tens of milliseconds, and so it is when it is not as
@@ -7838,7 +7871,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     desc.samples = moving ? pace_moving.samples : fixed ? 1 : RAY_TRACING_PACES[v.pace].samples;
     desc.parts   = moving ? pace_moving.parts   : fixed ? 1 : RAY_TRACING_PACES[v.pace].parts;
     desc.more    = sliced ? ray_tracing_more : nullptr;
-    desc.samples_max = settings.samples;
+    desc.samples_max = ray_tracing_samples(state);
     desc.carry_most  = fixed ? 24 : MD_MIN(24, settings.samples / 8);     // outnumbered by those to come
     desc.followed = follows;
     desc.moved    = rt.moved_atoms;
@@ -7961,6 +7994,15 @@ static void screenshot_save(ApplicationState* state) {
     state->screenshot.path_to_file = {};
 }
 
+// How much there is of the traced light and the views through the lens, by about the time they take
+static float converged(const ApplicationState* state) {
+    constexpr float LENS_VIEW = 0.5f;       // in samples of the light
+    const float samples = ray_tracing_on(state) ? (float)ray_tracing_samples(state) : 0.0f;
+    const float views   = lens_wanted(state) ? LENS_VIEW * LENS_VIEWS : 0.0f;
+    const float done    = (state->render.traced ? samples : MD_MIN((float)ray_tracing.traced.samples, samples)) + MD_MIN(LENS_VIEW * (float)lens.count, views);
+    return samples + views > 0.0f ? done / (samples + views) : 1.0f;
+}
+
 static void render(ApplicationState* state) {
     // A screenshot pending (screenshot_pending): saved below once the image has settled, without the GUI at its own size
     const bool screenshot = screenshot_pending(state);
@@ -7999,6 +8041,8 @@ static void render(ApplicationState* state) {
     if (changed) {
         lens.count = lens.still = 0;
         lens.again = false;
+        convergence.fraction = 0.0f;
+        convergence.since = ImGui::GetTime();
     }
     if (changed || (!screenshot && input_activity())) {
         lazy.scene_key = key;
@@ -8030,6 +8074,8 @@ static void render(ApplicationState* state) {
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
     const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES || measure_quick();
     const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced && lens_settled(state);
+    // Not back where only input makes the views through the lens once more
+    convergence.fraction = settled ? 1.0f : MD_MAX(convergence.fraction, converged(state));
 
     // The marks of the selection and the highlight: the selected and highlighted atoms drawn once, both, into a target
     // of the size of the image made, unjittered, each fragment marked in view or behind the scene (its depth, from the
@@ -8103,10 +8149,8 @@ static void render(ApplicationState* state) {
         glViewport(0, 0, state->app.framebuffer.width, state->app.framebuffer.height);
     } else {
         const uint32_t total = MD_MAX(settle_frames(state), 1u);
-        float fraction = screenshot_pending(state) ? 1.0f - (float)lazy.settle_frames / (float)total : 1.0f;
+        float fraction = screenshot_pending(state) ? MD_MIN(convergence.fraction, 1.0f - (float)lazy.settle_frames / (float)total) : 1.0f;
         if (!meshes_settled) fraction = MD_MIN(fraction, (float)iso_mesh_target.frame / (float)isomesh::MAX_FRAMES);
-        if (!lazy.traced) fraction = MD_MIN(fraction, (float)ray_tracing.traced.samples / (float)MD_MAX(state->visuals.ray_tracing.samples, 1));
-        if (by_lens) fraction = MD_MIN(fraction, (float)lens.count / (float)LENS_VIEWS);
         if (screenshot_pending(state)) ImGui::OpenPopup("Capturing Frame");
         ImVec2 size = ImGui::CalcTextSize("Capturing Frame");
         ImGui::SetNextWindowSize(size * ImVec2(2, 5), ImGuiCond_Always);
