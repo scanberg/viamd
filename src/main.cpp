@@ -532,7 +532,8 @@ static uint64_t translucent_scene_hash(const ApplicationState* state, const IsoM
 static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes);
 static uint64_t volumes_hash(const ApplicationState* state);
 // Returns true if anything was drawn into the radiance of the G-buffer this frame
-static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes);
+static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance);
+static bool isosurfaces_are_raycast(const ApplicationState* state, const Representation& rep);
 
 static void draw_load_dataset_window(ApplicationState* state);
 static void draw_main_menu(ApplicationState* state);
@@ -7874,7 +7875,13 @@ static void render_scene(ApplicationState* state) {
 
     // The transparent representations test the depth of the opaque ones, but do not write it: into the radiance. Before the light, so
     // that the GPU has something to do while what it is traced through is made to follow the atoms
-    const bool radiance_written = draw_representations_transparent(state, iso_meshes);
+    // How far away they are is for the depth of field. The isosurfaces raycast through their volume do not tell: then all stay sharp
+    bool distances = state->visuals.dof.enabled;
+    for (size_t i = 0; i < md_array_size(state->representation.reps) && distances; ++i) {
+        distances = !isosurfaces_are_raycast(state, state->representation.reps[i]);
+    }
+    const uint32_t radiance_depth = distances ? md_gl_gbuffer_radiance_depth(&state->gbuffer) : 0;
+    const bool radiance_written = draw_representations_transparent(state, iso_meshes, radiance_depth);
 
     ray_tracing.traced = measure_trace(state, iso_meshes);
     state->render.traced = ray_tracing.traced.done;
@@ -7893,6 +7900,7 @@ static void render_scene(ApplicationState* state) {
         .gbuffer  = &state->gbuffer,
         .camera   = gl_camera(state->view.param),
         .radiance = radiance_written ? state->gbuffer.radiance : 0,
+        .radiance_depth = radiance_depth,
         .traced   = {.light = ray_tracing.traced.light, .visibility = ray_tracing.traced.visibility},
     };
     const md_gl_post_settings_t settings = main_view_settings(state);
@@ -8587,7 +8595,7 @@ static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* sta
 }
 
 // The translucent ones, in one composite
-static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance) {
     if (md_array_size(meshes.translucent) == 0) {
         isomesh::target_free(&iso_mesh_target);
         return false;
@@ -8596,6 +8604,7 @@ static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSu
         .render_target = {
             .depth = state->gbuffer.depth,
             .color = md_gl_gbuffer_radiance(&state->gbuffer),
+            .distance = distance,
             .width = (uint32_t)state->gbuffer.width,
             .height = (uint32_t)state->gbuffer.height,
             .clear_color = true,
@@ -8788,7 +8797,7 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
 // (HDR) target: a volume display by direct volume rendering of the field through the colour map and alpha ramp of
 // each, cut by its planes; a planes display as the field on its planes through the colour map, each of its opacity. True when anything was
 // drawn.
-static bool draw_representations_volumes(ApplicationState* state, bool target_written) {
+static bool draw_representations_volumes(ApplicationState* state, bool target_written, uint32_t distance) {
     // At half the resolution while anything about them moves or changes
     static uint64_t last_seen = 0;
     static int      still = 0;
@@ -8840,6 +8849,7 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
         volume::DvrRenderDesc desc = {};
         desc.render_target.depth = state->gbuffer.depth;
         desc.render_target.color = md_gl_gbuffer_radiance(&state->gbuffer);
+        desc.render_target.distance = distance;
         desc.render_target.width = state->gbuffer.width;
         desc.render_target.height = state->gbuffer.height;
         desc.render_target.clear_color = !(target_written || written);
@@ -8868,11 +8878,12 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
     return written;
 }
 
-static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes) {
+// distance: of the G-buffer's radiance_depth, or 0
+static bool draw_representations_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance) {
     MD_ASSERT(state);
     // The isosurfaces drawn as meshes first, then those raycast through their volume over them
     iso_mesh_converged = true;
-    bool written = draw_iso_meshes_transparent(state, meshes);
+    bool written = draw_iso_meshes_transparent(state, meshes, distance);
 
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
@@ -8894,7 +8905,7 @@ static bool draw_representations_transparent(ApplicationState* state, const IsoM
         desc.render_target.clear_color = !written;
         written |= volume::render_isosurfaces(desc);
     }
-    return draw_representations_volumes(state, written) || written;
+    return draw_representations_volumes(state, written, distance) || written;
 }
 
 static void draw_representations_marks(ApplicationState* state) {

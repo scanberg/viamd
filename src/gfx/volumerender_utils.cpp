@@ -69,6 +69,7 @@ static struct {
     GLuint tf_shown = 0;        // R32F, as wide as the transfer function: how many of its entries up to each have an opacity
     int    tf_shown_size = 0;
     GLuint half = 0;            // RGBA16F, what is drawn at half the resolution
+    GLuint half_distance = 0;   // RG16F, how far away that is
     int    half_width = 0, half_height = 0;
 
     struct {
@@ -96,8 +97,9 @@ struct DvrUniformData {
     md_float4_t slice_image[2];              // 1 where slice i is read from its image
     md_float4x4_t slice_rect_from_model[8];
     md_float4_t slice_edge[8];
+    md_float4_t view_distance;
 };
-static_assert(sizeof(DvrUniformData) == 64 + 3 * 16 + 8 * 16 + 16 + 2 * 16 + 2 * 16 + 8 * 64 + 8 * 16, "DvrUniformData must match the std140 layout of DvrUniforms");
+static_assert(sizeof(DvrUniformData) == 64 + 3 * 16 + 8 * 16 + 16 + 2 * 16 + 2 * 16 + 8 * 64 + 8 * 16 + 16, "DvrUniformData must match the std140 layout of DvrUniforms");
 
 // -----------------------------------------------------------------------------
 // Isosurfaces
@@ -693,11 +695,13 @@ static void restore_state(const SavedState& s) {
 }
 
 // Binds desc's colour target, or keeps the caller's framebuffer when there is none
-static bool bind_color_target(GLuint fbo, uint32_t color, uint32_t width, uint32_t height, bool clear) {
+static bool bind_color_target(GLuint fbo, uint32_t color, uint32_t width, uint32_t height, bool clear, uint32_t distance = 0) {
     if (!color) return true;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, distance, 0);
+    static const GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+    glDrawBuffers(distance ? 2 : 1, buffers);
     GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
         MD_LOG_ERROR("Volume render target framebuffer is incomplete (0x%04X)", (unsigned int)status);
@@ -952,9 +956,11 @@ void main() {
 // Of the four about a pixel, those that are of about its depth (dvr.frag: which pixel each is of)
 static const char* enlarge_frag = R"(#version 410 core
 uniform sampler2D u_tex_half;
+uniform sampler2D u_tex_half_distance;
 uniform sampler2D u_tex_depth;
 uniform vec4 u_proj_zw;     // (P22, P32, P23, P33)
 layout(location = 0) out vec4 out_color;
+layout(location = 1) out vec4 out_distance;
 
 float distance_of(float depth) {
     float z = depth * 2.0 - 1.0;
@@ -967,15 +973,18 @@ void main() {
     vec2  at = gl_FragCoord.xy * 0.5 - 0.5, f = fract(at);
     ivec2 base = ivec2(floor(at));
     vec4  sum = vec4(0.0);
+    vec2  sum_distance = vec2(0.0);
     float weights = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 o = ivec2(i & 1, i >> 1), p = clamp(base + o, ivec2(0), last), q = min(p * 2 + ((p.x + p.y) & 1), last_px);
         float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
         w /= 1.0e-3 + abs(distance_of(texelFetch(u_tex_depth, q, 0).r) - z) / z;
         sum     += w * texelFetch(u_tex_half, p, 0);
+        sum_distance += w * texelFetch(u_tex_half_distance, p, 0).rg;
         weights += w;
     }
-    out_color = sum / weights;
+    out_color    = sum / weights;
+    out_distance = vec4(sum_distance / weights, 0.0, out_color.a);
 }
 )";
 
@@ -1565,7 +1574,8 @@ void render_dvr(const DvrRenderDesc& desc) {
     time = desc.temporal.enabled ? fmodf(time + 0.01f, 100.0f) : 0.0f;
 
     const float tf_ext = desc.tf.max_value - desc.tf.min_value;
-    const md_float4x4_t model_to_clip = desc.matrix.proj * desc.matrix.view * desc.matrix.model;
+    const md_float4x4_t model_to_view = desc.matrix.view * desc.matrix.model;
+    const md_float4x4_t model_to_clip = desc.matrix.proj * model_to_view;
 
     DvrUniformData data = {};
     data.clip_to_model = md_float4x4_inverse(model_to_clip);
@@ -1587,6 +1597,7 @@ void render_dvr(const DvrRenderDesc& desc) {
         data.slice_rect_from_model[i] = desc.slice_rect_from_model[i];
         data.slice_edge[i] = desc.slice_edge ? desc.slice_edge[i] : md_float4_set(0, 0, 0, 0);
     }
+    for (int i = 0; i < 4; ++i) data.view_distance.elem[i] = -model_to_view.elem[i][2];
 
     const SavedState saved = save_state();
 
@@ -1595,11 +1606,13 @@ void render_dvr(const DvrRenderDesc& desc) {
     const bool half = desc.quickly && !desc.slice && desc.render_target.depth && desc.render_target.color && gl.program.enlarge;
     const int  half_width = (int)(width + 1) / 2, half_height = (int)(height + 1) / 2;
     if (half && (gl.half_width != half_width || gl.half_height != half_height)) {
-        if (!gl.half) glGenTextures(1, &gl.half);
-        glBindTexture(GL_TEXTURE_2D, gl.half);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, half_width, half_height, 0, GL_RGBA, GL_FLOAT, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        for (GLuint* tex : {&gl.half, &gl.half_distance}) {
+            if (!*tex) glGenTextures(1, tex);
+            glBindTexture(GL_TEXTURE_2D, *tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, tex == &gl.half ? GL_RGBA16F : GL_RG16F, half_width, half_height, 0, GL_RGBA, GL_FLOAT, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        }
         glBindTexture(GL_TEXTURE_2D, 0);
         gl.half_width  = half_width;
         gl.half_height = half_height;
@@ -1607,8 +1620,9 @@ void render_dvr(const DvrRenderDesc& desc) {
 
     PUSH_GPU_SECTION("DVR")
     const BlockGrid* blocks = desc.slice ? NULL : dvr_blocks(desc.texture.density_volume, desc.texture.transfer_function);
-    if (half ? bind_color_target(gl.fbo, gl.half, (uint32_t)half_width, (uint32_t)half_height, true)
-             : bind_color_target(gl.fbo, desc.render_target.color, width, height, desc.render_target.clear_color)) {
+    const uint32_t distance = desc.render_target.distance;
+    if (half ? bind_color_target(gl.fbo, gl.half, (uint32_t)half_width, (uint32_t)half_height, true, distance ? gl.half_distance : 0)
+             : bind_color_target(gl.fbo, desc.render_target.color, width, height, desc.render_target.clear_color, distance)) {
         glBindBuffer(GL_UNIFORM_BUFFER, gl.ubo);
         glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(DvrUniformData), &data);
         glBindBuffer(GL_UNIFORM_BUFFER, 0);
@@ -1657,11 +1671,14 @@ void render_dvr(const DvrRenderDesc& desc) {
         PUSH_GPU_SECTION("Raycast");
         glDrawArrays(GL_TRIANGLES, 0, 3);
         POP_GPU_SECTION();
-        if (half && bind_color_target(gl.fbo, desc.render_target.color, width, height, desc.render_target.clear_color)) {
+        if (half && bind_color_target(gl.fbo, desc.render_target.color, width, height, desc.render_target.clear_color, distance)) {
             const md_float4x4_t& P = desc.matrix.proj;
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, gl.half);
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, gl.half_distance);
             glUseProgram(gl.program.enlarge);
+            glUniform1i(glGetUniformLocation(gl.program.enlarge, "u_tex_half_distance"), 2);
             glUniform1i(glGetUniformLocation(gl.program.enlarge, "u_tex_half"), 0);
             glUniform1i(glGetUniformLocation(gl.program.enlarge, "u_tex_depth"), 1);
             glUniform4f(glGetUniformLocation(gl.program.enlarge, "u_proj_zw"), P.elem[2][2], P.elem[3][2], P.elem[2][3], P.elem[3][3]);

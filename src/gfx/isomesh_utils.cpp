@@ -74,6 +74,7 @@ struct MeanProgram {
     GLuint program = 0;
     GLint tex_color, tex_behind, smooth, tex_t, tex_history_color, tex_history_t, weight;
     GLint tex_depth, use_depth, proj_zw, pixel_size;
+    GLint use_distance, tex_peel_depth0, tex_peel_depth1, tex_peel_opacity;
 };
 
 static struct {
@@ -242,6 +243,8 @@ static void mean_locations(MeanProgram* ap) {
     a.tex_history_color = LOC(p, "u_tex_history_color"); a.tex_history_t = LOC(p, "u_tex_history_t"); a.weight = LOC(p, "u_weight");
     a.tex_depth = LOC(p, "u_tex_depth"); a.use_depth = LOC(p, "u_use_depth");
     a.proj_zw = LOC(p, "u_proj_zw"); a.pixel_size = LOC(p, "u_pixel_size");
+    a.use_distance = LOC(p, "u_use_distance"); a.tex_peel_opacity = LOC(p, "u_tex_peel_opacity");
+    a.tex_peel_depth0 = LOC(p, "u_tex_peel_depth0"); a.tex_peel_depth1 = LOC(p, "u_tex_peel_depth1");
 }
 #undef LOC
 
@@ -680,6 +683,12 @@ static void clear_color(int buffer, float r = 0) {
     glClearBufferfv(GL_COLOR, buffer, value);
 }
 
+// The caller's, the one of the distances after that of the colors. 0: none
+static void attach_targets(GLenum first, uint32_t color, uint32_t distance) {
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, first,     GL_TEXTURE_2D, color, 0);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, first + 1, GL_TEXTURE_2D, distance, 0);
+}
+
 static uint64_t desc_hash(const RenderDesc& desc) {
     uint64_t h = md_hash64(&desc.render_target.width, sizeof(desc.render_target.width), desc.scene_hash);
     h = md_hash64(&desc.render_target.height, sizeof(desc.render_target.height), h);
@@ -948,6 +957,14 @@ static void bind_mean(const MeanProgram& a, const Target& t, const RenderDesc& d
     glUniform1i(a.tex_depth, 2);
     glUniform1i(a.use_depth, desc.render_target.depth != 0 ? 1 : 0);
 
+    bind_texture(6, GL_TEXTURE_2D, t.tex_peel_depth[0]);
+    bind_texture(7, GL_TEXTURE_2D, t.tex_peel_depth[1]);
+    bind_texture(8, GL_TEXTURE_2D, t.tex_peel_opacity);
+    glUniform1i(a.tex_peel_depth0, 6);
+    glUniform1i(a.tex_peel_depth1, 7);
+    glUniform1i(a.tex_peel_opacity, 8);
+    glUniform1i(a.use_distance, desc.render_target.distance != 0 ? 1 : 0);
+
     const md_float4x4_t& P = desc.matrix.proj;
     glUniform4f(a.proj_zw, P.elem[2][2], P.elem[3][2], P.elem[2][3], P.elem[3][3]);
     glUniform1f(a.pixel_size, 2.0f / (P.elem[1][1] * (float)desc.render_target.height));
@@ -1211,9 +1228,9 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         // Over the caller's target alone. The two of the mean are not even attached, or the GPU would load and store them
         if (passing) {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, desc.render_target.color, 0);
-            const GLenum last_of_three[3] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
-            glDrawBuffers(3, last_of_three);
+            attach_targets(GL_COLOR_ATTACHMENT0, desc.render_target.color, desc.render_target.distance);
+            const GLenum last_of_all[4] = {GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            glDrawBuffers(desc.render_target.distance ? 4 : 3, last_of_all);
             composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
         }
         const bool kept = !composited;
@@ -1222,20 +1239,25 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex_history_color[next], 0);
             glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, t->tex_history_t[next], 0);
             // and the new mean over the caller's target in the same pass (out_composite), blended there alone
-            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, desc.render_target.color, 0);
-            draw_buffers(3);
+            attach_targets(GL_COLOR_ATTACHMENT2, desc.render_target.color, desc.render_target.distance);
+            draw_buffers(desc.render_target.distance ? 4 : 3);
             composited = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             if (!composited) {
-                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0);
+                attach_targets(GL_COLOR_ATTACHMENT2, 0, 0);
                 draw_buffers(2);
             }
         }
-        if (composited && desc.render_target.clear_color) clear_color(2);
+        if (composited && desc.render_target.clear_color) {
+            clear_color(2);
+            if (desc.render_target.distance) clear_color(3);
+        }
         glEnable(GL_SCISSOR_TEST);
         glScissor(rect[0], rect[1], rect[2], rect[3]);
         if (composited) {
-            glEnablei(GL_BLEND, 2);
-            glBlendFunci(2, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            for (int i = 2; i < 4; ++i) {
+                glEnablei(GL_BLEND, i);
+                glBlendFunci(i, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            }
         }
         const MeanProgram& a = gl.accumulate;
         glUseProgram(a.program);
@@ -1250,8 +1272,8 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         glUniform1f(a.weight, 1.0f / (float)(MD_MIN(t->frame, MAX_FRAMES - 1) + 1));   // past MAX_FRAMES: keep_drawing
         glBindVertexArray(gl.vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        if (composited) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-        for (int unit = 0; unit < 6; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
+        if (composited) attach_targets(kept ? GL_COLOR_ATTACHMENT2 : GL_COLOR_ATTACHMENT0, 0, 0);
+        for (int unit = 0; unit < 9; ++unit) bind_texture(unit, GL_TEXTURE_2D, 0);
         glDisable(GL_SCISSOR_TEST);
         if (composited) glDisable(GL_BLEND);
         POP_GPU_SECTION()
@@ -1271,12 +1293,15 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
     bool done = composited;
     if (!composited) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl.fbo);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, desc.render_target.color, 0);
-        draw_buffers(1);
+        attach_targets(GL_COLOR_ATTACHMENT0, desc.render_target.color, desc.render_target.distance);
+        draw_buffers(desc.render_target.distance ? 2 : 1);
         const GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
         if (status == GL_FRAMEBUFFER_COMPLETE) {
             glViewport(0, 0, (GLsizei)w, (GLsizei)h);
-            if (desc.render_target.clear_color) clear_color(0);
+            if (desc.render_target.clear_color) {
+                clear_color(0);
+                if (desc.render_target.distance) clear_color(1);
+            }
             if (any && t->frame > 0) {
                 glEnable(GL_SCISSOR_TEST);
                 glScissor(rect[0], rect[1], rect[2], rect[3]);
@@ -1292,10 +1317,10 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         } else {
             MD_LOG_ERROR("Isosurface meshes: the colour target framebuffer is incomplete (0x%04X)", (unsigned int)status);
         }
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        attach_targets(GL_COLOR_ATTACHMENT0, 0, 0);
     }
 
-    for (int unit = 0; unit < 6; ++unit) {
+    for (int unit = 0; unit < 9; ++unit) {
         bind_texture(unit, GL_TEXTURE_2D, 0);
         bind_texture(unit, GL_TEXTURE_3D, 0);
     }

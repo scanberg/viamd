@@ -155,6 +155,7 @@ struct DvrRenderDesc {
     struct {
         uint32_t depth = 0;
         uint32_t color = 0;
+        uint32_t distance = 0;      // RG16F, how far away what is seen is (md_gl_gbuffer_t::radiance_depth), optional
         uint32_t width = 0;
         uint32_t height = 0;
         bool clear_color = false;

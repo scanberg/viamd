@@ -35,6 +35,7 @@ layout(std140) uniform DvrUniforms {
     vec4  u_slice_image[2];     // 1: slice i's values from its own image (u_tex_slices[i]), not the volume
     mat4  u_slice_rect_from_model[8];   // to its rectangle's unit square (x, y in [0, 1] on it), its image's too
     vec4  u_slice_edge[8];      // its edge's colour and alpha (0: none)
+    vec4  u_view_distance;      // dot with (x, 1), x in model space: how far away that is along the view axis
 };
 
 uniform sampler3D u_tex_volume;
@@ -47,6 +48,7 @@ uniform int   u_scale;              // Pixels of the depth along either side of 
 uniform sampler3D u_tex_slices[8];  // W x H x 1: each slice's image, evaluated on its plane
 
 layout(location = 0) out vec4 out_color;
+layout(location = 1) out vec4 out_distance;     // How far away what is seen is (md_gl_gbuffer_t::radiance_depth), where asked for
 
 const float REF_SAMPLING_RATE = 150.0;
 const float SAMPLES_PER_VOXEL = 2.0;
@@ -59,6 +61,12 @@ vec3 unproject(vec2 ndc_xy, float depth) {
 
 vec3 srgb_to_linear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+// p: the mean of where what is seen is
+void write(vec3 color, float alpha, vec3 p) {
+    out_color    = vec4(color, alpha);
+    out_distance = vec4(alpha / max(dot(u_view_distance, vec4(p, 1.0)), 1.0e-3), alpha, 0.0, alpha);
 }
 
 // The value of slice i at p (model space), q on its rectangle: from its image, or the volume. The images by constant
@@ -165,8 +173,9 @@ void main() {
         }
         if (num_hits == 0) discard;
         vec3  L = vec3(0.0);
-        float T = 1.0;
+        float T = 1.0, at = 0.0;    // The sum of where along the ray, by how much of it is seen
         for (int h = 0; h < num_hits; ++h) {
+            float before = T;
             int   i = hit_i[h];
             float d = hit_d[h];
             // its edge, in front of it: the line over its halo (black), each feathered over a pixel
@@ -187,8 +196,9 @@ void main() {
                 L += T * a * c;
                 T *= 1.0 - a;
             }
+            at += (before - T) * hit_s[h];
         }
-        out_color = vec4(L, 1.0 - T);
+        write(L, 1.0 - T, pn + seg * (at / max(1.0 - T, 1.0e-6)));
         return;
     }
     for (int i = 0; i < u_num_planes; ++i) {
@@ -222,7 +232,7 @@ void main() {
     ivec3 last = u_block_size > 0.0 ? textureSize(u_tex_minmax, 0) - 1 : ivec3(0), block = ivec3(-1);
 
     vec3  L = vec3(0.0);
-    float T = 1.0;
+    float T = 1.0, at = 0.0;    // As above
     for (int i = 0; i < n; ++i) {
         float s = float(i) + jitter;
         ivec3 b = clamp(ivec3(floor(q0 + dq * s)), ivec3(0), last);
@@ -240,10 +250,11 @@ void main() {
         if (tf.a <= 0.0) continue;
         float a  = 1.0 - pow(max(1.0 - tf.a, 1e-6), w);
         vec3  c  = (u_linear_out > 0.5) ? srgb_to_linear(tf.rgb) : tf.rgb;
-        L += T * a * c;
-        T *= 1.0 - a;
+        L  += T * a * c;
+        at += T * a * s;
+        T  *= 1.0 - a;
         if (T < T_MIN) break;
     }
 
-    out_color = vec4(L, 1.0 - T);
+    write(L, 1.0 - T, p0 + dp * (at / max(1.0 - T, 1.0e-6)));
 }
