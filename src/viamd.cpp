@@ -3249,9 +3249,6 @@ void atom_attribute_select(AtomAttributeColoring* coloring, md_attribute_id_t ke
 // the point of publishing the basis in the first place. Lives beside gl_mol because it is the same
 // kind of thing: derived FROM the system so that something can draw or evaluate it, and never read
 // back by mdlib.
-//
-// The device scratch is grown here rather than allocated per dataset. A wider basis loaded later
-// grows it; a narrower one leaves it alone, because it is scratch and only the maximum matters.
 
 #if MD_ENABLE_GPU
 static void gpu_tiles_free(ApplicationState* state);
@@ -3309,23 +3306,11 @@ bool system_gpu_data_update(ApplicationState* state, double cutoff) {
         return false;
     }
 
-    const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
     const size_t num_atoms = md_gto_gpu_basis_num_atoms(state->mold.gpu_basis);
-
     state->mold.gpu_atoms = md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_DEVICE, md_gto_gpu_atom_buffer_size(num_atoms)).gpu;
     state->mold.gpu_atoms_hash = 0;
 
-    // One orbital's coefficients (orbital_evaluate, orbital_coefficients_evaluate): a density is read from its tiles
-    const size_t coeff_size = md_gto_gpu_coeff_size_mo(1, num_cgtos);
-    if (coeff_size > state->gpu_coeff_capacity) {
-        if (state->gpu_coeff) {
-            md_gpu_free(state->gpu_stream, state->gpu_coeff);
-        }
-        state->gpu_coeff = md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_DEVICE, coeff_size).gpu;
-        state->gpu_coeff_capacity = state->gpu_coeff ? coeff_size : 0;
-    }
-
-    return state->mold.gpu_atoms != 0 && state->gpu_coeff != 0;
+    return state->mold.gpu_atoms != 0;
 #else
     (void)state; (void)cutoff;
     return false;
@@ -3339,10 +3324,6 @@ bool system_gpu_data_update(ApplicationState* state, double cutoff) {
 // atom positions are the system's own state, and the grid, the destination texture and the
 // evaluation parameters belong to the caller. There is no vlx pointer in scope, no event, and no
 // residue to ask - which is the whole point of publishing the coefficients.
-//
-// The basis is rebuilt per call for now. That is one interleave over a few hundred shells, but it
-// is the obvious thing for a representation to cache, keyed on the ids of the basis/ attributes it
-// was built from.
 double* orbital_coefficients_extract(size_t* out_num_ao, md_temp_scope_t temp, const md_system_t& sys, md_str_t coefficient_path, const md_attribute_slice_t* slice_ptr) {
     const md_attribute_slice_t slice = slice_ptr ? *slice_ptr : md_attribute_slice_all();
     const md_attribute_t* attr = md_attributes_find(&sys.attributes, coefficient_path);
@@ -3690,15 +3671,19 @@ static size_t basis_atom_positions_gather(md_float3_t* dst, size_t cap, const md
 // Prefers a pixel unpack buffer: one write into memory the GPU already sees, and the transfer
 // overlaps instead of blocking. Falls back to the plain client pointer upload when no buffer is
 // available.
+static void gpu_texels_upload_to_gl(uint32_t tex, const void* src, size_t size, uint32_t format) {
+    if (void* dst = gl::pbo_upload_begin(size)) {
+        md_memcpy(dst, src, size);
+        if (gl::pbo_upload_end_texture_3D(tex, 0, format)) return;
+    }
+    gl::set_texture_3D_data(tex, 0, src, format);
+}
+
 static void gpu_volume_upload_to_gl(uint32_t vol_tex, const void* src, size_t size) {
     if (!src) return;
     // The isosurface renderer's empty space grid follows the texels
     volume::notify_data_changed(vol_tex);
-    if (void* dst = gl::pbo_upload_begin(size)) {
-        md_memcpy(dst, src, size);
-        if (gl::pbo_upload_end_texture_3D(vol_tex, 0, GL_R32F)) return;
-    }
-    gl::set_texture_3D_data(vol_tex, 0, src, GL_R32F);
+    gpu_texels_upload_to_gl(vol_tex, src, size, GL_R32F);
 }
 
 // The scratch the evaluations write now (ApplicationState::gpu_eval_target)
@@ -3781,6 +3766,7 @@ static ApplicationState::GpuVolumeJob* gpu_volume_job_acquire(ApplicationState* 
         j.owner       = state;
         j.tex_id      = 0;
         j.src         = nullptr;
+        j.src_normals = nullptr;
         j.grid        = {};
         j.normal_tex  = 0;
         j.density_job = nullptr;
@@ -3824,7 +3810,7 @@ static void gpu_volume_job_land(ApplicationState::GpuVolumeJob* job) {
     if (!job->ready) return;
     gpu_volume_upload_to_gl(job->tex_id, job->rb.cpu, job->size);
     if (job->normal_tex && job->rb_normals.cpu) {
-        gl::set_texture_3D_data(job->normal_tex, 0, job->rb_normals.cpu, GL_RGB10_A2);
+        gpu_texels_upload_to_gl(job->normal_tex, job->rb_normals.cpu, job->size, GL_RGB10_A2);     // 4 bytes a voxel, as the values
         normal_link_set(job->tex_id, job->normal_tex);
     }
     if (job->label) {
@@ -3845,26 +3831,33 @@ static void gpu_volume_job_drop(ApplicationState::GpuVolumeJob* job) {
     }
 }
 
+// The packed normals of an evaluation: its own (an orbital's), or of the gradient it wrote into gpu_grad, packed now
+static md_gpu_texture_t gpu_normals_pack(ApplicationState* state, md_gpu_texture_t own, const md_grid_t& grid) {
+    if (own) return own;
+    md_gto_gpu_gradient_pack(state->gpu_stream, state->gpu_grad, state->gpu_normals, &grid);
+    return state->gpu_normals;
+}
+
 // Used when no job slot is free, and when a caller genuinely needs the data before it returns.
-static bool gpu_volume_readback_blocking(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, size_t size, uint32_t normal_tex) {
+static bool gpu_volume_readback_blocking(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, size_t size, md_gpu_texture_t src,
+                                         md_gpu_texture_t src_normals, uint32_t normal_tex) {
     md_gpu_mem_t rb = md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_HOST_READ, size);
     if (!rb.cpu) return false;
     const md_gpu_tex_region_t region = {
         .offset = {0, 0, 0},
         .extent = { (uint32_t)grid.dim[0], (uint32_t)grid.dim[1], (uint32_t)grid.dim[2] },
     };
-    bool ok = md_gpu_copy_from_texture(state->gpu_stream, rb.gpu, gpu_eval_target(state), &region);
+    bool ok = md_gpu_copy_from_texture(state->gpu_stream, rb.gpu, src, &region);
     md_gpu_mem_t rbn = {};
     if (ok && normal_tex) {
         rbn = md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_HOST_READ, size);    // 4 bytes a voxel, as the values
-        md_gto_gpu_gradient_pack(state->gpu_stream, state->gpu_grad, state->gpu_normals, &grid);
-        if (!rbn.cpu || !md_gpu_copy_from_texture(state->gpu_stream, rbn.gpu, state->gpu_normals, &region)) normal_tex = 0;
+        if (!rbn.cpu || !md_gpu_copy_from_texture(state->gpu_stream, rbn.gpu, gpu_normals_pack(state, src_normals, grid), &region)) normal_tex = 0;
     }
     md_gpu_stream_sync(state->gpu_stream);
     if (ok) {
         gpu_volume_upload_to_gl(vol_tex, rb.cpu, size);
         if (normal_tex) {
-            gl::set_texture_3D_data(normal_tex, 0, rbn.cpu, GL_RGB10_A2);
+            gpu_texels_upload_to_gl(normal_tex, rbn.cpu, size, GL_RGB10_A2);
             normal_link_set(vol_tex, normal_tex);
         }
     }
@@ -3873,8 +3866,8 @@ static bool gpu_volume_readback_blocking(ApplicationState* state, uint32_t vol_t
     return ok;
 }
 
-// The copy of the evaluated region of the scratch into staging, with the normals of its gradient packed beside it when
-// they are asked for, behind the evaluation on the stream, and its point there. False when it could not be recorded
+// The copy of the evaluated region of what it was written to into staging, with its normals beside it when they are
+// asked for, behind the evaluation on the stream, and its point there. False when it could not be recorded
 // (logged; nothing of it is left).
 static bool gpu_volume_job_copy(ApplicationState::GpuVolumeJob* job) {
     ApplicationState* state = job->owner;
@@ -3894,16 +3887,16 @@ static bool gpu_volume_job_copy(ApplicationState::GpuVolumeJob* job) {
         md_gpu_free(state->gpu_stream, rb.gpu);
         return false;
     }
-    // the normals of its gradient beside it, packed on the device: 4 bytes a voxel
+    // the normals beside it, packed on the device: 4 bytes a voxel
     if (job->normal_tex) {
-        md_gto_gpu_gradient_pack(state->gpu_stream, state->gpu_grad, state->gpu_normals, &grid);
         job->rb_normals = md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_HOST_READ, size);
-        if (!job->rb_normals.cpu || !md_gpu_copy_from_texture(state->gpu_stream, job->rb_normals.gpu, state->gpu_normals, &region)) {
+        if (!job->rb_normals.cpu || !md_gpu_copy_from_texture(state->gpu_stream, job->rb_normals.gpu, gpu_normals_pack(state, job->src_normals, grid), &region)) {
             if (job->rb_normals.gpu) md_gpu_free(state->gpu_stream, job->rb_normals.gpu);
             job->rb_normals = {};
             job->normal_tex = 0;
         }
     }
+    job->src = job->src_normals = nullptr;     // not read again: an orbital's own go now
     job->rb     = rb;
     job->size   = size;
     job->copied = md_gpu_stream_record(state->gpu_stream);
@@ -3986,7 +3979,7 @@ static bool gpu_density_job_pending(const ApplicationState* state) {
     return false;
 }
 
-// What the GPU evaluations share - the atom positions, the coefficients, the dmat, the scratch volume - is
+// What the GPU evaluations share - the atom positions, the dmat, the scratch volume: all but the orbitals' - is
 // only changed once every density job is issued: one not yet issued reads them when it is. Issues those (outside of
 // their steps: the main thread's, as the steps are for now).
 static void gpu_density_jobs_settle(ApplicationState* state) {
@@ -4008,22 +4001,24 @@ static bool gpu_density_jobs_cancel(ApplicationState* state, uint32_t vol_tex) {
     return any;
 }
 
-// Reads back the evaluated region of the scratch (gpu_eval_target), launched into the stream before the call. Returns
-// once the copy is queued; the GL texture is filled later (gpu_volume_jobs_poll, once a frame on the GL thread).
+// Reads back the evaluated region of src, launched into the stream before the call, with its normals (src_normals, else
+// those of gpu_grad) into normal_tex where that is not 0. Returns once the copy is queued, after which src is not read
+// again; the GL texture is filled later (gpu_volume_jobs_poll, once a frame on the GL thread).
 //
 // Returns true when the work was QUEUED -- not that the texture holds data.
-static bool gpu_volume_readback(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid) {
-    if (!state->gpu_stream || !gpu_eval_target(state)) {
+static bool gpu_volume_readback(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_gpu_texture_t src, md_gpu_texture_t src_normals,
+                                uint32_t normal_tex) {
+    if (!state->gpu_stream || !src) {
         return false;
     }
-    const size_t size = sizeof(float) * (size_t)grid.dim[0] * (size_t)grid.dim[1] * (size_t)grid.dim[2];
-    const uint32_t normal_tex = gpu_normals_take(state);
     ApplicationState::GpuVolumeJob* job = gpu_volume_job_take(state, vol_tex);
     if (!job) {
-        return gpu_volume_readback_blocking(state, vol_tex, grid, size, normal_tex);
+        const size_t size = sizeof(float) * (size_t)grid.dim[0] * (size_t)grid.dim[1] * (size_t)grid.dim[2];
+        return gpu_volume_readback_blocking(state, vol_tex, grid, size, src, src_normals, normal_tex);
     }
     job->tex_id = vol_tex;
-    job->src = gpu_eval_target(state);
+    job->src = src;
+    job->src_normals = src_normals;
     job->grid = grid;
     job->normal_tex = normal_tex;
     if (!gpu_volume_job_copy(job)) return false;
@@ -4040,7 +4035,7 @@ static bool gpu_volume_readback_after(ApplicationState* state, uint32_t vol_tex,
         md_gto_gpu_job_poll(dj, true);
         md_gto_gpu_job_end(dj);
         const size_t size = sizeof(float) * (size_t)grid.dim[0] * (size_t)grid.dim[1] * (size_t)grid.dim[2];
-        return gpu_volume_readback_blocking(state, vol_tex, grid, size, gpu_normals_take(state));
+        return gpu_volume_readback_blocking(state, vol_tex, grid, size, gpu_eval_target(state), nullptr, gpu_normals_take(state));
     }
     job->tex_id = vol_tex;
     job->src = gpu_eval_target(state);
@@ -4128,6 +4123,16 @@ bool gpu_volume_job_cancel(ApplicationState* state, uint32_t vol_tex) {
     MD_ASSERT(state);
 #if MD_ENABLE_GPU
     return vol_tex != 0 && state->gpu_stream && gpu_density_jobs_cancel(state, vol_tex);
+#else
+    (void)vol_tex;
+    return false;
+#endif
+}
+
+bool gpu_volume_job_in_flight(const ApplicationState* state, uint32_t vol_tex) {
+    MD_ASSERT(state);
+#if MD_ENABLE_GPU
+    return vol_tex != 0 && gpu_volume_job_in_flight_for(state, vol_tex);
 #else
     (void)vol_tex;
     return false;
@@ -4340,6 +4345,11 @@ static bool localization_gpu_evaluate(ApplicationState* state, uint32_t vol_tex,
 
 static bool es_evaluate_into(ApplicationState* state, const ElectronicStructureRepresentation& es, uint32_t tex_id, const md_grid_t& grid);
 
+// Whether the source is one orbital, whose evaluation shares nothing on the device with the others (orbital_evaluate)
+static bool es_source_is_orbital(const ElectronicStructureRepresentation& es) {
+    return es.shown.source == ElectronicStructureSource::MolecularOrbital || es.shown.source == ElectronicStructureSource::NaturalTransitionOrbital;
+}
+
 // es: what the volume is of
 static bool electronic_structure_evaluate(ApplicationState* state, Representation* rep, const ElectronicStructureRepresentation& es) {
 
@@ -4354,12 +4364,12 @@ static bool electronic_structure_evaluate(ApplicationState* state, Representatio
     rep->electronic_structure.box_to_world = rep->electronic_structure.density_vol.texture_to_world;
     rep->electronic_structure.has_box = true;
 
-    // Raycast isosurfaces are shaded with the analytic normals of what the GPU evaluates with its gradient (the
-    // orbitals and densities: gpu_grad_target), where it fits the scratch; the others with the volume's differences
+    // Raycast isosurfaces are shaded with the analytic normals the GPU evaluates along with an orbital, or with a
+    // density where its gradient fits the scratch (gpu_grad_target); the others with the volume's differences
     bool normals = false;
 #if MD_ENABLE_GPU
     normals = es.display == ElectronicStructureDisplay::Isosurface && !es_mesh_mode(state, es) && gpu_evaluation_ready(state) &&
-              gpu_grad_ensure(state, grid);
+              (es_source_is_orbital(es) || gpu_grad_ensure(state, grid));
     if (normals) gl::init_texture_3D(&rep->electronic_structure.normal_tex, grid.dim[0], grid.dim[1], grid.dim[2], GL_RGB10_A2);
     state->gpu_eval_normals = normals ? rep->electronic_structure.normal_tex : 0;
     state->gpu_grad_written = false;
@@ -4374,20 +4384,19 @@ static bool electronic_structure_evaluate(ApplicationState* state, Representatio
 }
 
 // What the representation's source is, evaluated over grid into tex_id (a GL 3D texture of the grid's dims): the
-// volume, or the image of a plane (one layer). On the GPU, written to the scratch gpu_eval_target and read back.
+// volume, or the image of a plane (one layer). On the GPU, written to the scratch gpu_eval_target (an orbital: to its
+// own output) and read back.
 static bool es_evaluate_into(ApplicationState* state, const ElectronicStructureRepresentation& es, uint32_t tex_id, const md_grid_t& grid) {
     switch (es.shown.source) {
     case ElectronicStructureSource::MolecularOrbital: {
-        const md_str_t path = (es.shown.spin == ElectronicStructureSpin::Beta) ? es_path::beta_coefficient : es_path::alpha_coefficient;
         const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)es.shown.orbital_idx);
-        return orbital_evaluate(state, tex_id, grid, path, &slice, MD_GTO_EVAL_MODE_PSI, es_gto_op(es.shown.use_magnitude), DEFAULT_GTO_CUTOFF_VALUE);
+        return orbital_evaluate(state, tex_id, grid, es_orbital_path(es.shown.spin), &slice, es.shown.use_magnitude);
     }
     case ElectronicStructureSource::NaturalTransitionOrbital: {
-        const md_str_t path = (es.shown.nto_component == ElectronicStructureNtoComponent::Particle) ? es_path::nto_particle : es_path::nto_hole;
         // {S,L,A}: the excited state and then the lambda pair within it. Two indices instead of the
         // one an ordinary orbital takes, which is exactly what a slice is for.
         const md_attribute_slice_t slice = md_attribute_slice_2((uint32_t)es.shown.excited_state_idx, (uint32_t)es.shown.nto_lambda_idx);
-        return orbital_evaluate(state, tex_id, grid, path, &slice, MD_GTO_EVAL_MODE_PSI, es_gto_op(es.shown.use_magnitude), DEFAULT_GTO_CUTOFF_VALUE);
+        return orbital_evaluate(state, tex_id, grid, es_nto_path(es.shown.nto_component), &slice, es.shown.use_magnitude);
     }
     case ElectronicStructureSource::TransitionDensity:
     case ElectronicStructureSource::ElectronDensity: {
@@ -4660,7 +4669,7 @@ bool electronic_structure_grid_init(md_grid_t* grid, const md_system_t& sys, con
 // device did the work is not its business, and pushing that choice down here is what lets the two
 // backends share the basis, the atom gather and the map they all agree on.
 //
-// The GPU path writes the device scratch volume and queues a readback into vol_tex; the texture is
+// The GPU path writes the device scratch volume (an orbital its own) and queues a readback into vol_tex; the texture is
 // filled from the frame loop's md_gpu_device_poll rather than before this returns. Call
 // gpu_volume_jobs_drain() where the contents are needed immediately.
 
@@ -4668,7 +4677,7 @@ bool electronic_structure_grid_init(md_grid_t* grid, const md_system_t& sys, con
 // True when the device scratch and this dataset's uploaded basis are both present, which is what
 // every GPU path below needs before it can start.
 static bool gpu_evaluation_ready(const ApplicationState* state) {
-    return state->gpu_stream && state->mold.gpu_basis && state->mold.gpu_atoms && state->gpu_coeff && state->gpu_volume;
+    return state->gpu_stream && state->mold.gpu_basis && state->mold.gpu_atoms && state->gpu_volume;
 }
 #endif
 
@@ -4682,8 +4691,52 @@ static void gpu_evaluation_unavailable(const char* what) {
     }
 }
 
+#if MD_ENABLE_GPU
+// A texture an evaluation writes, of the grid's size, in the stream's memory. Freed as soon as what reads it is on the
+// stream: it, and its memory, go once that has run.
+struct GpuGridTexture {
+    md_gpu_texture_t tex = nullptr;
+    md_gpu_addr_t    mem = 0;
+};
+
+static void gpu_grid_texture_free(ApplicationState* state, GpuGridTexture* t) {
+    if (t->tex) md_gpu_texture_destroy(t->tex);
+    if (t->mem) md_gpu_free(state->gpu_stream, t->mem);
+    *t = {};
+}
+
+static bool gpu_grid_texture_init(GpuGridTexture* t, ApplicationState* state, const md_grid_t& grid, md_gpu_format_t format, const char* label) {
+    const md_gpu_texture_desc_t desc = {
+        .type = MD_GPU_TEX_3D, .format = format, .usage = MD_GPU_TEX_STORAGE,
+        .width = (uint32_t)grid.dim[0], .height = (uint32_t)grid.dim[1], .depth_or_layers = (uint32_t)grid.dim[2], .label = label,
+    };
+    const uint64_t size = md_gpu_texture_placement_size(state->gpu_device, &desc);
+    t->mem = size ? md_gpu_malloc(state->gpu_stream, MD_GPU_MEM_DEVICE, (size_t)size).gpu : 0;
+    t->tex = t->mem ? md_gpu_texture_create_at(state->gpu_stream, &desc, t->mem) : nullptr;
+    if (t->tex) return true;
+    MD_LOG_ERROR("Failed to create the %s (%dx%dx%d): %s", label, grid.dim[0], grid.dim[1], grid.dim[2], md_gpu_last_error());
+    gpu_grid_texture_free(state, t);
+    return false;
+}
+#endif
+
+bool orbital_evaluate_ready(const ApplicationState* state) {
+    MD_ASSERT(state);
+#if MD_ENABLE_GPU
+    if (!gpu_evaluation_ready(state)) return true;
+    for (int i = 0; i < ApplicationState::GPU_VOLUME_JOB_SLOTS; ++i) {
+        if (!gpu_volume_job_busy(state->gpu_volume_jobs[i])) return true;
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
+// Nothing of it is shared with another evaluation but the basis: the coefficients and the positions go with the launch,
+// and the output is its own. So it waits for no density still being issued, nor does one wait for it.
 bool orbital_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_str_t coefficient_path,
-                      const md_attribute_slice_t* slice, md_gto_eval_mode_t mode, md_gto_op_t op, double cutoff) {
+                      const md_attribute_slice_t* slice, bool magnitude) {
     MD_ASSERT(state);
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
@@ -4693,55 +4746,44 @@ bool orbital_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t
     if (!ao_coeffs) {
         return false;
     }
-    return orbital_coefficients_evaluate(state, vol_tex, grid, ao_coeffs, num_ao, mode, op, cutoff);
-}
-
-bool orbital_coefficients_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, const double* ao_coeffs, size_t num_ao,
-                                   md_gto_eval_mode_t mode, md_gto_op_t op, double cutoff) {
-    MD_ASSERT(state);
-    if (!ao_coeffs || num_ao == 0) return false;
 
 #if MD_ENABLE_GPU
     if (gpu_evaluation_ready(state)) {
-        const md_system_t&       sys       = state->mold.sys;
-        const md_system_state_t& sys_state = state->mold.state;
-
         const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
         if (num_cgtos != num_ao) {
             MD_LOG_ERROR("The uploaded basis spans %zu atomic orbitals and the orbital %zu", num_cgtos, num_ao);
             return false;
         }
-        gpu_density_jobs_settle(state);     // the inputs are changed below
-        if (!gpu_atoms_ensure_uploaded(state, sys, sys_state)) {
+        const size_t num_atoms = md_gto_gpu_basis_num_atoms(state->mold.gpu_basis);
+        md_float3_t* xyz = md_temp_alloc_array(temp, md_float3_t, MD_MAX(num_atoms, (size_t)1));
+        if (!xyz || basis_atom_positions_gather(xyz, num_atoms, state->mold.sys, state->mold.state, num_atoms) != num_atoms) {
             return false;
         }
 
-        const double* coeff_ptrs[1] = { ao_coeffs };
-        float* dst = (float*)md_gpu_upload_begin(state->gpu_stream, state->gpu_coeff, md_gto_gpu_coeff_size_mo(1, num_cgtos));
-        if (!dst) {
-            return false;
-        }
-        md_gto_gpu_coeff_pack_mo(dst, coeff_ptrs, nullptr, 1, num_cgtos);
-        md_gpu_upload_end(state->gpu_stream);
-
-        md_gto_gpu_orbital_desc_t desc = {
-            .basis        = state->mold.gpu_basis,
-            .atom_xyz     = state->mold.gpu_atoms,
-            .coeff        = state->gpu_coeff,
-            .out_tex      = gpu_eval_target(state),
-            .out_grad     = gpu_grad_target(state),
-            .grid         = &grid,
+        GpuGridTexture values, normals;
+        const uint32_t normal_tex = state->gpu_eval_normals;
+        bool ok = gpu_grid_texture_init(&values, state, grid, MD_GPU_FORMAT_R32_FLOAT, "Orbital");
+        if (ok && normal_tex) gpu_grid_texture_init(&normals, state, grid, MD_GPU_FORMAT_R32_UINT, "Orbital normals");
+        const md_gto_gpu_orbital_desc_t desc = {
+            .basis         = state->mold.gpu_basis,
+            .atom_xyz      = (const float*)xyz,
+            .atom_xyz_stride = sizeof(md_float3_t),
+            .coeff         = ao_coeffs,
+            .magnitude     = magnitude,
+            .out_tex       = values.tex,
+            .out_normals   = normals.tex,
+            .grid          = &grid,
             .sample_offset = {0.5f, 0.5f, 0.5f},
-            .num_orbitals = 1,
-            .eval_mode    = mode,
-            .op           = op,
         };
-        md_gto_gpu_orbital_launch(state->gpu_stream, &desc);
-        return gpu_volume_readback(state, vol_tex, grid);
+        ok = ok && md_gto_gpu_orbital_launch(state->gpu_stream, &desc) &&
+             gpu_volume_readback(state, vol_tex, grid, values.tex, normals.tex, normals.tex ? normal_tex : 0);
+        gpu_grid_texture_free(state, &normals);
+        gpu_grid_texture_free(state, &values);
+        return ok;
     }
 #endif
 
-    (void)vol_tex; (void)grid; (void)mode; (void)op; (void)cutoff;
+    (void)vol_tex; (void)grid; (void)magnitude;
     gpu_evaluation_unavailable("an orbital");
     return false;
 }
@@ -5022,6 +5064,16 @@ bool gpu_volume_evaluation_available(const ApplicationState* state) {
 #endif
 }
 
+bool density_evaluate_ready(ApplicationState* state, md_str_t density_path, const md_attribute_slice_t* slice) {
+    MD_ASSERT(state);
+#if MD_ENABLE_GPU
+    return orbital_evaluate_ready(state) && !gpu_density_job_pending(state) && density_tiles_prepare(state, density_path, slice);
+#else
+    (void)density_path; (void)slice;
+    return true;
+#endif
+}
+
 bool density_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t& grid, md_str_t density_path,
                       const md_attribute_slice_t* slice, md_gto_op_t op, bool async) {
     MD_ASSERT(state);
@@ -5032,7 +5084,7 @@ bool density_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t
     md_gto_gpu_job_t* job = nullptr;
     if (gpu_evaluation_ready(state)) {
         if (!density_to_gpu_volume(state, grid, density_path, slice, op, async ? &job : nullptr)) return false;
-        return job ? gpu_volume_readback_after(state, vol_tex, grid, job, "Density volume") : gpu_volume_readback(state, vol_tex, grid);
+        return job ? gpu_volume_readback_after(state, vol_tex, grid, job, "Density volume") : gpu_volume_readback(state, vol_tex, grid, gpu_eval_target(state), nullptr, gpu_normals_take(state));
     }
 #endif
     (void)vol_tex; (void)grid; (void)density_path; (void)slice; (void)op; (void)async;
@@ -5127,9 +5179,15 @@ static void es_volume_map_update(ElectronicStructureRepresentation& es) {
     if (es.volume.map_auto) es_volume_map_range(es);
 }
 
-// What the representation's source is, of the frame: what an evaluation of it, on any grid, depends on
+uint64_t atom_positions_hash(const ApplicationState& state) {
+    const md_system_state_t& st = state.mold.state;
+    return st.xyz && st.num_atoms ? md_hash64(st.xyz, sizeof(st.xyz[0]) * st.num_atoms, 0x9a7e1) : 0x9a7e1;
+}
+
+// What the representation's source is, of the frame and of the atoms where they are: what an evaluation of it, on any
+// grid, depends on
 static uint64_t es_source_hash(const ApplicationState* state, const ElectronicStructureRepresentation& es) {
-    uint64_t h = md_hash64(&state->animation.frame, sizeof(state->animation.frame), 0);
+    uint64_t h = md_hash64(&state->animation.frame, sizeof(state->animation.frame), atom_positions_hash(*state));
     h = md_hash64(&es.shown.source,                       sizeof(es.shown.source), h);
     h = md_hash64(&es.shown.use_magnitude,                sizeof(es.shown.use_magnitude), h);
     h = md_hash64(&es.shown.spin,                         sizeof(es.shown.spin), h);
@@ -5145,8 +5203,10 @@ static uint64_t es_source_hash(const ApplicationState* state, const ElectronicSt
 // GPU (ELF and LOL on the CPU, which fills the volume itself)
 static int es_source_ready(ApplicationState* state, const ElectronicStructureRepresentation& es) {
 #if MD_ENABLE_GPU
-    // a density job under way, of any representation: an evaluation now would wait for its counts
-    if (gpu_density_job_pending(state)) return 0;
+    // no slot for its readback (an evaluation now would wait for one); and but for an orbital, a density job under way
+    // of any representation, not yet all issued: an evaluation now would issue all it has left at once and wait for
+    // its counts
+    if (!orbital_evaluate_ready(state) || (!es_source_is_orbital(es) && gpu_density_job_pending(state))) return 0;
     // a density's tiles on the device, made on a worker thread
     md_str_t path = {};
     md_attribute_slice_t slice = {};
@@ -5339,7 +5399,6 @@ bool electronic_structure_representation_update(ApplicationState* state, Represe
 
     bool done = true;
     if (vol_hash != es.vol_hash) {
-        bool ready = true;
 #if MD_ENABLE_GPU
         // The volume's evaluation under way, of what is no longer wanted: dropped where it is not yet all issued
         // (its pieces in flight complete), rather than waited for - for a large system seconds. Not while
@@ -5348,42 +5407,16 @@ bool electronic_structure_representation_update(ApplicationState* state, Represe
         if (es.density_vol.tex_id && state->animation.mode != PlaybackMode::Playing && gpu_volume_job_cancel(state, es.density_vol.tex_id)) {
             es.vol_hash = 0;
         }
-        // What the evaluation needs, which the frame does not wait for: the volume's last evaluation off the GPU
-        // (its readback in flight: a new one now would wait for it, and the volume's texture be remade under
-        // it), and a density's tiles on the device, made on a worker thread. Until then the volume shown stays,
-        // and this is asked again next frame.
-        if (needs_volume) {
-            // (a density job under way of any representation, not yet all issued: an evaluation now would issue
-            // all it has left at once)
-            md_str_t path = {};
-            md_attribute_slice_t slice = {};
-            if ((es.density_vol.tex_id && gpu_volume_job_in_flight_for(state, es.density_vol.tex_id)) || gpu_density_job_pending(state)) {
-                ready = false;
-            } else if (es_volume_density(&path, &slice, es)) {
-                ready = density_tiles_prepare(state, path, slice.num_idx ? &slice : nullptr);
-            }
-        }
 #endif
-        // a natural transition orbital whose state is being read on a worker thread
-        if (ready && needs_volume && es.shown.source == ElectronicStructureSource::NaturalTransitionOrbital) {
-            ready = es_nto_ready(state, (size_t)es.shown.excited_state_idx);
-        }
+        // What the evaluation needs, which the frame does not wait for: the volume's last evaluation off the GPU (its
+        // readback in flight: a new one now would drop it, and the volume's texture be remade under it), and what the
+        // source is evaluated from (es_source_ready). Until then the volume shown stays, and this is asked again next
+        // frame.
+        const int src = !needs_volume ? 1 : gpu_volume_job_in_flight(state, es.density_vol.tex_id) ? 0 : es_source_ready(state, es);
         // The fields of the system as a whole, and ELF and LOL without their kernel: as a surface field, all of the
-        // grid, put in the volume once it is there. ELF and LOL on the GPU once what their kernel reads is made (by a
-        // pool task). Until then the volume shown stays (a failure is taken as done, not tried again every frame).
-        bool as_field = needs_volume && electronic_structure_source_is_surface_field(es.shown.source);
-        if (ready && needs_volume && electronic_structure_is_localization(es)) {
-#if MD_ENABLE_GPU
-            const int k = localization_gpu_prepare(state);
-            if (k == 0) ready = false;
-            as_field = k < 0;
-#else
-            as_field = true;
-#endif
-        }
-        if (ready && as_field) {
-            ready = es_source_volume_poll(state, rep, es) != 0;
-        }
+        // grid, put in the volume once it is there (a failure is taken as done, not tried again every frame)
+        const bool as_field = src < 0;
+        const bool ready = as_field ? es_source_volume_poll(state, rep, es) != 0 : src > 0;
         if (ready) {
             es.vol_hash = vol_hash;
             if (needs_volume && !as_field) {
