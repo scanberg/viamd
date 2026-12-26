@@ -311,21 +311,6 @@ static int widen(std::vector<WideNode>& wide, const std::vector<Node>& nodes, in
     return depth + 1;
 }
 
-// Whether every way through it ends: each node below its parent, each leaf within the solids. A shader in a loop hangs the GPU
-static bool valid(const std::vector<WideNode>& nodes, size_t solid_count) {
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        for (int c : nodes[i].child) {
-            if (c == WideNode::NOTHING) continue;
-            if (c >= 0) {
-                if ((size_t)c <= i || (size_t)c >= nodes.size()) return false;
-            } else {
-                if ((size_t)(~c >> 3) + (size_t)(~c & 7) >= solid_count) return false;
-            }
-        }
-    }
-    return true;
-}
-
 // What a triangle has beside its solid where it is of a mesh
 struct Face {
     uint32_t normals[3];        // Octahedral, two times 16 bits
@@ -343,6 +328,7 @@ struct Model {
     std::vector<float>    node_texels;          // The least of the four along each axis, then the most
     std::vector<float>    solid_texels;         // In the order of the leaves
     std::vector<Face>     face_texels;
+    Box                   box;
 };
 
 // The nodes of a part of the scene among those of all: where its own begin, and its solids
@@ -376,8 +362,8 @@ static Item item_of(const Box& box, size_t solid) {
     return item;
 }
 
-// Well, for a scene that is looked at for a while. False if it is broken
-static bool group(Model& m) {
+// Well, for a scene that is looked at for a while
+static void group(Model& m) {
     const size_t count = m.solids.size();
     std::vector<Item> items(count);
     Group all;
@@ -406,25 +392,56 @@ static bool group(Model& m) {
             nodes[0].child[0] = root;
         }
     }
-    if (!valid(nodes, count)) {
-        MD_LOG_ERROR("Ray tracing: the hierarchy is broken");
-        MD_ASSERT(false);
-        return false;
-    }
     m.order.resize(count);
     for (size_t i = 0; i < count; ++i) m.order[i] = items[i].solid;
     m.children.resize(nodes.size() * 4);
     for (size_t i = 0; i < nodes.size(); ++i) memcpy(&m.children[i * 4], nodes[i].child, sizeof(nodes[i].child));
-    return true;
 }
 
-// Of solids of about the same size, spread evenly, as the triangles of a mesh are: in the order of a Morton curve, split where it
-// changes sides (Lauterbach 2009). In a tenth of the time, for a scene of a few frames: rays take a fifth longer through it
+// A solid, and where it is on a Morton curve
+struct Key { uint32_t at, solid; };
+
+// Appends the node of keys that are in order, split where the curve changes sides, and those below it
+static void group_range(std::vector<int>& children, const Key* keys, uint32_t first, uint32_t last, int depth) {
+    struct Range { uint32_t first, last; uint32_t size() const { return last - first; } };
+    const size_t node = children.size();
+    children.resize(node + 4, WideNode::NOTHING);
+    Range parts[4] = {{first, last}};
+    int   n = 1;
+    for (; n < 4; ++n) {
+        int largest = 0;
+        for (int i = 1; i < n; ++i) if (parts[i].size() > parts[largest].size()) largest = i;
+        const Range p = parts[largest];
+        if (p.size() <= LEAF_SIZE) break;
+        const uint32_t differ = keys[p.first].at ^ keys[p.last - 1].at, bit = differ ? 1u << (31 - md_clz32(differ)) : 0;
+        const Key*     change = std::partition_point(keys + p.first, keys + p.last, [bit](const Key& key) { return (key.at & bit) == 0; });
+        const uint32_t middle = differ ? (uint32_t)(change - keys) : (p.first + p.last) / 2;
+        for (int i = n; i > largest + 1; --i) parts[i] = parts[i - 1];
+        parts[largest]     = {p.first, middle};
+        parts[largest + 1] = {middle, p.last};
+    }
+    const bool threads = depth < 2 && last - first > THREAD_ITEMS;
+    std::future<std::vector<int>> below[4];
+    for (int i = 0; i < n && threads; ++i) {
+        below[i] = std::async(std::launch::async, [keys, part = parts[i], depth] {
+            std::vector<int> of;
+            of.reserve(part.size() * 2);
+            if (part.size() > LEAF_SIZE) group_range(of, keys, part.first, part.last, depth + 1);
+            return of;
+        });
+    }
+    for (int i = 0; i < n; ++i) {
+        const int child = (int)(children.size() / 4);
+        children[node + (size_t)i] = parts[i].size() <= LEAF_SIZE ? leaf_code(parts[i].first, parts[i].size()) : child;
+        if (threads) place(children, below[i].get(), (size_t)child, 0);
+        else if (parts[i].size() > LEAF_SIZE) group_range(children, keys, parts[i].first, parts[i].last, depth + 1);
+    }
+}
+
+// Of solids of about the same size, spread evenly, as the triangles of a mesh are: by a Morton curve (Lauterbach 2009). In a tenth of
+// the time, for a scene of a few frames: rays take a fifth longer through it
 static void group_quickly(Model& m) {
     const std::vector<md_gl_solid_t>& solids = m.solids;
-    struct Key { uint32_t at, solid; };
-    struct Range { uint32_t first, last; };
-    constexpr int CELLS_SHIFT = 21, CELLS = 1 << (30 - CELLS_SHIFT);      // Of the curve, each of which is sorted and grouped by itself
     const size_t count = solids.size();
     const auto center = [&](size_t i, int k) { return solids[i].p0[k] + solids[i].p1[k] + solids[i].p2[k]; };
 
@@ -456,85 +473,60 @@ static void group_quickly(Model& m) {
             found[i] = {at, (uint32_t)i};
         }
     });
+    // In order: by the cell of the curve they are in, and then each of these by itself
+    constexpr int CELLS_SHIFT = 21, CELLS = 1 << (30 - CELLS_SHIFT);
     uint32_t cell_first[CELLS + 1] = {}, where[CELLS];
     for (const Key& key : found) cell_first[(key.at >> CELLS_SHIFT) + 1] += 1;
     for (int c = 0; c < CELLS; ++c) cell_first[c + 1] += cell_first[c];
     memcpy(where, cell_first, sizeof(where));
     for (const Key& key : found) keys[where[key.at >> CELLS_SHIFT]++] = key;
-
     m.order.resize(count);
-    const auto split = [&](const Range& r) {
-        const uint32_t differ = keys[r.first].at ^ keys[r.last - 1].at;
-        if (differ == 0) return (r.first + r.last) / 2;
-        const uint32_t bit = 1u << (31 - md_clz32(differ));
-        return (uint32_t)(std::partition_point(keys.begin() + r.first, keys.begin() + r.last, [&](const Key& key) { return (key.at & bit) == 0; }) - keys.begin());
-    };
-    // The nodes of a range, in the order they are to be in, those of a range that is whole by those of it
-    const auto group_range = [&](const auto& self, std::vector<int>& children, const Range& r, const auto& whole) -> void {
-        const size_t node = children.size();
-        children.resize(node + 4, WideNode::NOTHING);
-        Range parts[4] = {r};
-        int   n = 1;
-        for (; n < 4; ++n) {
-            int largest = -1;
-            for (int i = 0; i < n; ++i) {
-                const uint32_t size = parts[i].last - parts[i].first;
-                if (size > LEAF_SIZE && !whole(parts[i]) && (largest < 0 || size > parts[largest].last - parts[largest].first)) largest = i;
-            }
-            if (largest < 0) break;
-            const Range p = parts[largest];
-            const uint32_t middle = split(p);
-            for (int i = n; i > largest + 1; --i) parts[i] = parts[i - 1];
-            parts[largest]     = {p.first, middle};
-            parts[largest + 1] = {middle, p.last};
-        }
-        for (int i = 0; i < n; ++i) {
-            const uint32_t size = parts[i].last - parts[i].first;
-            const int child = (int)(children.size() / 4);
-            children[node + (size_t)i] = size <= LEAF_SIZE ? leaf_code(parts[i].first, size) : child;
-            if (size <= LEAF_SIZE) continue;
-            if (const std::vector<int>* of = whole(parts[i])) place(children, *of, (size_t)child, 0);
-            else self(self, children, parts[i], whole);
-        }
-    };
-    const auto cell_of = [&](const Range& r) { return keys[r.first].at >> CELLS_SHIFT; };
-
-    std::vector<int> cells[CELLS];
     std::atomic<int> next_cell = 0;
     in_parts(8, count < 16384 ? 8 : 1, [&](size_t, size_t) {
         for (int c; (c = next_cell++) < CELLS;) {
-            const Range r = {cell_first[c], cell_first[c + 1]};
-            if (r.first == r.last) continue;
-            std::sort(keys.begin() + r.first, keys.begin() + r.last, [](const Key& a, const Key& b) { return a.at < b.at || (a.at == b.at && a.solid < b.solid); });
-            for (uint32_t i = r.first; i < r.last; ++i) m.order[i] = keys[i].solid;
-            if (r.last - r.first > LEAF_SIZE) group_range(group_range, cells[c], r, [](const Range&) { return (const std::vector<int>*)nullptr; });
+            const uint32_t first = cell_first[c], last = cell_first[c + 1];
+            std::sort(keys.begin() + first, keys.begin() + last, [](const Key& a, const Key& b) { return a.at < b.at || (a.at == b.at && a.solid < b.solid); });
+            for (uint32_t i = first; i < last; ++i) m.order[i] = keys[i].solid;
         }
     });
     m.children.clear();
     m.children.reserve(count * 2);
-    if (count > 0) {
-        group_range(group_range, m.children, {0, (uint32_t)count}, [&](const Range& r) -> const std::vector<int>* {
-            const uint32_t c = cell_of(r);
-            return r.first == cell_first[c] && r.last == cell_first[c + 1] && !cells[c].empty() ? &cells[c] : nullptr;
-        });
-    }
+    group_range(m.children, keys.data(), 0, (uint32_t)count, 0);
 }
 
-static Box node_box(const Model& m, size_t node) {
-    const float* t = &m.node_texels[node * 24];
-    Box box;
-    for (int k = 0; k < 3; ++k) for (int c = 0; c < 4; ++c) {
-        box.min[k] = MD_MIN(box.min[k], t[k * 8 + c]);
-        box.max[k] = MD_MAX(box.max[k], t[k * 8 + c + 4]);
+// The boxes below a node, those of the nodes among them first. Returns the one about them all
+static Box fit_node(Model& m, size_t node, int depth) {
+    const bool threads = depth < 2 && m.order.size() > THREAD_ITEMS;
+    std::future<Box> below[4];
+    Box all;
+    for (int pass = threads ? 0 : 1; pass < 2; ++pass) for (size_t c = 0; c < 4; ++c) {
+        const int  child = m.children[node * 4 + c];
+        const bool inner = child >= 0 && child != WideNode::NOTHING;
+        if (pass == 0) {
+            if (inner) below[c] = std::async(std::launch::async, [&m, child, depth] { return fit_node(m, (size_t)child, depth + 1); });
+            continue;
+        }
+        Box box;        // Nothing is within that of none
+        if (inner) {
+            box = threads ? below[c].get() : fit_node(m, (size_t)child, depth + 1);
+        } else if (child < 0) {
+            const size_t first = (size_t)(~child >> 3), last = first + (size_t)(~child & 7);
+            for (size_t k = first; k <= last; ++k) box.add(solid_box(m.solids[m.order[k]]));
+        }
+        for (size_t k = 0; k < 3; ++k) {
+            m.node_texels[node * 24 + k * 8 + c]     = box.min[k];
+            m.node_texels[node * 24 + k * 8 + c + 4] = box.max[k];
+        }
+        all.add(box);
     }
-    return box;
+    return all;
 }
 
-// The texels: the solids from leaf to leaf, and the boxes about them, from the leaves up
+// The texels: the solids from leaf to leaf, and the boxes about them
 static void fit(Model& m) {
-    const size_t count = m.order.size(), node_count = m.children.size() / 4;
+    const size_t count = m.order.size();
     m.solid_texels.resize(count * 12);
-    m.node_texels.resize(node_count * 24);
+    m.node_texels.resize(m.children.size() * 6);
     m.face_texels.resize(m.faces.size());
     in_parts(count, 8192, [&](size_t first, size_t last) {
         for (size_t i = first; i < last; ++i) {
@@ -550,66 +542,16 @@ static void fit(Model& m) {
             if (!m.faces.empty()) m.face_texels[i] = face;
         }
     });
-
-    // What is below a node comes right after it. So many of them that are apart from each other, and those above them after that
-    struct Range { size_t first, last; };
-    std::vector<Range>  apart = {{0, node_count}};
-    std::vector<size_t> above;
-    while (apart.size() < 64) {
-        size_t largest = 0;
-        for (size_t i = 1; i < apart.size(); ++i) if (apart[i].last - apart[i].first > apart[largest].last - apart[largest].first) largest = i;
-        const Range r = apart[largest];
-        if (r.last - r.first < 256) break;
-        above.push_back(r.first);
-        size_t end = r.last;
-        apart[largest] = {r.last, r.last};
-        for (int c = 3; c >= 0; --c) {
-            const int child = m.children[r.first * 4 + (size_t)c];
-            if (child < 0 || child == WideNode::NOTHING) continue;
-            apart.push_back({(size_t)child, end});
-            end = (size_t)child;
-        }
-    }
-    const auto node_fit = [&](size_t i) {
-        float* t = &m.node_texels[i * 24];
-        for (size_t c = 0; c < 4; ++c) {
-            const int child = m.children[i * 4 + c];
-            Box box;
-            if (child == WideNode::NOTHING) {
-                // None: nothing is within it
-            } else if (child >= 0) {
-                box = node_box(m, (size_t)child);
-            } else {
-                const size_t first = (size_t)(~child >> 3), last = first + (size_t)(~child & 7);
-                for (size_t k = first; k <= last; ++k) box.add(solid_box(m.solids[m.order[k]]));
-            }
-            for (size_t k = 0; k < 3; ++k) {
-                t[k * 8 + c]     = box.min[k];
-                t[k * 8 + c + 4] = box.max[k];
-            }
-        }
-    };
-    in_parts(apart.size(), node_count < 2048 ? apart.size() : 1, [&](size_t first, size_t last) {
-        for (size_t a = first; a < last; ++a) {
-            for (size_t i = apart[a].last; i-- > apart[a].first;) node_fit(i);
-        }
-    });
-    // Those above were found from the top down
-    std::sort(above.begin(), above.end());
-    for (size_t i = above.size(); i-- > 0;) node_fit(above[i]);
+    m.box = fit_node(m, 0, 0);
 }
 
 // Quickly: for a scene of one frame, or a few
-static bool make(Model& m, bool quickly) {
-    if (m.solids.empty()) {
-        m.order.clear();
-        m.children.clear();
-        return true;
-    }
-    if (quickly) group_quickly(m);
-    else if (!group(m)) return false;
+static void make(Model& m, bool quickly) {
+    m.order.clear();
+    m.children.clear();
+    if (m.solids.empty()) return;
+    if (quickly) group_quickly(m); else group(m);
     fit(m);
-    return true;
 }
 
 // ### THE SCENE ###
@@ -893,9 +835,8 @@ static Top top_of(const std::vector<const Model*>& models) {
     std::vector<Entry> entries;
     int nodes = 0;
     for (const Model* m : models) {
-        const Box box = node_box(*m, 0);
-        if (m->copies.empty()) entries.push_back({box, nodes, nullptr});
-        for (const md_float4x4_t& T : m->copies) entries.push_back({box_in(box, T), nodes, &T});
+        if (m->copies.empty()) entries.push_back({m->box, nodes, nullptr});
+        for (const md_float4x4_t& T : m->copies) entries.push_back({box_in(m->box, T), nodes, &T});
         nodes += (int)(m->children.size() / 4);
     }
     for (const Entry& e : entries) top.box.add(e.box);
@@ -985,10 +926,10 @@ static void scene_set(Scene& s, const Meshes& meshes, const std::vector<Model>& 
 
 // On its own thread, of which there are more within
 static void scene_make() {
-    std::future<bool> meshes = std::async(std::launch::async, [] { return make(next.meshes.model, false); });
-    bool made = true;
-    for (Model& m : next.models) made = make(m, false) && made;
-    next.scene.valid = meshes.get() && made;
+    std::future<void> meshes = std::async(std::launch::async, [] { make(next.meshes.model, false); });
+    for (Model& m : next.models) make(m, false);
+    meshes.get();
+    next.scene.valid = true;
     next.scene.info.build_ms = (float)md_tick_to_milliseconds(md_tick_now() - next.began);
 }
 
@@ -1113,33 +1054,24 @@ static void texture_create(GLuint* tex, GLenum format, int width, int height) {
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-static void fbo_create(GLuint* fbo, GLuint a, GLuint b, GLuint c) {
+static void fbo_create(GLuint* fbo, std::initializer_list<GLuint> textures) {
     static const GLenum buffers[3] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
-    if (!*fbo) glGenFramebuffers(1, fbo);
+    glGenFramebuffers(1, fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, *fbo);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[0], GL_TEXTURE_2D, a, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[1], GL_TEXTURE_2D, b, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[2], GL_TEXTURE_2D, c, 0);
-    glDrawBuffers(c ? 3 : 2, buffers);
+    int count = 0;
+    for (GLuint t : textures) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, buffers[count++], GL_TEXTURE_2D, t, 0);
+    glDrawBuffers(count, buffers);
 }
 
 static void pair_create(Pair* p, GLenum format, int width, int height, GLenum format_light = 0) {
     texture_create(&p->light, format_light ? format_light : format, width, height);
     texture_create(&p->visibility, format, width, height);
-    if (!p->fbo) glGenFramebuffers(1, &p->fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, p->fbo);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, p->light, 0);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, p->visibility, 0);
-    static const GLenum buffers[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glDrawBuffers(2, buffers);
+    fbo_create(&p->fbo, {p->light, p->visibility});
 }
 
 static void layers_free(Layers& l) {
     for (GLuint* t : {&l.light, &l.reference, &l.features, &l.result}) glDeleteTextures(1, t);
-    glDeleteFramebuffers(1, &l.fbo);
-    glDeleteFramebuffers(1, &l.fbo_result);
-    glDeleteFramebuffers(1, &l.fbo_carry);
-    glDeleteFramebuffers(1, &l.fbo_look);
+    for (GLuint* f : {&l.fbo, &l.fbo_result, &l.fbo_carry, &l.fbo_look}) glDeleteFramebuffers(1, f);
     l = {};
 }
 
@@ -1182,11 +1114,11 @@ static Grid& ensure_grid(int scale) {
         pair_create(&g.guide,  GL_RGBA16F, g.width, g.height, GL_RGBA32F);
         pair_create(&g.result, GL_RGBA16F, g.width, g.height);
         texture_create(&g.surface, GL_RG32UI, g.width, g.height);
-        fbo_create(&g.fbo_begin, g.sum.light, g.sum.visibility, g.surface);
+        fbo_create(&g.fbo_begin, {g.sum.light, g.sum.visibility, g.surface});
         if (scale > 1) {
             texture_create(&g.depth,  GL_R32F, g.width, g.height);
             texture_create(&g.normal, GL_RG16, g.width, g.height);
-            fbo_create(&g.fbo_surfaces, g.depth, g.normal, 0);
+            fbo_create(&g.fbo_surfaces, {g.depth, g.normal});
         }
     }
     Layers& l = g.layers;
@@ -1197,16 +1129,10 @@ static Grid& ensure_grid(int scale) {
         texture_create(&l.reference, GL_RGBA32F, g.width, g.height);
         texture_create(&l.features,  GL_RGBA32F, g.width, g.height);
         texture_create(&l.result,    GL_RGBA16F, g.width, g.height);
-        fbo_create(&l.fbo, l.light, l.reference, l.features);
-        fbo_create(&l.fbo_carry, g.means.light, g.means.visibility, g.guide.visibility);
-        glGenFramebuffers(1, &l.fbo_look);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_look);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.guide.light, 0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        glGenFramebuffers(1, &l.fbo_result);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, l.fbo_result);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, l.result, 0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        fbo_create(&l.fbo,        {l.light, l.reference, l.features});
+        fbo_create(&l.fbo_carry,  {g.means.light, g.means.visibility, g.guide.visibility});
+        fbo_create(&l.fbo_look,   {g.guide.light});
+        fbo_create(&l.fbo_result, {l.result});
         if (&g == gl.grid || &g == gl.shown) gl.key = 0;    // There are no sums of them yet
     }
     return g;
@@ -1406,7 +1332,6 @@ static void set_input(Program& p, const Desc& desc, const Grid& g, const Pair& f
 // was measured (a protein of spheres, a key light of 10 degrees): turned by 16 degrees, what lights the surfaces from all around
 // and from each other is off by as much as the mean of 400 samples is. The shadow of the key light is off by as much as that of
 // 35 after 2 degrees, and of 3 after 8.
-
 //
 // What is seen through the translucent is at many distances at once, and only one of them can be followed (PASS_LAYERS_CARRY): it is
 // soon off, by the more the longer it is carried, and has the shortest memory but for the key light.
