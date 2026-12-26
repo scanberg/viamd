@@ -2217,7 +2217,7 @@ static void draw_main_menu(ApplicationState* data) {
                         machine_dirty = true;
                     }
                 }
-                prop::row("samples", "Per pixel, after which the light is done and the image is kept.\nWith depth of field an eighth of them do, as the views it is made of add their own.");
+                prop::row("samples", "Per pixel, after which the light is done and the image is kept.\nWith depth of field a few of them do, as the views it is made of add their own.");
                 machine_dirty |= ImGui::SliderInt("##samples", &rt.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX, "%d", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
                 prop::row("frame time", "What a frame may take while the light converges: longer frames converge sooner.\nHalf of it while the view moves.");
                 machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
@@ -7493,6 +7493,7 @@ static void draw_script_visualization(ApplicationState* state, const script::Dra
 
 constexpr int   LENS_VIEWS = 128;
 constexpr int   LENS_STILL_FRAMES = 6;      // before it begins
+constexpr int   LENS_LIGHT_SAMPLES_MIN = 8; // and samples of the traced light. With 4 the mean gets worse
 constexpr float LENS_BLUR  = 0.16f;         // About the distance between as many points of a unit disk
 
 // Depth of field as of a camera is of a view that stands still. Else, and until there are enough views, it is that of post-processing
@@ -7746,7 +7747,7 @@ static void ray_tracing_followed() {
 // mean with far fewer before
 static int ray_tracing_samples(const ApplicationState* state) {
     const int samples = state->visuals.ray_tracing.samples;
-    return lens_wanted(state) ? MD_MIN(samples, MD_MAX(samples / 8, RAY_TRACING_SAMPLES_MIN)) : samples;
+    return lens_wanted(state) ? MD_MIN(samples, MD_MAX(samples / 64, LENS_LIGHT_SAMPLES_MIN)) : samples;
 }
 
 // The light of the surfaces in the G-buffer, traced (gfx/raytrace.h), once nothing moves: nothing until then. From there on it
@@ -7981,8 +7982,9 @@ static void render_lens(ApplicationState* state) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->image.fbo);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
     glViewport(0, 0, state->image.width, state->image.height);
-    // While there are few it is seen as so many images. Later if there is a mean already, to one that is most likely the same
-    const float from = lens.renews ? 0.5f * LENS_VIEWS : 8.0f, to = lens.renews ? 1.0f * LENS_VIEWS : 48.0f;
+    // Soon, although few are seen as so many images: from about 6 on the mean is closer to what it comes to than post-processing is.
+    // Later if there is a mean already, to one that is most likely the same
+    const float from = lens.renews ? 0.5f * LENS_VIEWS : 0.0f, to = lens.renews ? 1.0f * LENS_VIEWS : 8.0f;
     const float t = MD_CLAMP(((float)lens.count - from) / (to - from), 0.0f, 1.0f);
     lens_mean::draw(t * t * (3.0f - 2.0f * t));
 }
@@ -8051,9 +8053,10 @@ static void render(ApplicationState* state) {
     }
     // Once it stands still, from many points of the lens. That settles all else too, but for the ray traced light, which these go by
     const bool by_lens = lens_wanted(state);
-    lens.still = by_lens && !changed && lazy.traced ? lens.still + 1 : 0;
-    const bool lens_view = lens.still > LENS_STILL_FRAMES && (!lens_settled(state) || !state->settings.lazy_rendering);
-    if (lens.still > LENS_STILL_FRAMES) lazy.settle_frames = 0;
+    lens.still = by_lens && !changed ? lens.still + 1 : 0;
+    const bool lens_ready = lens.still > LENS_STILL_FRAMES && lazy.traced;
+    const bool lens_view = lens_ready && (!lens_settled(state) || !state->settings.lazy_rendering);
+    if (lens_ready) lazy.settle_frames = 0;
     if (!by_lens) {
         lens_free();
     }
