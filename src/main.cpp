@@ -2155,8 +2155,12 @@ static void draw_main_menu(ApplicationState* data) {
                         data->visuals.ssao.mode = (md_gl_ao_mode_t)mode;
                         machine_dirty = true;
                     }
-                    prop::row("occlusion strength", "How much the ambient occlusion darkens. The shadows have no such setting: they are as dark as the light is strong.");
+                    const bool traced = data->visuals.ray_tracing.enabled;
+                    prop::row("occlusion strength", traced ? "Not used by Ray Tracing, which finds how much light is occluded and how much is passed on together"
+                                                           : "How much the ambient occlusion darkens. The shadows have no such setting: they are as dark as the light is strong.");
+                    ImGui::BeginDisabled(traced);
                     machine_dirty |= ImGui::SliderFloat("##ssao_intensity", &data->visuals.ssao.intensity, 0.0f, 8.f, "%.2f");
+                    ImGui::EndDisabled();
                 }
 
                 if (shadows_on || ao_on) {
@@ -7495,7 +7499,8 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     s.occlusion.shadow.softness = v.shadows.softness;
     s.occlusion.ao.enabled      = v.ssao.enabled;
     s.occlusion.ao.mode         = v.ssao.mode;
-    s.occlusion.ao.intensity    = v.ssao.intensity;
+    // Traced light starts from this and has no strength: what is occluded and what is passed on are in balance as they are found
+    s.occlusion.ao.intensity    = v.ray_tracing.enabled ? decltype(v.ssao){}.intensity : v.ssao.intensity;
 
     s.dof.enabled     = v.dof.enabled;
     s.dof.focus_depth = v.dof.focus_depth;
@@ -7731,7 +7736,6 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         .shading = visuals_shading(*state),
         .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
         .shadows = state->visuals.shadows.enabled,
-        .occlusion_power = state->visuals.ssao.intensity * 0.2f,     // as ambient occlusion of the screen has it
         .scene_key = scene,
         .bounces = settings.bounces,
         .bounce_light = settings.bounce_light,

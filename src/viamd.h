@@ -1828,7 +1828,7 @@ struct ApplicationState {
 
         struct { 
             bool enabled = true;
-            float intensity = 5.0f;
+            float intensity = 5.0f;     // this one: as occluded as it is
             md_gl_ao_mode_t mode = MD_GL_AO_PERFORMANCE;
         } ssao;
 

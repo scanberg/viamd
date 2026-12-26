@@ -1423,8 +1423,6 @@ static void resolve(const Desc& desc) {
     auto set_resolve = [&](const Program& p, bool on) {
         p.set("u_output", on ? 1 : 0);
         p.set("u_expected", SCREEN_SPACE_ERROR * SCREEN_SPACE_ERROR);
-        p.set("u_strength", desc.occlusion_power);
-        p.set("u_open", md_gl_lighting(desc.shading.mode).sky_radiance.y * MD_MAX(desc.shading.environment, 0.0f));
         p.set("u_shadows", desc.shadows ? 1.0f : 0.0f);
     };
 
@@ -1689,8 +1687,7 @@ Light trace(const Desc& desc) {
     // Only between the parts are the sums of as many samples everywhere, but for what was carried over. The result stays until there
     // are a fifth more samples than it is of, or all of them: filtering takes as long as a few samples, and what so few add to many
     // is not seen
-    const float how[2] = {desc.shadows ? 1.0f : 0.0f, desc.occlusion_power};
-    const uint64_t of = md_hash64(how, sizeof(how), key);
+    const uint64_t of = md_hash64(&desc.shadows, sizeof(desc.shadows), key);
     const auto all = [&]() { return gl.samples >= desc.samples_max && !desc.moving; };
     const auto due = [&]() {
         return gl.part == 0 && (of != gl.resolved || (gl.samples > gl.resolved_samples && (all() || gl.samples * 5 >= gl.resolved_samples * 6)));

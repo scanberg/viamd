@@ -133,8 +133,6 @@ float last_view(sampler2D light_of, sampler2D seen_of, vec2 at, vec3 P, vec3 N, 
 
 #if PASS == PASS_FIT
 uniform float u_expected;       // The variance screen space has: how far off it is, squared
-uniform float u_strength;       // The power of the ambient occlusion: of the light too, but
-uniform float u_open;           // to no more than this, of a surface where nothing is occluded, by a power below 1
 uniform float u_shadows;        // 0: the key light is left as it is
 uniform int   u_output;         // What is written: 0, for a guide, the luminance of the light, the visibilities and the depth along
                                 // the view axis, then the variances of the three; 1, how much of it to use
@@ -146,10 +144,8 @@ void write(vec4 light, vec4 seen, float z) {
         light = values;
     } else {
         vec3  share = light.w < 0.0 ? vec3(0.0) : u_expected / (u_expected + vec3(light.w, seen.zw));
-        float ao    = clamp(seen.x, 1.0e-3, 1.0);
-        float most  = max(u_open / max(luminance(light.rgb), 1.0e-6), 1.0);
-        light = vec4(light.rgb * min(pow(ao, u_strength - 1.0), most), share.x);
-        seen  = vec4(pow(ao, u_strength), seen.y, share.y, share.z * u_shadows);
+        light = vec4(light.rgb, share.x);
+        seen  = vec4(seen.xy, share.y, share.z * u_shadows);
     }
     out_light = light;
     out_visibility = seen;

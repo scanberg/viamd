@@ -111,7 +111,6 @@ struct Desc {
     md_gl_shading_t        shading = {};
     float light_radius = 0.0f;      // The angular radius of the key light, radians
     bool  shadows = true;           // Those of the key light at the surfaces seen, else they are lit as if there were none
-    float occlusion_power = 1.0f;   // Of the ambient occlusion, 1: as it is
     uint64_t scene_key = 0;         // Of the scene: another starts it over, as does another view or light
     int   bounces = 0;
     float bounce_light = 1.0f;      // As Settings
