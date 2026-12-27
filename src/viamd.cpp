@@ -4868,39 +4868,6 @@ static bool density_tiles_prepare(ApplicationState* state, md_str_t density_path
     if (!gpu_evaluation_ready(state) || !state->gpu_device) return true;
     return density_gpu_tiles_prepare(state, density_path, slice) != 0;
 }
-
-// out_job: the evaluation as a job (density_gpu_launch), when it is one; nullptr: launched
-static bool density_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
-                                  const md_attribute_slice_t* slice, md_gto_op_t op, md_gto_gpu_job_t** out_job) {
-    MD_ASSERT(state);
-    if (out_job) *out_job = nullptr;
-    if (!gpu_evaluation_ready(state)) {
-        return false;
-    }
-    gpu_density_jobs_settle(state);     // the inputs are changed below
-
-    const md_system_t& sys = state->mold.sys;
-    if (!gpu_atoms_ensure_uploaded(state, sys, state->mold.state)) {
-        return false;
-    }
-
-    // Through the density's tiles on the device (density_gpu_tiles_ensure), the one copy of it there: no matrix on the
-    // host, and only the AO pairs the evaluation reads. Kept until the next evaluation has been issued (gpu_tiles_take
-    // settles the jobs before it lets go of them)
-    const std::shared_ptr<const DensityGpuTiles> t = density_gpu_tiles_ensure(state, density_path, slice);
-    if (!t) {
-        MD_LOG_ERROR("No density to evaluate at '" MD_STR_FMT "': it is made of factors (orbitals, or an excited state's) the system does not have",
-                     MD_STR_ARG(density_path));
-        return false;
-    }
-    const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
-    if (num_cgtos != t->src->dm.num_ao) {
-        MD_LOG_ERROR("The uploaded basis spans %zu atomic orbitals and the density's tiles %u", num_cgtos, t->src->dm.num_ao);
-        return false;
-    }
-    density_gpu_launch(state, grid, op, t->dm, out_job);
-    return true;
-}
 #endif
 
 bool gpu_volume_evaluation_available(const ApplicationState* state) {
@@ -4927,11 +4894,26 @@ bool density_evaluate(ApplicationState* state, uint32_t vol_tex, const md_grid_t
     MD_ASSERT(state);
 
 #if MD_ENABLE_GPU
-    // Evaluate, then read back. The split exists because a consumer that runs another kernel over
-    // the result - the critical point extraction does - wants the first half and not the second.
-    md_gto_gpu_job_t* job = nullptr;
     if (gpu_evaluation_ready(state)) {
-        if (!density_to_gpu_volume(state, grid, density_path, slice, op, async ? &job : nullptr)) return false;
+        gpu_density_jobs_settle(state);     // the inputs are changed below
+        if (!gpu_atoms_ensure_uploaded(state, state->mold.sys, state->mold.state)) return false;
+
+        // Through the density's tiles on the device (density_gpu_tiles_ensure), the one copy of it there: no matrix on the
+        // host, and only the AO pairs the evaluation reads. Kept until the next evaluation has been issued (gpu_tiles_take
+        // settles the jobs before it lets go of them)
+        const std::shared_ptr<const DensityGpuTiles> t = density_gpu_tiles_ensure(state, density_path, slice);
+        if (!t) {
+            MD_LOG_ERROR("No density to evaluate at '" MD_STR_FMT "': it is made of factors (orbitals, or an excited state's) the system does not have",
+                         MD_STR_ARG(density_path));
+            return false;
+        }
+        const size_t num_cgtos = md_gto_gpu_basis_num_cgtos(state->mold.gpu_basis);
+        if (num_cgtos != t->src->dm.num_ao) {
+            MD_LOG_ERROR("The uploaded basis spans %zu atomic orbitals and the density's tiles %u", num_cgtos, t->src->dm.num_ao);
+            return false;
+        }
+        md_gto_gpu_job_t* job = nullptr;
+        density_gpu_launch(state, grid, op, t->dm, async ? &job : nullptr);
         return job ? gpu_volume_readback_after(state, vol_tex, grid, job, "Density volume") : gpu_volume_readback(state, vol_tex, grid, gpu_eval_target(state));
     }
 #endif

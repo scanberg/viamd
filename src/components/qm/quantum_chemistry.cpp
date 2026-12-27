@@ -167,7 +167,7 @@ static void critical_point_swatch(int type) {
 // --- Export of the critical points (QuantumChemistry::critical_points_export)
 //
 // Every number is written at the precision it was computed in, so that it reads back to the same bits: the points come
-// in double (md_topo_extremum_graph_t::vertices_f64: positions, density and the Hessian there), written with 17
+// in double (md_topo_vert_t: positions, density and the Hessian there), written with 17
 // significant digits. Lengths in bohr, the units of the computation, the density in au (e bohr^-3), its second
 // derivatives in e bohr^-5.
 struct CriticalPointsExport {
@@ -191,39 +191,34 @@ static int critical_point_morse_index(int type) {
     }
 }
 
-// A point's position and density in double, from vertices_f64 where the graph has it
-static void critical_point_xyzv(double out[4], const md_topo_extremum_graph_t& g, size_t i) {
-    if (g.vertices_f64) {
-        out[0] = g.vertices_f64[i].x; out[1] = g.vertices_f64[i].y; out[2] = g.vertices_f64[i].z; out[3] = g.vertices_f64[i].value;
-    } else {
-        out[0] = g.vertices[i].x; out[1] = g.vertices[i].y; out[2] = g.vertices[i].z; out[3] = g.vertices[i].value;
-    }
+// Where a point is drawn: in Angstrom (the graph's are in bohr)
+static md_float3_t critical_point_position(const md_topo_vert_t& v) {
+    return {(float)(v.x * BOHR_TO_ANGSTROM), (float)(v.y * BOHR_TO_ANGSTROM), (float)(v.z * BOHR_TO_ANGSTROM)};
 }
 
-// A number as JSON and VTK read it back exactly: 17 significant digits of a double, 9 of a float. Not finite
-// (which neither format has a literal for in common): JSON null, VTK 0.
-static void write_number(md_file_t file, double x, bool f64, bool json) {
+// A number as JSON and VTK read it back exactly: 17 significant digits of a double. Not finite (which neither
+// format has a literal for in common): JSON null, VTK 0.
+static void write_number(md_file_t file, double x, bool json) {
     if (!isfinite(x)) {
         md_file_printf(file, json ? "null" : "0");
     } else {
-        md_file_printf(file, f64 ? "%.17g" : "%.9g", x);
+        md_file_printf(file, "%.17g", x);
     }
 }
 
 static void critical_points_write_json(md_file_t f, const CriticalPointsExport& ex) {
     const md_topo_extremum_graph_t& g = *ex.graph;
-    const bool f64 = g.vertices_f64 != nullptr;
     md_file_printf(f, "{\n");
     md_file_printf(f, "  \"format\": \"viamd-critical-points\",\n");
     md_file_printf(f, "  \"format_version\": 1,\n");
     md_file_printf(f, "  \"description\": \"Critical points of the electron density and the paths between them, as VIAMD found them (QTAIM terms; md_topo's in topology)\",\n");
     md_file_printf(f, "  \"units\": {\"length\": \"bohr\", \"density\": \"e bohr^-3\", \"hessian\": \"e bohr^-5\"},\n");
-    md_file_printf(f, "  \"precision\": \"%s\",\n", f64 ? "float64" : "float32");
+    md_file_printf(f, "  \"precision\": \"float64\",\n");
     md_file_printf(f, "  \"field\": \"" MD_STR_FMT "\",\n", MD_STR_ARG(ex.field));
     md_file_printf(f, "  \"method\": \"analytic\",\n");
     md_file_printf(f, "  \"search\": \"%s\",\n", ex.certified ? "certified" : "grid");
     md_file_printf(f, "  \"rho_min\": ");
-    write_number(f, ex.rho_min, true, true);
+    write_number(f, ex.rho_min, true);
     md_file_printf(f, ",\n  \"complete\": %s,\n", ex.complete ? "true" : "false");
     md_file_printf(f, "  \"consistent\": %s,\n", ex.consistent ? "true" : "false");
     md_file_printf(f, "  \"cancelled\": %s,\n", ex.cancelled ? "true" : "false");
@@ -232,41 +227,38 @@ static void critical_points_write_json(md_file_t f, const CriticalPointsExport& 
         const int type = g.types[i];
         const CriticalPointStyle& s = critical_point_style(type);
         const int index = critical_point_morse_index(type);
-        double p[4];
-        critical_point_xyzv(p, g, i);
+        const md_topo_vert_t& v = g.vertices[i];
+        const double p[3] = {v.x, v.y, v.z};
         md_file_printf(f, "%s\n    {\"index\": %zu, \"type\": \"%s\", \"name\": \"%s\", \"rank\": 3, \"signature\": %d, \"topology\": \"%s\", \"morse_index\": %d, \"position\": [",
                        i ? "," : "", i, s.label, s.name, index >= 0 ? 3 - 2 * index : 0, s.topology, index);
         for (int k = 0; k < 3; ++k) {
             if (k) md_file_printf(f, ", ");
-            write_number(f, p[k], f64, true);
+            write_number(f, p[k], true);
         }
         md_file_printf(f, "], \"rho\": ");
-        write_number(f, p[3], f64, true);
-        if (f64) {
-            const md_topo_vert_f64_t& d = g.vertices_f64[i];
-            const double* ev = d.hessian_eigenvalues;
-            md_file_printf(f, ", \"laplacian\": ");
-            write_number(f, ev[0] + ev[1] + ev[2], true, true);
-            md_file_printf(f, ", \"hessian_eigenvalues\": [");
-            for (int k = 0; k < 3; ++k) {
-                if (k) md_file_printf(f, ", ");
-                write_number(f, ev[k], true, true);
-            }
-            md_file_printf(f, "], \"hessian_eigenvectors\": [");
-            for (int k = 0; k < 3; ++k) {
-                md_file_printf(f, "%s[", k ? ", " : "");
-                for (int j = 0; j < 3; ++j) {
-                    if (j) md_file_printf(f, ", ");
-                    write_number(f, d.hessian_eigenvectors[k][j], true, true);
-                }
-                md_file_printf(f, "]");
+        write_number(f, v.value, true);
+        const double* ev = v.hessian_eigenvalues;
+        md_file_printf(f, ", \"laplacian\": ");
+        write_number(f, ev[0] + ev[1] + ev[2], true);
+        md_file_printf(f, ", \"hessian_eigenvalues\": [");
+        for (int k = 0; k < 3; ++k) {
+            if (k) md_file_printf(f, ", ");
+            write_number(f, ev[k], true);
+        }
+        md_file_printf(f, "], \"hessian_eigenvectors\": [");
+        for (int k = 0; k < 3; ++k) {
+            md_file_printf(f, "%s[", k ? ", " : "");
+            for (int j = 0; j < 3; ++j) {
+                if (j) md_file_printf(f, ", ");
+                write_number(f, v.hessian_eigenvectors[k][j], true);
             }
             md_file_printf(f, "]");
-            if (type == MD_TOPO_SPLIT_SADDLE) {
-                // lambda1 / lambda2 - 1 of the two negative eigenvalues, |lambda1| >= |lambda2|
-                md_file_printf(f, ", \"ellipticity\": ");
-                write_number(f, ev[0] / ev[1] - 1.0, true, true);
-            }
+        }
+        md_file_printf(f, "]");
+        if (type == MD_TOPO_SPLIT_SADDLE) {
+            // lambda1 / lambda2 - 1 of the two negative eigenvalues, |lambda1| >= |lambda2|
+            md_file_printf(f, ", \"ellipticity\": ");
+            write_number(f, ev[0] / ev[1] - 1.0, true);
         }
         md_file_printf(f, "}");
     }
@@ -294,14 +286,12 @@ static void critical_points_write_json(md_file_t f, const CriticalPointsExport& 
 // has none. A cell array is per cell, vertices first: -1 for a vertex where it is a path's.
 static void critical_points_write_vtp(md_file_t f, const CriticalPointsExport& ex) {
     const md_topo_extremum_graph_t& g = *ex.graph;
-    const bool f64 = g.vertices_f64 != nullptr;
     const size_t n = g.num_vertices, m = g.num_edges;
-    const char* real = f64 ? "Float64" : "Float32";
 
     md_file_printf(f, "<?xml version=\"1.0\"?>\n");
     md_file_printf(f, "<!-- Critical points of the electron density (" MD_STR_FMT ") and the paths between them, as VIAMD found them\n", MD_STR_ARG(ex.field));
-    md_file_printf(f, "     (the %s search of the density itself). Lengths in bohr, the density in au (e bohr^-3), the Hessian in e bohr^-5; %s.\n",
-                   ex.certified ? "certified" : "grid", f64 ? "every number in double, to 17 digits" : "in float, to 9 digits");
+    md_file_printf(f, "     (the %s search of the density itself). Lengths in bohr, the density in au (e bohr^-3), the Hessian in e bohr^-5; every number to 17 digits.\n",
+                   ex.certified ? "certified" : "grid");
     md_file_printf(f, "     The search: rho_min %.17g, %s.\n", ex.rho_min,
                    ex.cancelled ? "cancelled" : ex.certified ? (ex.complete ? "complete, by proof" : "incomplete") : (ex.consistent ? "its check passed (no proof)" : "its check failed in places"));
     md_file_printf(f, "     CellDimension: the Morse index (3 attractor, 2 BCP, 1 RCP, 0 CCP); Signature: QTAIM's (3, Signature).\n");
@@ -312,12 +302,10 @@ static void critical_points_write_vtp(md_file_t f, const CriticalPointsExport& e
 
     // --- per point
     md_file_printf(f, "      <PointData Scalars=\"Density\">\n");
-    md_file_printf(f, "        <DataArray type=\"%s\" Name=\"Density\" format=\"ascii\">\n", real);
+    md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"Density\" format=\"ascii\">\n");
     for (size_t i = 0; i < n; ++i) {
-        double p[4];
-        critical_point_xyzv(p, g, i);
         md_file_printf(f, "          ");
-        write_number(f, p[3], f64, false);
+        write_number(f, g.vertices[i].value, false);
         md_file_printf(f, "\n");
     }
     md_file_printf(f, "        </DataArray>\n");
@@ -333,37 +321,35 @@ static void critical_points_write_vtp(md_file_t f, const CriticalPointsExport& e
     md_file_printf(f, "        <DataArray type=\"Int64\" Name=\"CellId\" format=\"ascii\">\n");
     for (size_t i = 0; i < n; ++i) md_file_printf(f, "          %zu\n", i);
     md_file_printf(f, "        </DataArray>\n");
-    if (f64) {
-        md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"Laplacian\" format=\"ascii\">\n");
-        for (size_t i = 0; i < n; ++i) {
-            const double* ev = g.vertices_f64[i].hessian_eigenvalues;
-            md_file_printf(f, "          ");
-            write_number(f, ev[0] + ev[1] + ev[2], true, false);
-            md_file_printf(f, "\n");
-        }
-        md_file_printf(f, "        </DataArray>\n");
-        md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"HessianEigenvalues\" NumberOfComponents=\"3\" format=\"ascii\">\n");
-        for (size_t i = 0; i < n; ++i) {
-            md_file_printf(f, "          ");
-            for (int k = 0; k < 3; ++k) {
-                if (k) md_file_printf(f, " ");
-                write_number(f, g.vertices_f64[i].hessian_eigenvalues[k], true, false);
-            }
-            md_file_printf(f, "\n");
-        }
-        md_file_printf(f, "        </DataArray>\n");
+    md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"Laplacian\" format=\"ascii\">\n");
+    for (size_t i = 0; i < n; ++i) {
+        const double* ev = g.vertices[i].hessian_eigenvalues;
+        md_file_printf(f, "          ");
+        write_number(f, ev[0] + ev[1] + ev[2], false);
+        md_file_printf(f, "\n");
+    }
+    md_file_printf(f, "        </DataArray>\n");
+    md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"HessianEigenvalues\" NumberOfComponents=\"3\" format=\"ascii\">\n");
+    for (size_t i = 0; i < n; ++i) {
+        md_file_printf(f, "          ");
         for (int k = 0; k < 3; ++k) {
-            md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"HessianEigenvector%d\" NumberOfComponents=\"3\" format=\"ascii\">\n", k);
-            for (size_t i = 0; i < n; ++i) {
-                md_file_printf(f, "          ");
-                for (int j = 0; j < 3; ++j) {
-                    if (j) md_file_printf(f, " ");
-                    write_number(f, g.vertices_f64[i].hessian_eigenvectors[k][j], true, false);
-                }
-                md_file_printf(f, "\n");
-            }
-            md_file_printf(f, "        </DataArray>\n");
+            if (k) md_file_printf(f, " ");
+            write_number(f, g.vertices[i].hessian_eigenvalues[k], false);
         }
+        md_file_printf(f, "\n");
+    }
+    md_file_printf(f, "        </DataArray>\n");
+    for (int k = 0; k < 3; ++k) {
+        md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"HessianEigenvector%d\" NumberOfComponents=\"3\" format=\"ascii\">\n", k);
+        for (size_t i = 0; i < n; ++i) {
+            md_file_printf(f, "          ");
+            for (int j = 0; j < 3; ++j) {
+                if (j) md_file_printf(f, " ");
+                write_number(f, g.vertices[i].hessian_eigenvectors[k][j], false);
+            }
+            md_file_printf(f, "\n");
+        }
+        md_file_printf(f, "        </DataArray>\n");
     }
     md_file_printf(f, "      </PointData>\n");
 
@@ -384,14 +370,13 @@ static void critical_points_write_vtp(md_file_t f, const CriticalPointsExport& e
     md_file_printf(f, "      </CellData>\n");
 
     md_file_printf(f, "      <Points>\n");
-    md_file_printf(f, "        <DataArray type=\"%s\" Name=\"Points\" NumberOfComponents=\"3\" format=\"ascii\">\n", real);
+    md_file_printf(f, "        <DataArray type=\"Float64\" Name=\"Points\" NumberOfComponents=\"3\" format=\"ascii\">\n");
     for (size_t i = 0; i < n; ++i) {
-        double p[4];
-        critical_point_xyzv(p, g, i);
+        const double p[3] = {g.vertices[i].x, g.vertices[i].y, g.vertices[i].z};
         md_file_printf(f, "          ");
         for (int k = 0; k < 3; ++k) {
             if (k) md_file_printf(f, " ");
-            write_number(f, p[k], f64, false);
+            write_number(f, p[k], false);
         }
         md_file_printf(f, "\n");
     }
@@ -2263,10 +2248,7 @@ struct QuantumChemistry : viamd::EventHandler {
                                 md_bitset_iter_t it = md_bitmask_iter(&critical_points.selection_mask);
                                 while (md_bitset_iter_next(&it)) {
                                     size_t idx = it.idx;
-                                    md_float3_t xyz = { critical_points.graph.vertices[idx].x,
-                                                   critical_points.graph.vertices[idx].y,
-                                                   critical_points.graph.vertices[idx].z };
-                                    xyz *= BOHR_TO_ANGSTROM;
+                                    const md_float3_t xyz = critical_point_position(critical_points.graph.vertices[idx]);
                                     md_float2_t coord = world_to_surface_project(xyz, event->world_to_clip, event->surface_size);
                                     if (coord.x >= event->region_min.x && coord.x <= event->region_max.x &&
                                         coord.y >= event->region_min.y && coord.y <= event->region_max.y)
@@ -2276,10 +2258,7 @@ struct QuantumChemistry : viamd::EventHandler {
                                 }
                             } else {
                                 for (size_t i = 0; i < critical_points.graph.num_vertices; ++i) {
-                                    md_float3_t xyz = { critical_points.graph.vertices[i].x,
-                                                   critical_points.graph.vertices[i].y,
-                                                   critical_points.graph.vertices[i].z };
-                                    xyz *= BOHR_TO_ANGSTROM;
+                                    const md_float3_t xyz = critical_point_position(critical_points.graph.vertices[i]);
                                     md_float2_t coord = world_to_surface_project(xyz, event->world_to_clip, event->surface_size);
                                     if (coord.x >= event->region_min.x && coord.x <= event->region_max.x &&
                                         coord.y >= event->region_min.y && coord.y <= event->region_max.y)
@@ -2464,11 +2443,8 @@ struct QuantumChemistry : viamd::EventHandler {
                             if (dst_xyzw) {
                                 md_bitset_iter_t it = md_bitmask_iter(bf);
                                 while (md_bitset_iter_next(&it)) {
-                                    size_t idx = it.idx;
-                                    dst_xyzw->x = (float)(critical_points.graph.vertices[idx].x * BOHR_TO_ANGSTROM);
-                                    dst_xyzw->y = (float)(critical_points.graph.vertices[idx].y * BOHR_TO_ANGSTROM);
-                                    dst_xyzw->z = (float)(critical_points.graph.vertices[idx].z * BOHR_TO_ANGSTROM);
-                                    dst_xyzw->w = 1.0f;
+                                    const md_float3_t xyz = critical_point_position(critical_points.graph.vertices[it.idx]);
+                                    *dst_xyzw = {xyz.x, xyz.y, xyz.z, 1.0f};
                                     dst_xyzw++;
                                 }
                             }
@@ -2510,9 +2486,7 @@ struct QuantumChemistry : viamd::EventHandler {
         rcp_path_color.w = 0.75f;
         const float scale = critical_points.point_scale;
 
-        auto pos = [&g](size_t i) {
-            return md_float3_t{g.vertices[i].x, g.vertices[i].y, g.vertices[i].z} * (float)BOHR_TO_ANGSTROM;
-        };
+        auto pos = [&g](size_t i) { return critical_point_position(g.vertices[i]); };
 
         // The paths: the bond paths, from a bond critical point to the attractors it joins, and the RCP attractor
         // paths, from a ring critical point to the cage critical points beside it (md_topo traces each from the
@@ -5666,9 +5640,6 @@ struct QuantumChemistry : viamd::EventHandler {
             CriticalPointColumn_Z,
             CriticalPointColumn_Count
         };
-        // The Laplacian, of the Hessian
-        const md_topo_vert_f64_t* f64 = graph.vertices_f64;
-
         uint32_t* row_indices = md_temp_alloc_array(temp, uint32_t, graph.num_vertices);
         for (uint32_t i = 0; i < graph.num_vertices; ++i) {
             row_indices[i] = i;
@@ -5690,7 +5661,7 @@ struct QuantumChemistry : viamd::EventHandler {
             ImGui::TableSetupColumn("Idx",          ImGuiTableColumnFlags_DefaultSort, 0.55f, CriticalPointColumn_Idx);
             ImGui::TableSetupColumn("Type",         ImGuiTableColumnFlags_None,        1.15f, CriticalPointColumn_Type);
             ImGui::TableSetupColumn("\xCF\x81 (au)", ImGuiTableColumnFlags_None,       1.0f,  CriticalPointColumn_Value);
-            ImGui::TableSetupColumn("Laplacian",    f64 ? ImGuiTableColumnFlags_None : ImGuiTableColumnFlags_Disabled, 1.25f, CriticalPointColumn_Laplacian);
+            ImGui::TableSetupColumn("Laplacian",    ImGuiTableColumnFlags_None,        1.25f, CriticalPointColumn_Laplacian);
             ImGui::TableSetupColumn("X (\xC3\x85)", ImGuiTableColumnFlags_None,        0.9f,  CriticalPointColumn_X);
             ImGui::TableSetupColumn("Y (\xC3\x85)", ImGuiTableColumnFlags_None,        0.9f,  CriticalPointColumn_Y);
             ImGui::TableSetupColumn("Z (\xC3\x85)", ImGuiTableColumnFlags_None,        0.9f,  CriticalPointColumn_Z);
@@ -5703,8 +5674,8 @@ struct QuantumChemistry : viamd::EventHandler {
 
             if (ImGuiTableSortSpecs* sort_specs = ImGui::TableGetSortSpecs()) {
                 if (sort_specs->SpecsCount > 0) {
-                    auto laplacian = [f64](uint32_t i) {
-                        return f64 ? f64[i].hessian_eigenvalues[0] + f64[i].hessian_eigenvalues[1] + f64[i].hessian_eigenvalues[2] : 0.0;
+                    auto laplacian = [](const md_topo_vert_t& v) {
+                        return v.hessian_eigenvalues[0] + v.hessian_eigenvalues[1] + v.hessian_eigenvalues[2];
                     };
                     auto compare_rows = [&graph, sort_specs, &laplacian](uint32_t lhs_idx, uint32_t rhs_idx) {
                         const md_topo_vert_t& lhs = graph.vertices[lhs_idx];
@@ -5726,7 +5697,7 @@ struct QuantumChemistry : viamd::EventHandler {
                                 cmp = (lhs.value < rhs.value) ? -1 : (lhs.value > rhs.value ? 1 : 0);
                                 break;
                             case CriticalPointColumn_Laplacian: {
-                                const double a = laplacian(lhs_idx), b = laplacian(rhs_idx);
+                                const double a = laplacian(lhs), b = laplacian(rhs);
                                 cmp = (a < b) ? -1 : (a > b ? 1 : 0);
                                 break;
                             }
@@ -5810,21 +5781,19 @@ struct QuantumChemistry : viamd::EventHandler {
                         ImGui::SetItemTooltip("%s %s" TOOLTIP_SEP "%s", style.name, style.signature, style.topology);
                     }
                     ImGui::TableNextColumn();
-                    ImGui::Text("%.6g", f64 ? f64[idx].value : (double)v.value);
+                    ImGui::Text("%.6g", v.value);
                     ImGui::TableNextColumn();
-                    if (f64) {
-                        const double* ev = f64[idx].hessian_eigenvalues;
-                        ImGui::Text("%.6g", ev[0] + ev[1] + ev[2]);
-                        ImGui::SetItemTooltip("The Laplacian of the density, the sum of the Hessian's eigenvalues:\n%.6g, %.6g, %.6g (au)", ev[0], ev[1], ev[2]);
-                    }
+                    const double* ev = v.hessian_eigenvalues;
+                    ImGui::Text("%.6g", ev[0] + ev[1] + ev[2]);
+                    ImGui::SetItemTooltip("The Laplacian of the density, the sum of the Hessian's eigenvalues:\n%.6g, %.6g, %.6g (au)", ev[0], ev[1], ev[2]);
                     // Positions in \xC3\x85, as everywhere else in the application (the graph's are in bohr). Shown to
                     // four decimals; the export has them in full.
                     ImGui::TableNextColumn();
-                    ImGui::Text("%.4f", (f64 ? f64[idx].x : (double)v.x) * BOHR_TO_ANGSTROM);
+                    ImGui::Text("%.4f", v.x * BOHR_TO_ANGSTROM);
                     ImGui::TableNextColumn();
-                    ImGui::Text("%.4f", (f64 ? f64[idx].y : (double)v.y) * BOHR_TO_ANGSTROM);
+                    ImGui::Text("%.4f", v.y * BOHR_TO_ANGSTROM);
                     ImGui::TableNextColumn();
-                    ImGui::Text("%.4f", (f64 ? f64[idx].z : (double)v.z) * BOHR_TO_ANGSTROM);
+                    ImGui::Text("%.4f", v.z * BOHR_TO_ANGSTROM);
                 }
             }
 
