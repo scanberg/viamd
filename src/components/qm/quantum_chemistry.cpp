@@ -166,16 +166,17 @@ static void critical_point_swatch(int type) {
 
 // --- Export of the critical points (QuantumChemistry::critical_points_export)
 //
-// Every number is written at the precision it was computed in, so that it reads back to the same bits: the
-// analytic search's points come in double (md_topo_extremum_graph_t::vertices_f64: positions, density and the
-// Hessian there), written with 17 significant digits; the volume pipeline's in float, with 9. Lengths in bohr,
-// the units of the computation, the density in au (e bohr^-3), its second derivatives in e bohr^-5.
+// Every number is written at the precision it was computed in, so that it reads back to the same bits: the points come
+// in double (md_topo_extremum_graph_t::vertices_f64: positions, density and the Hessian there), written with 17
+// significant digits. Lengths in bohr, the units of the computation, the density in au (e bohr^-3), its second
+// derivatives in e bohr^-5.
 struct CriticalPointsExport {
     const md_topo_extremum_graph_t* graph = nullptr;
-    bool   analytic  = false;   // else the volume pipeline
-    double rho_min   = 0.0;     // analytic: the threshold of the search
-    bool   complete  = false;   // analytic: every critical point above the threshold is there
-    bool   cancelled = false;
+    double rho_min    = 0.0;     // the threshold of the search
+    bool   certified  = false;   // the certified search's, else the grid search's
+    bool   complete   = false;   // certified: every critical point above the threshold is there
+    bool   consistent = false;   // the grid search's check (md_topo_gto_info_t)
+    bool   cancelled  = false;
     md_str_t  field     = {};      // the density's attribute path
 };
 
@@ -219,13 +220,13 @@ static void critical_points_write_json(md_file_t f, const CriticalPointsExport& 
     md_file_printf(f, "  \"units\": {\"length\": \"bohr\", \"density\": \"e bohr^-3\", \"hessian\": \"e bohr^-5\"},\n");
     md_file_printf(f, "  \"precision\": \"%s\",\n", f64 ? "float64" : "float32");
     md_file_printf(f, "  \"field\": \"" MD_STR_FMT "\",\n", MD_STR_ARG(ex.field));
-    md_file_printf(f, "  \"method\": \"%s\",\n", ex.analytic ? "analytic" : "volume");
-    if (ex.analytic) {
-        md_file_printf(f, "  \"rho_min\": ");
-        write_number(f, ex.rho_min, true, true);
-        md_file_printf(f, ",\n  \"complete\": %s,\n", ex.complete ? "true" : "false");
-        md_file_printf(f, "  \"cancelled\": %s,\n", ex.cancelled ? "true" : "false");
-    }
+    md_file_printf(f, "  \"method\": \"analytic\",\n");
+    md_file_printf(f, "  \"search\": \"%s\",\n", ex.certified ? "certified" : "grid");
+    md_file_printf(f, "  \"rho_min\": ");
+    write_number(f, ex.rho_min, true, true);
+    md_file_printf(f, ",\n  \"complete\": %s,\n", ex.complete ? "true" : "false");
+    md_file_printf(f, "  \"consistent\": %s,\n", ex.consistent ? "true" : "false");
+    md_file_printf(f, "  \"cancelled\": %s,\n", ex.cancelled ? "true" : "false");
     md_file_printf(f, "  \"critical_points\": [");
     for (size_t i = 0; i < g.num_vertices; ++i) {
         const int type = g.types[i];
@@ -299,11 +300,10 @@ static void critical_points_write_vtp(md_file_t f, const CriticalPointsExport& e
 
     md_file_printf(f, "<?xml version=\"1.0\"?>\n");
     md_file_printf(f, "<!-- Critical points of the electron density (" MD_STR_FMT ") and the paths between them, as VIAMD found them\n", MD_STR_ARG(ex.field));
-    md_file_printf(f, "     (%s). Lengths in bohr, the density in au (e bohr^-3), the Hessian in e bohr^-5; %s.\n",
-                   ex.analytic ? "the analytic search" : "the volume pipeline", f64 ? "every number in double, to 17 digits" : "in float, to 9 digits");
-    if (ex.analytic) {
-        md_file_printf(f, "     The search: rho_min %.17g, %s.\n", ex.rho_min, ex.cancelled ? "cancelled" : (ex.complete ? "complete" : "incomplete"));
-    }
+    md_file_printf(f, "     (the %s search of the density itself). Lengths in bohr, the density in au (e bohr^-3), the Hessian in e bohr^-5; %s.\n",
+                   ex.certified ? "certified" : "grid", f64 ? "every number in double, to 17 digits" : "in float, to 9 digits");
+    md_file_printf(f, "     The search: rho_min %.17g, %s.\n", ex.rho_min,
+                   ex.cancelled ? "cancelled" : ex.certified ? (ex.complete ? "complete, by proof" : "incomplete") : (ex.consistent ? "its check passed (no proof)" : "its check failed in places"));
     md_file_printf(f, "     CellDimension: the Morse index (3 attractor, 2 BCP, 1 RCP, 0 CCP); Signature: QTAIM's (3, Signature).\n");
     md_file_printf(f, "     SeparatrixType: 2 a bond path, 0 an RCP attractor path; the lines join their points, they are not the paths' geometry. -->\n");
     md_file_printf(f, "<VTKFile type=\"PolyData\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
@@ -686,17 +686,7 @@ static md_str_t critical_points_density_path(const md_system_t& sys) {
     return md_qm_density_factors_available(&sys, es_path::total_density) ? es_path::total_density : es_path::alpha_density;
 }
 
-#if MD_ENABLE_GPU
-// One run of the volume method (Method_Volume) on the device: the density sampled into the scratch and the topology of
-// the samples (md_topo_gpu_record) recorded behind it on the stream, then a step job (task_system.h) until its results
-// are host readable. The main thread takes them (update_critical_points_volume).
-struct VolumeCriticalPointRun {
-    uint64_t         hash = 0;      // the inputs it was started for
-    task_system::Job task;
-};
-#endif
-
-// One run of the analytic critical point search (md_topo_compute_extremum_graph_gto) on the task pool.
+// One run of the critical point search (md_topo_compute_extremum_graph_gto) on the task pool.
 // Everything the run reads - basis, geometry, the density's tiles - is copied in or held here before it
 // starts, so it never touches the attribute table, the component's arena or the system while the main
 // thread carries on, and a system freed or reloaded underneath it takes nothing away from it. The main
@@ -723,13 +713,13 @@ struct GtoCriticalPointJob {
     task_system::Job  task;                  // listed in the overlay: its progress (an estimate, md_topo_gto_desc_t)
                                              // and its cancel are the search's
 #if MD_ENABLE_GPU
-    md_gpu_stream_t   stream  = nullptr;   // own stream: the sweep runs on the GPU, used by the task only
+    md_gpu_stream_t   stream  = nullptr;   // own stream: the search runs on the GPU too, used by the task only
 #endif
 };
 
 // Starts a search of the system as it is now. Returns null, with the reason logged, when the system
 // does not carry what the search needs.
-static GtoCriticalPointJob* gto_critical_point_job_start(ApplicationState& app, double rho_min, bool use_gpu, uint64_t hash) {
+static GtoCriticalPointJob* gto_critical_point_job_start(ApplicationState& app, double rho_min, bool certified, bool use_gpu, uint64_t hash) {
     const md_system_t& sys = app.mold.sys;
     const md_system_state_t& state = app.mold.state;
     md_temp_scope_t temp = md_temp_begin();
@@ -779,6 +769,7 @@ static GtoCriticalPointJob* gto_critical_point_job_start(ApplicationState& app, 
 
     job->tiles = std::move(tiles);
 
+    job->desc.search             = certified ? MD_TOPO_GTO_SEARCH_CERTIFIED : MD_TOPO_GTO_SEARCH_GRID;
     job->desc.basis              = &job->basis;
     job->desc.atom_xyz           = job->atom_xyz;
     job->desc.atom_xyz_stride    = sizeof(float) * 3;
@@ -791,8 +782,9 @@ static GtoCriticalPointJob* gto_critical_point_job_start(ApplicationState& app, 
     job->hash  = hash;
     job->start = md_tick_now();
 #if MD_ENABLE_GPU
-    // The octree sweep goes to the GPU when there is one; the CPU keeps the double precision parts. It reads the
-    // density's tiles on the device, the copy every GPU path reads, when that is of the same tiles (made from the
+    // The bulk of the search goes to the GPU when there is one (the certified search's octree sweep, the grid search's
+    // lattice); the CPU keeps the double precision parts. It reads the density's tiles on the device, the copy every
+    // GPU path reads, when that is of the same tiles (made from the
     // cache's as they are now); otherwise it uploads its own for the run (and that copy is begun for the next).
     if (use_gpu && app.gpu_device) {
         job->stream = md_gpu_stream_create(app.gpu_device, MD_GPU_STREAM_COMPUTE, "Critical points");
@@ -1460,17 +1452,11 @@ struct QuantumChemistry : viamd::EventHandler {
         bool show_window = false;       // its window (draw_critical_points_window)
         bool enabled = false;
 
-        // How they are found. Analytic searches the GTO density itself and proves what it reports
-        // (md_topo_compute_extremum_graph_gto); Volume samples the density onto a grid first and can
-        // place a critical point no better than to the voxel it falls in.
-        enum Method : int { Method_Analytic = 0, Method_Volume = 1 };
-        int method = Method_Analytic;
-
-        uint64_t raw_hash = 0;
-        uint64_t simp_hash = 0;
-
-        // Analytic: the threshold, the run in flight, the inputs wanted now and the inputs the shown
-        // graph was computed for, and what that run reported about itself.
+        // How they are found, in the GTO density itself (md_topo_gto_search_t): with a proof that none is missed, which
+        // takes a large molecule minutes, or without
+        bool                 certified   = false;
+        // The threshold, the run in flight, the inputs wanted now and the inputs the shown graph was computed for, and
+        // what that run reported about itself.
         float                rho_min     = 1.0e-4f;
         bool                 rho_min_editing = false; // its slider is held: no search is started for every value
         bool                 gto_use_gpu = true;      // only consulted when the app has a GPU device
@@ -1480,21 +1466,10 @@ struct QuantumChemistry : viamd::EventHandler {
         md_topo_gto_info_t   gto_info    = {};
         bool                 gto_failed  = false;
         double               gto_seconds = 0.0;
-        double               gto_rho_min = 0.0;       // the threshold the shown graph was searched with
+        double               gto_rho_min = 0.0;       // the threshold and the search the shown graph is of
+        bool                 gto_certified = false;
 
-        // Volume: the grid, and what is left out of the graph of its samples
-        VolumeResolution vol_res            = VolumeResolution::Mid;
-        bool             vol_per_frame      = false;  // sampled and extracted again every frame
-        bool             vol_simplify       = true;
-        float            vol_simp_threshold = 1.0E-4f;
-
-#if MD_ENABLE_GPU
-        md_topo_gpu_context_t*  topo_ctx      = nullptr;
-        uint32_t                topo_dims[3]  = {};
-        VolumeCriticalPointRun* vol_run       = nullptr;  // under way, into topo_ctx
-#endif
-        md_topo_extremum_graph_t raw_graph  = { 0 };
-        md_topo_extremum_graph_t simp_graph = { 0 };
+        md_topo_extremum_graph_t graph = { 0 };
 
         // How they are drawn (draw_critical_points)
         float point_scale = 1.0f;       // the markers' size, times critical_point_styles' radii
@@ -2124,7 +2099,6 @@ struct QuantumChemistry : viamd::EventHandler {
 
 #if MD_ENABLE_GPU
                 md_gto_gpu_initialize(state.gpu_device);
-                md_topo_gpu_initialize(state.gpu_device);
 #endif
                 break;
             }
@@ -2139,16 +2113,16 @@ struct QuantumChemistry : viamd::EventHandler {
                 md_gl_buffer_free(&gl_color);
                 md_gl_buffer_free(&nto.gl_color);
 #if MD_ENABLE_GPU
-                delete critical_points.vol_run;
-                critical_points.vol_run = nullptr;
                 gl::pbo_upload_shutdown();
+#endif
+                gto_critical_point_job_destroy(critical_points.gto_job);    // before the kernels its search may be using
+                critical_points.gto_job = nullptr;
+#if MD_ENABLE_GPU
                 md_gto_gpu_shutdown();
                 md_topo_gpu_shutdown();
                 // Nothing is freed here: the device scratch and the dataset's uploaded basis are
                 // both the application's, and it destroys them.
 #endif
-                gto_critical_point_job_destroy(critical_points.gto_job);
-                critical_points.gto_job = nullptr;
                 md_arena_allocator_destroy(arena);
                 md_bitmask_free(&critical_points.selection_mask);
                 md_bitmask_free(&critical_points.highlight_mask);
@@ -2224,7 +2198,7 @@ struct QuantumChemistry : viamd::EventHandler {
                 md_temp_scope_t temp = md_temp_begin_in(state.allocator.frame);
                 MD_DEFER { md_temp_end(temp); };
 
-                if (critical_points.enabled && critical_points.simp_graph.num_vertices > 0) {
+                if (critical_points.enabled && critical_points.graph.num_vertices > 0) {
                     draw_critical_points(state, temp);
                 }
 
@@ -2237,8 +2211,8 @@ struct QuantumChemistry : viamd::EventHandler {
                 // by hovering and clicking them
                 MD_ASSERT(e.payload_type == viamd::EventPayloadType_RenderKey);
                 RenderKey* rk = (RenderKey*)e.payload;
-                if (critical_points.enabled && critical_points.simp_graph.num_vertices > 0) {
-                    const md_topo_extremum_graph_t& g = critical_points.simp_graph;
+                if (critical_points.enabled && critical_points.graph.num_vertices > 0) {
+                    const md_topo_extremum_graph_t& g = critical_points.graph;
                     const uint64_t counts[2] = {(uint64_t)g.num_vertices, (uint64_t)g.num_edges};
                     uint64_t h = md_hash64(counts, sizeof(counts), rk->key);
                     h = md_hash64(&g.vertices, sizeof(g.vertices), h);
@@ -2289,9 +2263,9 @@ struct QuantumChemistry : viamd::EventHandler {
                                 md_bitset_iter_t it = md_bitmask_iter(&critical_points.selection_mask);
                                 while (md_bitset_iter_next(&it)) {
                                     size_t idx = it.idx;
-                                    md_float3_t xyz = { critical_points.simp_graph.vertices[idx].x,
-                                                   critical_points.simp_graph.vertices[idx].y,
-                                                   critical_points.simp_graph.vertices[idx].z };
+                                    md_float3_t xyz = { critical_points.graph.vertices[idx].x,
+                                                   critical_points.graph.vertices[idx].y,
+                                                   critical_points.graph.vertices[idx].z };
                                     xyz *= BOHR_TO_ANGSTROM;
                                     md_float2_t coord = world_to_surface_project(xyz, event->world_to_clip, event->surface_size);
                                     if (coord.x >= event->region_min.x && coord.x <= event->region_max.x &&
@@ -2301,10 +2275,10 @@ struct QuantumChemistry : viamd::EventHandler {
                                     }
                                 }
                             } else {
-                                for (size_t i = 0; i < critical_points.simp_graph.num_vertices; ++i) {
-                                    md_float3_t xyz = { critical_points.simp_graph.vertices[i].x,
-                                                   critical_points.simp_graph.vertices[i].y,
-                                                   critical_points.simp_graph.vertices[i].z };
+                                for (size_t i = 0; i < critical_points.graph.num_vertices; ++i) {
+                                    md_float3_t xyz = { critical_points.graph.vertices[i].x,
+                                                   critical_points.graph.vertices[i].y,
+                                                   critical_points.graph.vertices[i].z };
                                     xyz *= BOHR_TO_ANGSTROM;
                                     md_float2_t coord = world_to_surface_project(xyz, event->world_to_clip, event->surface_size);
                                     if (coord.x >= event->region_min.x && coord.x <= event->region_max.x &&
@@ -2340,9 +2314,9 @@ struct QuantumChemistry : viamd::EventHandler {
                 PickingTooltipTextRequest* req = (PickingTooltipTextRequest*)e.payload;
                 if (req->hit.domain == PickingDomain_CriticalPoints) {
                     uint32_t cp_idx = req->hit.local_idx;
-                    if (cp_idx < critical_points.simp_graph.num_vertices) {
-                        const md_topo_critical_point_type_t type = md_topo_vertex_type(&critical_points.simp_graph, cp_idx);
-                        const md_topo_vert_t& v = critical_points.simp_graph.vertices[cp_idx];
+                    if (cp_idx < critical_points.graph.num_vertices) {
+                        const md_topo_critical_point_type_t type = md_topo_vertex_type(&critical_points.graph, cp_idx);
+                        const md_topo_vert_t& v = critical_points.graph.vertices[cp_idx];
                         // The title in lower case, as the tooltips have them ("bond critical point")
                         const CriticalPointStyle& style = critical_point_style(type);
                         char type_str[32];
@@ -2462,7 +2436,7 @@ struct QuantumChemistry : viamd::EventHandler {
                 MD_ASSERT(e.payload_type == viamd::EventPayloadType_PickingSpace);
                 PickingSpace* space = (PickingSpace*)e.payload;
                 if (critical_points.enabled) {
-                    size_t num_cp = md_topo_num_critical_points(&critical_points.simp_graph);
+                    size_t num_cp = md_topo_num_critical_points(&critical_points.graph);
                     picking_range_reserve(&critical_points.picking_range, space, PickingDomain_CriticalPoints, num_cp);
                 }
                 break;
@@ -2491,9 +2465,9 @@ struct QuantumChemistry : viamd::EventHandler {
                                 md_bitset_iter_t it = md_bitmask_iter(bf);
                                 while (md_bitset_iter_next(&it)) {
                                     size_t idx = it.idx;
-                                    dst_xyzw->x = (float)(critical_points.simp_graph.vertices[idx].x * BOHR_TO_ANGSTROM);
-                                    dst_xyzw->y = (float)(critical_points.simp_graph.vertices[idx].y * BOHR_TO_ANGSTROM);
-                                    dst_xyzw->z = (float)(critical_points.simp_graph.vertices[idx].z * BOHR_TO_ANGSTROM);
+                                    dst_xyzw->x = (float)(critical_points.graph.vertices[idx].x * BOHR_TO_ANGSTROM);
+                                    dst_xyzw->y = (float)(critical_points.graph.vertices[idx].y * BOHR_TO_ANGSTROM);
+                                    dst_xyzw->z = (float)(critical_points.graph.vertices[idx].z * BOHR_TO_ANGSTROM);
                                     dst_xyzw->w = 1.0f;
                                     dst_xyzw++;
                                 }
@@ -2517,7 +2491,7 @@ struct QuantumChemistry : viamd::EventHandler {
     // keep only part of their colour, as atoms do. Sizes are in Å, so they scale with the view as the atoms do
     // (and an orthographic view does not make them huge, as points of a size by depth did).
     void draw_critical_points(ApplicationState& state, md_temp_scope_t temp) {
-        const md_topo_extremum_graph_t& g = critical_points.simp_graph;
+        const md_topo_extremum_graph_t& g = critical_points.graph;
         const size_t num_cp = g.num_vertices;
 
         md_gl_list_t* list = &state.gfx.overlay;
@@ -2620,13 +2594,6 @@ struct QuantumChemistry : viamd::EventHandler {
         // belongs to the next one.
         gto_critical_point_job_destroy(critical_points.gto_job);
         critical_points.gto_job = nullptr;
-#if MD_ENABLE_GPU
-        delete critical_points.vol_run;
-        critical_points.vol_run = nullptr;
-        // The topo context is the only GPU object this component owns. The uploaded basis goes with
-        // the system it was built from, released by free_system_data.
-        md_topo_gpu_context_destroy(critical_points.topo_ctx);
-#endif
         md_gl_buffer_free(&gl_color);
         md_gl_buffer_free(&nto.gl_color);
         ctv_free();
@@ -2642,8 +2609,7 @@ struct QuantumChemistry : viamd::EventHandler {
         lowdin_job_destroy(lowdin);
         lowdin = nullptr;
         md_arena_allocator_reset(arena);
-        md_topo_extremum_graph_free(&critical_points.raw_graph);
-        md_topo_extremum_graph_free(&critical_points.simp_graph);
+        md_topo_extremum_graph_free(&critical_points.graph);
         // The masks are made once, at initialisation, in the persistent allocator: carried across the
         // value-initialisation and emptied. Zeroed, a mask has an empty domain and drops every index
         // set in it, which left hovering, clicking and region-selecting critical points doing nothing
@@ -2662,8 +2628,7 @@ struct QuantumChemistry : viamd::EventHandler {
         critical_points.show_paths     = cp_show_paths;
         md_bitmask_clear(&critical_points.selection_mask);
         md_bitmask_clear(&critical_points.highlight_mask);
-        critical_points.raw_graph.alloc = arena;
-        critical_points.simp_graph.alloc = arena;
+        critical_points.graph.alloc = arena;
         basis = {};  // arena reset above invalidates allocations; zero the struct
         atom_xyzw = nullptr;
         if (app) {
@@ -5406,22 +5371,15 @@ struct QuantumChemistry : viamd::EventHandler {
             cp.gto_job->task.cancel();
             cp.gto_job->dropped = true;
         }
-#if MD_ENABLE_GPU
-        delete cp.vol_run;      // cancels: its work on the device completes unseen
-        cp.vol_run = nullptr;
-#endif
         cp.gto_want  = 0;
         cp.gto_have  = 0;
-        cp.raw_hash  = 0;
-        cp.simp_hash = 0;
-        md_topo_extremum_graph_free(&cp.raw_graph);
-        md_topo_extremum_graph_free(&cp.simp_graph);
+        md_topo_extremum_graph_free(&cp.graph);
         // Indices into the graph just freed
         md_bitmask_clear(&cp.selection_mask);
         md_bitmask_clear(&cp.highlight_mask);
     }
 
-    // Collects a finished analytic run: shown if it is still what is wanted, dropped otherwise.
+    // Collects a finished run: shown if it is still what is wanted, dropped otherwise.
     void critical_points_poll_gto() {
         CriticalPoints& cp = critical_points;
         GtoCriticalPointJob* job = cp.gto_job;
@@ -5429,28 +5387,28 @@ struct QuantumChemistry : viamd::EventHandler {
         cp.gto_job = nullptr;
 
         if (!job->dropped && job->hash == cp.gto_want) {
-            md_topo_extremum_graph_free(&cp.raw_graph);
-            md_topo_extremum_graph_free(&cp.simp_graph);
-            if (job->graph.num_vertices > 0) {
-                md_topo_extremum_graph_copy(&cp.raw_graph,  &job->graph);
-                // Nothing to simplify: every vertex is a proven critical point, and two saddles
-                // between the same pair of maxima are two saddles, not a sampling artefact.
-                md_topo_extremum_graph_copy(&cp.simp_graph, &job->graph);
-            }
+            md_topo_extremum_graph_free(&cp.graph);
+            if (job->graph.num_vertices > 0) md_topo_extremum_graph_copy(&cp.graph, &job->graph);
             cp.gto_have    = job->hash;
             cp.gto_info    = job->info;
             cp.gto_failed  = !job->ok && !job->info.cancelled;
             cp.gto_seconds = job->seconds;
             cp.gto_rho_min = job->desc.rho_min;
+            cp.gto_certified = job->desc.search == MD_TOPO_GTO_SEARCH_CERTIFIED;
         }
         gto_critical_point_job_destroy(job);
     }
 
-    // The analytic search, once a frame while it is enabled, whether or not its window is open. A new run starts
-    // whenever what the result depends on changes - the geometry the basis sits on, the threshold, the orbitals -
-    // and a run made stale by such a change is stopped and dropped, never shown.
-    void update_critical_points_gto(ApplicationState& state) {
+    // Once a frame: the search while it is enabled, whether or not its window is open, so what is drawn follows the
+    // geometry and the orbitals. A new run starts whenever what the result depends on changes - the geometry the basis
+    // sits on, the threshold, the orbitals - and a run made stale by such a change is stopped and dropped, never shown.
+    void update_critical_points(ApplicationState& state) {
         CriticalPoints& cp = critical_points;
+        if (!cp.enabled) {
+            // Switched off mid search: nothing is going to show the result.
+            if (cp.gto_job) critical_points_reset();
+            return;
+        }
 
         md_temp_scope_t temp = md_temp_begin();
         MD_DEFER { md_temp_end(temp); };
@@ -5459,6 +5417,7 @@ struct QuantumChemistry : viamd::EventHandler {
         const md_float3_t* atom_pos = basis_atom_positions_extract(&num_atoms, temp, state.mold.sys, state.mold.state);
         uint64_t hash = md_hash64(&cp.rho_min, sizeof(cp.rho_min), qm_version);
         hash = md_hash64(&cp.gto_use_gpu, sizeof(cp.gto_use_gpu), hash);
+        hash = md_hash64(&cp.certified, sizeof(cp.certified), hash);
         if (atom_pos) hash = md_hash64(atom_pos, sizeof(md_float3_t) * num_atoms, hash);
 
         // Every threshold is a new search, so none is started while its slider is held.
@@ -5468,7 +5427,7 @@ struct QuantumChemistry : viamd::EventHandler {
             cp.gto_want = hash;
         }
         if (!cp.gto_job && cp.gto_have != cp.gto_want) {
-            cp.gto_job = gto_critical_point_job_start(state, cp.rho_min, cp.gto_use_gpu, cp.gto_want);
+            cp.gto_job = gto_critical_point_job_start(state, cp.rho_min, cp.certified, cp.gto_use_gpu, cp.gto_want);
             if (!cp.gto_job) {
                 // Logged by the start. Remembered, so it is not retried every frame.
                 cp.gto_have    = cp.gto_want;
@@ -5479,123 +5438,7 @@ struct QuantumChemistry : viamd::EventHandler {
         }
     }
 
-    // The discrete pipeline, once a frame while it is enabled: the density sampled onto a grid, the critical
-    // points of the samples (md_topo), then md_topo_simplify.
-    void update_critical_points_volume(ApplicationState& state) {
-        CriticalPoints& cp = critical_points;
-
-        // Update volume if required
-        const double samples_per_unit_length = (float)(volume_resolution_samples_per_angstrom[(int)cp.vol_res] * BOHR_TO_ANGSTROM);
-        md_grid_t grid = { 0 };
-#if USE_OABB_GRID
-        init_grid(&grid, oabb.orientation, oabb.center, oabb.extents, samples_per_unit_length);
-#else
-        init_grid(&grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, samples_per_unit_length);
-#endif
-
-        // Compute a hash of the current state
-        size_t frame_idx = (size_t)(state.animation.frame + 0.5);
-        uint64_t raw_hash = md_hash64(&grid, sizeof(grid), frame_idx);
-
-#if MD_ENABLE_GPU
-        // The run under way: the graph shown stays until its results are on the host. Cancelled (from the overlay),
-        // nothing is shown for its inputs, and they are not searched again until they change.
-        if (cp.vol_run && !cp.vol_run->task.running()) {
-            md_topo_extremum_graph_free(&cp.raw_graph);
-            if (cp.vol_run->task.status() == task_system::Status::Completed) {
-                md_topo_gpu_context_extract(&cp.raw_graph, cp.topo_ctx);
-            }
-            cp.raw_hash = cp.vol_run->hash;
-            delete cp.vol_run;
-            cp.vol_run = nullptr;
-        }
-
-        // A run of what is wanted now, once none is under way: again as soon as the last is in when every frame is
-        if (!cp.vol_run && (cp.raw_hash != raw_hash || cp.vol_per_frame)) {
-            // The density comes out of the attribute table, evaluated by the same code
-            // path a representation uses. The only thing special here is the tail: the
-            // topology pass reads what the density pass wrote, on the same stream, so
-            // the volume is never read back to the host at all.
-            // Ensure the topo context exists with the correct volume dimensions
-            uint32_t new_dims[3] = { (uint32_t)grid.dim[0], (uint32_t)grid.dim[1], (uint32_t)grid.dim[2] };
-            if (!cp.topo_ctx ||
-                cp.topo_dims[0] != new_dims[0] ||
-                cp.topo_dims[1] != new_dims[1] ||
-                cp.topo_dims[2] != new_dims[2])
-            {
-                md_topo_gpu_context_destroy(cp.topo_ctx);
-                cp.topo_ctx = md_topo_gpu_context_create(state.gpu_device, new_dims[0], new_dims[1], new_dims[2]);
-                cp.topo_dims[0] = new_dims[0];
-                cp.topo_dims[1] = new_dims[1];
-                cp.topo_dims[2] = new_dims[2];
-            }
-
-            bool started = false;
-            if (!cp.topo_ctx) {
-                MD_LOG_ERROR("Failed to create topo GPU context for electron density");
-            } else if (density_evaluate_to_gpu_volume(&state, grid, critical_points_density_path(state.mold.sys), nullptr, MD_GTO_OP_SET)) {
-                // Program order on the stream is the only dependency needed.
-                md_topo_gpu_record(state.gpu_stream, cp.topo_ctx, state.gpu_volume, &grid, 0.0f);
-                const md_gpu_sync_t done = md_gpu_stream_record(state.gpu_stream);
-                cp.vol_run = new VolumeCriticalPointRun();
-                cp.vol_run->hash = raw_hash;
-                cp.vol_run->task.start_steps(MD_STR_LIT("Critical points"), [done](double budget_ms) {
-                    if (budget_ms < 0.0) md_gpu_sync_wait(done);
-                    return md_gpu_sync_is_complete(done) ? task_system::Status::Completed : task_system::Status::Running;
-                });
-                started = true;
-            } else {
-                MD_LOG_ERROR("Failed to evaluate the electron density for critical points analysis");
-            }
-            if (!started) {
-                // logged: not tried again until the inputs change
-                md_topo_extremum_graph_free(&cp.raw_graph);
-                cp.raw_hash = raw_hash;
-            }
-        }
-#else
-        if (cp.raw_hash != raw_hash) {
-            cp.raw_hash = raw_hash;
-            md_topo_extremum_graph_free(&cp.raw_graph);
-            MD_LOG_ERROR("The critical points of the density are found on the GPU (md_gpu), which this build is without");
-        }
-#endif
-        raw_hash = cp.raw_hash;     // what the graph shown is of
-
-        uint64_t simp_hash = raw_hash;
-        if (cp.vol_simplify) {
-            simp_hash = md_hash64(&cp.vol_simp_threshold, sizeof(cp.vol_simp_threshold), raw_hash);
-        }
-
-        if (cp.simp_hash != simp_hash) {
-            cp.simp_hash = simp_hash;
-
-            md_topo_extremum_graph_free(&cp.simp_graph);
-            if (cp.vol_simplify && cp.raw_graph.num_vertices > 0) {
-                md_topo_simplify(&cp.simp_graph, &cp.raw_graph, cp.vol_simp_threshold, true);
-            } else {
-                md_topo_extremum_graph_copy(&cp.simp_graph, &cp.raw_graph);
-            }
-        }
-    }
-
-    // Once a frame: the search of the selected method while enabled, whether or not the window is open, so what
-    // is drawn follows the geometry and the orbitals.
-    void update_critical_points(ApplicationState& state) {
-        CriticalPoints& cp = critical_points;
-        if (!cp.enabled) {
-            // Switched off mid search: nothing is going to show the result.
-            if (cp.gto_job) critical_points_reset();
-            return;
-        }
-        if (cp.method == CriticalPoints::Method_Analytic) {
-            update_critical_points_gto(state);
-        } else {
-            update_critical_points_volume(state);
-        }
-    }
-
-    // Where the analytic search is: its progress and a cancel button while it runs, else its outcome and what it took
+    // Where the search is: its progress and a cancel button while it runs, else its outcome and what it took
     void draw_critical_points_gto_status() {
         CriticalPoints& cp = critical_points;
         if (cp.gto_job) {
@@ -5628,6 +5471,19 @@ struct QuantumChemistry : viamd::EventHandler {
             if (ImGui::SmallButton("Restart")) {
                 cp.gto_have = 0;
             }
+        } else if (!cp.gto_certified) {
+            if (info.consistent) {
+                ImGui::TextColored(IM_GREEN, "Checked");
+                ImGui::SetItemTooltip("The critical points agree with an independent count, place by place: the zeros of the\n"
+                                      "gradient on a lattice have the same sum of indices as the points found there.\n"
+                                      "It is a check, not a proof that none is missed: Certify gives that.");
+            } else {
+                ImGui::TextColored(amber, "Found, but %u place%s not add up", info.num_grid_open, info.num_grid_open == 1 ? " does" : "s do");
+                ImGui::SetItemTooltip("In these the critical points found do not agree with the sum of indices the gradient on a\n"
+                                      "lattice has there: some may be missing. Around an atom with a pseudopotential that is to\n"
+                                      "be expected, as the density of the valence electrons alone is nearly flat in its core.\n"
+                                      "Certify searches with a proof.");
+            }
         } else if (info.complete) {
             ImGui::TextColored(IM_GREEN, "Complete");
             ImGui::SetItemTooltip("Every critical point above the threshold is shown. Each was proven to be the only\n"
@@ -5639,16 +5495,24 @@ struct QuantumChemistry : viamd::EventHandler {
                                   "degenerate pair, such as a bond and a ring critical point about to annihilate.");
         }
         ImGui::SameLine();
-        if (info.used_gpu) {
-            ImGui::TextDisabled("%.2f s on the GPU, %llu cubes", cp.gto_seconds, (unsigned long long)info.num_box_evals);
+        char where[32] = "on the GPU";
+        if (!info.used_gpu) snprintf(where, sizeof(where), "on %u CPU threads", info.num_threads);
+        if (cp.gto_certified) {
+            ImGui::TextDisabled("%.2f s %s, %llu cubes", cp.gto_seconds, where, (unsigned long long)info.num_box_evals);
         } else {
-            ImGui::TextDisabled("%.2f s on %u CPU threads, %llu cubes", cp.gto_seconds, info.num_threads, (unsigned long long)info.num_box_evals);
+            ImGui::TextDisabled("%.2f s %s, %.0f k lattice points", cp.gto_seconds, where, (double)info.num_grid_points * 1.0e-3);
         }
         if (ImGui::BeginItemTooltip()) {
             // where the time went, to see which part to work on
             ImGui::Text("Setup: %.1f ms", info.ms_setup);
-            ImGui::Text("Octree sweep: %.1f ms", info.ms_sweep);
-            if (info.used_gpu) {
+            if (cp.gto_certified) {
+                ImGui::Text("Octree sweep: %.1f ms", info.ms_sweep);
+            } else {
+                ImGui::Text("Density on the lattice: %.1f ms", info.ms_grid);
+                ImGui::Text("Search between its points: %.1f ms", info.ms_grid_candidates);
+                ImGui::Text("Newton on the density (CPU, double): %.1f ms, %llu evaluations", info.ms_grid_polish, (unsigned long long)info.num_grid_point_evals);
+            }
+            if (cp.gto_certified && info.used_gpu) {
                 const double host = info.ms_sweep - info.ms_sweep_gpu_wait - info.ms_sweep_polish - info.ms_sweep_cpu;
                 ImGui::BulletText("GPU: %.1f ms, %llu cubes in %u dispatches", info.ms_sweep_gpu_wait, (unsigned long long)info.num_gpu_box_evals, info.num_gpu_dispatches);
                 ImGui::BulletText("Root polish (CPU, double): %.1f ms", info.ms_sweep_polish);
@@ -5657,8 +5521,8 @@ struct QuantumChemistry : viamd::EventHandler {
                 ImGui::BulletText("Other host work: %.1f ms", host > 0.0 ? host : 0.0);
             }
             ImGui::Text("Separatrices: %.1f ms", info.ms_separatrices);
-            ImGui::Text("Clusters: %.1f ms", info.ms_clusters);
-            if (info.used_gpu && info.num_escalated_boxes > 0) {
+            if (cp.gto_certified) ImGui::Text("Clusters: %.1f ms", info.ms_clusters);
+            if (cp.gto_certified && info.used_gpu && info.num_escalated_boxes > 0) {
                 ImGui::TextDisabled("Escalated: cubes too close to a critical point for fp32, finished in double on the CPU.");
             }
             ImGui::EndTooltip();
@@ -5708,7 +5572,7 @@ struct QuantumChemistry : viamd::EventHandler {
     void draw_critical_points_window_contents(ApplicationState& state) {
         CriticalPoints& cp = critical_points;
         const float em = ImGui::GetFontSize();
-        const md_topo_extremum_graph_t& graph = cp.simp_graph;
+        const md_topo_extremum_graph_t& graph = cp.graph;
 
         md_temp_scope_t temp = md_temp_begin();
         MD_DEFER { md_temp_end(temp); };
@@ -5717,48 +5581,24 @@ struct QuantumChemistry : viamd::EventHandler {
         ImGui::Checkbox("Enabled", &cp.enabled);
         ImGui::SetItemTooltip("Search the electron density for its critical points, and show them");
         ImGui::SameLine();
-        static const char* method_str[] = { "Analytic", "Volume" };
-        ImGui::SetNextItemWidth(6.5f * em);
-        if (ImGui::Combo("##Method", &cp.method, method_str, (int)MD_COUNTOF(method_str))) {
-            critical_points_reset();   // what is shown came from the other method
-        }
-        ImGui::SetItemTooltip("Analytic: searches the GTO density itself. Every critical point above the threshold is\n"
-                              "found and placed to numerical precision, with a proof that none was missed.\n"
-                              "Volume: samples the density onto a grid and finds critical points of the samples,\n"
-                              "placed no better than to the voxel.");
-        if (cp.method == CriticalPoints::Method_Analytic) {
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(8.0f * em);
-            ImGui::SliderFloat("##Density threshold", &cp.rho_min, 1.0e-5f, 1.0e-1f, "\xCF\x81 > %.1e", ImGuiSliderFlags_Logarithmic);
-            cp.rho_min_editing = ImGui::IsItemActive();
-            ImGui::SetItemTooltip("The density threshold: critical points where the total electron density is below this (au)\n"
-                                  "are neither searched for nor reported. A lower threshold searches a larger region and takes longer.");
+        ImGui::SetNextItemWidth(8.0f * em);
+        ImGui::SliderFloat("##Density threshold", &cp.rho_min, 1.0e-5f, 1.0e-1f, "\xCF\x81 > %.1e", ImGuiSliderFlags_Logarithmic);
+        cp.rho_min_editing = ImGui::IsItemActive();
+        ImGui::SetItemTooltip("The density threshold: critical points where the total electron density is below this (au)\n"
+                              "are neither searched for nor reported. A lower threshold searches a larger region and takes longer.");
+        ImGui::SameLine();
+        ImGui::Checkbox("Certify", &cp.certified);
+        ImGui::SetItemTooltip("Search with a proof that no critical point above the threshold is missed. A large molecule\n"
+                              "takes minutes, against a second or so without it. The points are placed to the same\n"
+                              "precision either way.");
 #if MD_ENABLE_GPU
-            if (state.gpu_device) {
-                ImGui::SameLine();
-                ImGui::Checkbox("GPU", &cp.gto_use_gpu);
-                ImGui::SetItemTooltip("On: the octree sweep runs on the GPU in fp32 with rounding margins, and the CPU polishes\n"
-                                      "the critical points in double. Off: everything runs on the CPU. Same result either way.");
-            }
-#endif
-        } else {
+        if (state.gpu_device) {
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(5.5f * em);
-            ImGui::Combo("##Resolution", (int*)&cp.vol_res, volume_resolution_str, (int)VolumeResolution::Count);
-            ImGui::SetItemTooltip("The resolution of the grid the density is sampled on");
-            ImGui::SameLine();
-            ImGui::Checkbox("Per frame", &cp.vol_per_frame);
-            ImGui::SetItemTooltip("Sample the density and extract the graph again every frame");
-            ImGui::SameLine();
-            ImGui::Checkbox("Simplify", &cp.vol_simplify);
-            ImGui::SetItemTooltip("Leave out the critical points below a density threshold, and duplicate saddles");
-            if (cp.vol_simplify) {
-                ImGui::SameLine();
-                ImGui::SetNextItemWidth(7.0f * em);
-                ImGui::SliderFloat("##Simplification threshold", &cp.vol_simp_threshold, 0.0f, 1.0E-2f, "\xCF\x81 > %.1e", ImGuiSliderFlags_Logarithmic);
-                ImGui::SetItemTooltip("The density below which critical points are left out (au)");
-            }
+            ImGui::Checkbox("GPU", &cp.gto_use_gpu);
+            ImGui::SetItemTooltip("On: the bulk of the search runs on the GPU in fp32, and the CPU polishes the critical\n"
+                                  "points in double. Off: everything runs on the CPU. Same result either way.");
         }
+#endif
 
         // --- how they are drawn, and the export at the end of the line
         ImGui::SetNextItemWidth(6.0f * em);
@@ -5780,7 +5620,7 @@ struct QuantumChemistry : viamd::EventHandler {
             }
             ImGui::EndDisabled();
             ImGui::SetItemTooltip("The critical points and the paths between them, every number at the precision it was\n"
-                                  "computed in: positions (bohr), density and, from the analytic search, the Hessian there.\n"
+                                  "computed in: positions (bohr), density and the Hessian there.\n"
                                   ".json for scripts, .vtp (VTK PolyData, as the Topology ToolKit writes a Morse-Smale\n"
                                   "complex) for ParaView");
         }
@@ -5791,9 +5631,7 @@ struct QuantumChemistry : viamd::EventHandler {
         }
 
         // --- where the search is
-        if (cp.method == CriticalPoints::Method_Analytic) {
-            draw_critical_points_gto_status();
-        }
+        draw_critical_points_gto_status();
 
         // --- the counts, as the legend of the markers: two by two
         uint32_t vertex_count[MD_TOPO_NUM_TYPES] = { 0 };
@@ -5828,7 +5666,7 @@ struct QuantumChemistry : viamd::EventHandler {
             CriticalPointColumn_Z,
             CriticalPointColumn_Count
         };
-        // The Laplacian where the producer has the Hessian (the analytic search)
+        // The Laplacian, of the Hessian
         const md_topo_vert_f64_t* f64 = graph.vertices_f64;
 
         uint32_t* row_indices = md_temp_alloc_array(temp, uint32_t, graph.num_vertices);
@@ -6019,18 +5857,19 @@ struct QuantumChemistry : viamd::EventHandler {
         MD_DEFER { md_file_close(&file); };
 
         CriticalPointsExport ex = {};
-        ex.graph     = &cp.simp_graph;
-        ex.analytic  = cp.method == CriticalPoints::Method_Analytic;
-        ex.rho_min   = cp.gto_rho_min;
-        ex.complete  = cp.gto_info.complete;
-        ex.cancelled = cp.gto_info.cancelled;
-        ex.field     = critical_points_density_path(state.mold.sys);
+        ex.graph      = &cp.graph;
+        ex.rho_min    = cp.gto_rho_min;
+        ex.certified  = cp.gto_certified;
+        ex.complete   = cp.gto_info.complete;
+        ex.consistent = cp.gto_info.consistent;
+        ex.cancelled  = cp.gto_info.cancelled;
+        ex.field      = critical_points_density_path(state.mold.sys);
         if (vtp) {
             critical_points_write_vtp(file, ex);
         } else {
             critical_points_write_json(file, ex);
         }
-        MD_LOG_INFO("Critical points: %u points and %u paths written to '" MD_STR_FMT "'", cp.simp_graph.num_vertices, cp.simp_graph.num_edges, MD_STR_ARG(path));
+        MD_LOG_INFO("Critical points: %u points and %u paths written to '" MD_STR_FMT "'", cp.graph.num_vertices, cp.graph.num_edges, MD_STR_ARG(path));
         return true;
     }
 

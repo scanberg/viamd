@@ -4869,14 +4869,6 @@ static bool density_tiles_prepare(ApplicationState* state, md_str_t density_path
     return density_gpu_tiles_prepare(state, density_path, slice) != 0;
 }
 
-static bool density_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
-                                  const md_attribute_slice_t* slice, md_gto_op_t op, md_gto_gpu_job_t** out_job);
-
-bool density_evaluate_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
-                                    const md_attribute_slice_t* slice, md_gto_op_t op) {
-    return density_to_gpu_volume(state, grid, density_path, slice, op, nullptr);
-}
-
 // out_job: the evaluation as a job (density_gpu_launch), when it is one; nullptr: launched
 static bool density_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
                                   const md_attribute_slice_t* slice, md_gto_op_t op, md_gto_gpu_job_t** out_job) {

@@ -3018,15 +3018,6 @@ bool density_evaluate_ready(ApplicationState* state, md_str_t density_path, cons
 // cannot, and what would be evaluated ahead of being asked for should not be asked for.
 bool gpu_volume_evaluation_available(const ApplicationState* state);
 
-#if MD_ENABLE_GPU
-// The first half of density_evaluate: evaluates into the DEVICE scratch volume (ApplicationState::
-// gpu_volume) and leaves it there, for a consumer which records another kernel over it on the same
-// stream instead of reading it back. False when the GPU backend is unavailable, in which case there
-// is no scratch volume to run anything over.
-bool density_evaluate_to_gpu_volume(ApplicationState* state, const md_grid_t& grid, md_str_t density_path,
-                                    const md_attribute_slice_t* slice, md_gto_op_t op);
-#endif
-
 // Points a representation at an attribute, and starts its colour scale out as fits the values: a
 // symmetric range on a diverging map for values on both sides of zero (a charge), the range of the
 // values on a sequential map otherwise. A colour map the user chose is kept; only the two defaults
