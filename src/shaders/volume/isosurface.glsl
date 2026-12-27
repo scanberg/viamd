@@ -1,6 +1,6 @@
-// What the isosurface shaders share, put between the #version and the text of each (and after its defines): the two raycasters,
-// isosurface.frag (exact) and isosurface_fast.frag (fast), and the meshes, isomesh.frag (which defines ISOMESH_PASS). So a
-// surface is lit and its isolines are painted alike, whichever of them draws it.
+// What the isosurface shaders share, put between the #version and the text of each (and after its defines): the raycaster,
+// isosurface.frag, and the meshes, isomesh.frag (which defines ISOMESH_PASS). So a surface is lit and its isolines are
+// painted alike, whichever of them draws it.
 
 const float PI     = 3.1415926535;
 const float INV_PI = 1.0 / PI;
@@ -29,7 +29,7 @@ layout(std140) uniform IsoUniforms {
     mat4  u_grad_offsets;       // columns 0-2: model space offsets for one voxel along view x, y, z
 
     vec3  u_clip_min;
-    float u_block_size;         // the exact mode: voxels per block side of u_tex_minmax; the fast mode: samples per voxel
+    float u_pad0;
     vec3  u_clip_max;
     float u_use_depth;
 
@@ -46,7 +46,7 @@ layout(std140) uniform IsoUniforms {
 
     float u_use_proxy;          // u_tex_entry / u_tex_exit hold the block proxy depths
     float u_entry_from_near;    // the near plane cuts the volume: rays start there, not at the proxy entry
-    float u_use_blocks;         // the exact mode: u_tex_minmax holds the block min/max grid
+    float u_pad1;
 
     vec3  u_ground_radiance;    // the environment below the horizon of the view
     float u_basic;              // 1: shade_basic, the basic model of the compose pass; the radiances are unused
@@ -389,25 +389,9 @@ vec3 gradient_view(vec3 p) {
         sample_volume(p + dz) - sample_volume(p - dz));
 }
 
-#if defined(USE_NORMALS)
-uniform sampler3D u_tex_normals;    // RGB10A2: the direction of the field's gradient, (n + 1) / 2, in world axes
-uniform mat3      u_normal_to_view; // world directions to view space (the inverse transpose of the view)
-#endif
-
-// The direction of the field's gradient at p in view space (not normalized): from the normals the evaluation made of
-// its analytic gradient where there are those (and they agree enough to filter to more than half a unit), else
-// gradient_view's differences a voxel apart
-vec3 surface_normal_view(vec3 p) {
-#if defined(USE_NORMALS)
-    vec3 n = texture(u_tex_normals, p).xyz * 2.0 - 1.0;
-    if (dot(n, n) > 0.25) return u_normal_to_view * n;
-#endif
-    return gradient_view(p);
-}
-
 // The normal of the surface at p, turned toward the eye (V)
 vec3 surface_normal(vec3 p, vec3 V) {
-    vec3  N  = surface_normal_view(p);
+    vec3  N  = gradient_view(p);
     float nl = length(N);
     N = (nl > 1e-20) ? N / nl : V;
     return (dot(N, V) < 0.0) ? -N : N;

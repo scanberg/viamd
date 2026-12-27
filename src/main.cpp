@@ -142,7 +142,7 @@ static md_allocator_i* frame_alloc = 0; // Linear allocator for scratch data whi
 static md_allocator_i* persistent_alloc = 0;
 
 
-// The main view's isosurface meshes (IsosurfaceRendering_Mesh): the running mean of their frames, and whether it has
+// The main view's isosurface meshes: the running mean of their frames, and whether it has
 // converged (the view is made until it has)
 static isomesh::Target iso_mesh_target;
 static bool iso_mesh_converged = true;
@@ -450,7 +450,7 @@ static float isoline_px_per_point(const ApplicationState* state);
 // The marks of the selected and highlighted atoms into the marks target (md_gl_marks_begin), unjittered
 static void draw_representations_marks(ApplicationState* state);
 static uint64_t opaque_scene_hash(const ApplicationState* state);
-// The isosurfaces drawn as meshes, of every representation that has it so (es_mesh_mode), for the frame
+// The isosurfaces drawn as meshes, of every representation whose field they are made of, for the frame
 struct IsoMeshSurfaces {
     md_array(isomesh::Surface) opaque = 0;
     md_array(isomesh::Surface) translucent = 0;
@@ -771,8 +771,6 @@ int main(int argc, char** argv) {
     // Application settings live in the ImGui .ini. Bind first, then initialize: that call
     // reads the file, so the bound values are current by the time the loop starts.
     app_settings::bind(MD_STR_LIT("keep_representations"), &state.settings.keep_representations);
-    app_settings::bind(MD_STR_LIT("exact_isosurfaces"), &state.settings.exact_isosurfaces);
-    app_settings::bind(MD_STR_LIT("isosurface_rendering"), &state.settings.isosurface_rendering);
     app_settings::bind(MD_STR_LIT("font_size"), &state.settings.font_size);
     app_settings::on_apply(apply_font_size, &state);
     // What the computer can handle, not what a figure looks like: kept per user as it is, never in a workspace
@@ -858,7 +856,7 @@ int main(int argc, char** argv) {
         // Potentials (surface fields). Kernels are made on first use, so this costs nothing until a
         // surface is coloured by one.
         md_gto_int_gpu_initialize(state.gpu_device);
-        // Isosurface meshes (the mesh rendering mode): kernels made on the first extraction
+        // Isosurface meshes: the kernels are made with the first fields on the device
         md_gto_iso_gpu_initialize(state.gpu_device);
     }
 #endif
@@ -1793,9 +1791,6 @@ int main(int argc, char** argv) {
 
         md_gpu_texture_destroy(state.gpu_volume);
         if (state.gpu_plane) md_gpu_texture_destroy(state.gpu_plane);
-        if (state.gpu_grad) md_gpu_texture_destroy(state.gpu_grad);
-        if (state.gpu_normals) md_gpu_texture_destroy(state.gpu_normals);
-        state.gpu_grad = state.gpu_normals = nullptr;
         state.gpu_plane = nullptr;
         state.gpu_volume = nullptr;
         state.gpu_stream = nullptr;
@@ -2316,32 +2311,6 @@ static void draw_main_menu(ApplicationState* data) {
                 prop::section_end();
             }
             machine_dirty |= aa_toggled;
-
-            if (prop::section("Isosurfaces", false)) {
-                int rendering = MD_CLAMP(data->settings.isosurface_rendering, 0, 1);
-                prop::row("panels", "How the isosurfaces of the Orbital Grid and Transition Analysis panels are drawn\n"
-                                    "(a Field representation has its own, in its Surface section).\n"
-                                    "Ray Casting: the surfaces are found in the evaluated volume, ray by ray, every frame.\n"
-                                    "Mesh: extracted as triangle meshes from the field itself, drawn with stochastic\n"
-                                    "transparency refined over the frames while the view is still.");
-                if (ImGui::Combo("##rendering", &rendering, "Ray Casting\0Mesh\0")) {
-                    data->settings.isosurface_rendering = rendering;
-                    app_settings::mark_dirty();
-                }
-                // Also for the volumes that are ray cast in either mode (from scripts)
-                int iso_mode = data->settings.exact_isosurfaces ? 1 : 0;
-                prop::row("intersection", "How ray cast isosurfaces are found, of every representation and window that ray casts them.\n"
-                                          "Fast: samples the volume once per voxel along each ray. Parts of a surface thinner than\n"
-                                          "about a voxel can be missed, and up close or at grazing angles the sampling can show;\n"
-                                          "a finer volume resolution makes both smaller.\n"
-                                          "Exact: intersects every cell a ray passes through, so nothing is missed and the surfaces\n"
-                                          "do not depend on any sampling. Roughly twice the GPU time of Fast.");
-                if (ImGui::Combo("##intersection", &iso_mode, "Fast\0Exact\0")) {
-                    data->settings.exact_isosurfaces = iso_mode == 1;
-                    app_settings::mark_dirty();
-                }
-                prop::section_end();
-            }
 
             prop::end();
             if (machine_dirty) {
@@ -8556,7 +8525,6 @@ static uint64_t opaque_scene_hash(const ApplicationState* state) {
                 const uint64_t version = es.density_vol.tex_id ? volume::data_version(es.density_vol.tex_id) : 0;
                 h = md_hash64(iso.values, sizeof(float) * iso.count, h ^ iso.count);
                 h = md_hash64(&version, sizeof(version), h);
-                h = md_hash64(&es.rendering, sizeof(es.rendering), h);
                 h = md_hash64(&es.coloring, sizeof(es.coloring), h);
                 h = md_hash64(&es.col_hash, sizeof(es.col_hash), h);
             }
@@ -8618,7 +8586,7 @@ static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* sta
         Representation& rep = state->representation.reps[i];
         if (rep.type != RepresentationType::ElectronicStructure || !representation_shown(*state, rep) || !rep.type_is_valid) continue;
         ElectronicStructureRepresentation& es = rep.electronic_structure;
-        if (es.display != ElectronicStructureDisplay::Isosurface || !es_mesh_mode(state, es)) continue;
+        if (es.display != ElectronicStructureDisplay::Isosurface || !electronic_structure_source_meshable(es.shown.source)) continue;
 
         IsoDesc iso;
         electronic_structure_iso_desc_init(&iso, es);
@@ -8688,10 +8656,10 @@ static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSu
     return isomesh::render(&iso_mesh_target, desc, &iso_mesh_converged);
 }
 
-// Whether the isosurfaces of a representation are raycast through its volume: those not drawn as meshes
+// Whether the isosurfaces of a representation are raycast through its volume: those of the fields meshes are not made of
 static bool isosurfaces_are_raycast(const ApplicationState* state, const Representation& rep) {
     return rep.type == RepresentationType::ElectronicStructure && representation_shown(*state, rep) &&
-           rep.electronic_structure.display == ElectronicStructureDisplay::Isosurface && !es_mesh_mode(state, rep.electronic_structure);
+           rep.electronic_structure.display == ElectronicStructureDisplay::Isosurface && !electronic_structure_source_meshable(rep.electronic_structure.shown.source);
 }
 
 // They, or some of them (iso, which has to outlive the desc), without a target
@@ -8708,7 +8676,6 @@ static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, Electronic
             .color_volume = es->color_vol.tex_id,
             .field_volume = use_field ? es->field_vol.tex_id : 0,
             .field_colormap = use_field ? surface_field_colormap_texture(&es->field_vol, es->field_map.colormap) : 0,
-            .normal_volume = es_normals_of(es->density_vol.tex_id),
         },
         .matrix = {
             .model = es->density_vol.texture_to_world,
@@ -8727,7 +8694,6 @@ static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, Electronic
             .optical_densities = iso.optical_densities,
             .use_color_volume = es->coloring == SurfaceColoring::AtomColors,
             .use_field = use_field,
-            .exact = state->settings.exact_isosurfaces,
         },
         .field = {
             .range_beg = es->field_map.range_beg,

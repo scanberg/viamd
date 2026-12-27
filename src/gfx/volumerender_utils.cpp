@@ -123,21 +123,12 @@ static const char* iso_variant_defines[IsoVariant_Count] = {
     "#define USE_FIELD",
 };
 
-// Each variant with and without normals of their own (texture.normal_volume, USE_NORMALS), over the scene and into the
-// G-buffer (OPAQUE)
-static constexpr int ISO_PROGRAM_COUNT = 4 * IsoVariant_Count;
+// Each variant over the scene and into the G-buffer (OPAQUE)
+static constexpr int ISO_PROGRAM_COUNT = 2 * IsoVariant_Count;
 
-static int iso_program_index(IsoVariant variant, bool normals, bool opaque) {
-    return variant + (normals ? IsoVariant_Count : 0) + (opaque ? 2 * IsoVariant_Count : 0);
+static int iso_program_index(IsoVariant variant, bool opaque) {
+    return variant + (opaque ? IsoVariant_Count : 0);
 }
-
-// How the rays find the surfaces: isosurface_fast.frag samples once per voxel, isosurface.frag intersects
-// every cell exactly. Both read the same IsoUniforms.
-enum IsoMode {
-    IsoMode_Fast,
-    IsoMode_Exact,
-    IsoMode_Count
-};
 
 struct IsoProgram {
     GLuint program = 0;
@@ -152,15 +143,12 @@ struct IsoProgram {
     GLint  loc_tex_field_colormap = -1;
     GLint  loc_tex_entry = -1;
     GLint  loc_tex_exit = -1;
-    GLint  loc_tex_minmax = -1;
     GLint  loc_isoline_count = -1;
     GLint  loc_isoline_values = -1;
     GLint  loc_isoline_hover = -1;
     GLint  loc_isoline_hover_value = -1;
     GLint  loc_isoline_width = -1;
     GLint  loc_field_grad_scale = -1;
-    GLint  loc_tex_normals = -1;
-    GLint  loc_normal_to_view = -1;
     GLint  block_index = -1;
 };
 
@@ -171,7 +159,7 @@ struct IsoUniformData {
     md_float4x4_t grad_offsets;
 
     md_float3_t clip_min;
-    float  block_size;      // exact: voxels per block side of the block grid; fast: samples per voxel
+    float  pad0;
     md_float3_t clip_max;
     float  use_depth;
 
@@ -188,8 +176,7 @@ struct IsoUniformData {
 
     float  use_proxy;
     float  entry_from_near;
-    float  use_blocks;
-    float  pad;             // std140 starts a vec3 at a multiple of 16 bytes
+    float  pad1[2];         // std140 starts a vec3 at a multiple of 16 bytes
 
     md_float3_t ground_radiance;
     float  basic;           // 1: the basic model (MD_GL_SHADING_BASIC)
@@ -222,8 +209,8 @@ struct BlockGrid {
 };
 
 static struct {
-    IsoProgram prog[IsoMode_Count][ISO_PROGRAM_COUNT];          // compiled on first use
-    bool       prog_failed[IsoMode_Count][ISO_PROGRAM_COUNT];
+    IsoProgram prog[ISO_PROGRAM_COUNT];         // compiled on first use
+    bool       prog_failed[ISO_PROGRAM_COUNT];
     GLuint ubo = 0;
     GLuint fbo = 0;
     GLuint vao = 0;     // empty: full screen triangle and proxy boxes both come from gl_VertexID
@@ -279,49 +266,43 @@ static bool iso_program_setup(IsoProgram* p, GLuint v_shader, md_str_t source, m
     p->loc_tex_field_colormap = glGetUniformLocation(prog, "u_tex_field_colormap");
     p->loc_tex_entry          = glGetUniformLocation(prog, "u_tex_entry");
     p->loc_tex_exit           = glGetUniformLocation(prog, "u_tex_exit");
-    p->loc_tex_minmax         = glGetUniformLocation(prog, "u_tex_minmax");
     p->loc_isoline_count       = glGetUniformLocation(prog, "u_isoline_count");
     p->loc_isoline_values      = glGetUniformLocation(prog, "u_isoline_values");
     p->loc_isoline_hover       = glGetUniformLocation(prog, "u_isoline_hover");
     p->loc_isoline_hover_value = glGetUniformLocation(prog, "u_isoline_hover_value");
     p->loc_isoline_width       = glGetUniformLocation(prog, "u_isoline_width");
     p->loc_field_grad_scale    = glGetUniformLocation(prog, "u_field_grad_scale");
-    p->loc_tex_normals         = glGetUniformLocation(prog, "u_tex_normals");
-    p->loc_normal_to_view      = glGetUniformLocation(prog, "u_normal_to_view");
     p->block_index            = glGetUniformBlockIndex(prog, "IsoUniforms");
     return true;
 }
 
-static void iso_program_compile(int mode, int index, GLuint v_shader) {
-    const md_str_t source = (mode == IsoMode_Exact) ? md_str_t{(const char*)isosurface_frag,      isosurface_frag_size}
-                                                 : md_str_t{(const char*)isosurface_fast_frag, isosurface_fast_frag_size};
-    const bool normals = (index / IsoVariant_Count) & 1;
-    const bool opaque  = (index / IsoVariant_Count) & 2;
+static void iso_program_compile(int index, GLuint v_shader) {
+    const md_str_t source = {(const char*)isosurface_frag, isosurface_frag_size};
+    const bool opaque = index >= IsoVariant_Count;
     md_temp_scope_t temp = md_temp_begin();
     md_allocator_i* alloc = md_temp_allocator(temp);
     const char*    variant = iso_variant_defines[index % IsoVariant_Count];
-    const md_str_t output  = opaque ? md_gl_gbuffer_glsl() : md_str_t{};
+    const md_str_t output  = opaque ? md_gl_gbuffer_glsl() : MD_STR_LIT("");
     const md_str_t shared  = {(const char*)isosurface_glsl, isosurface_glsl_size - 1};      // without its terminating zero
-    const md_str_t defines = md_alloc_printf(alloc, "%s\n%s\n%s\n" MD_STR_FMT "\n" MD_STR_FMT, variant, normals ? "#define USE_NORMALS" : "",
-                                             opaque ? "#define OPAQUE" : "", MD_STR_ARG(output), MD_STR_ARG(shared));
-    if (!iso_program_setup(&iso.prog[mode][index], v_shader, source, defines)) {
-        MD_LOG_ERROR("Isosurface shader compilation failed (%s mode, \"%s\"%s%s), keeping the previous program", mode == IsoMode_Exact ? "exact" : "fast",
-                     variant, normals ? ", normals" : "", opaque ? ", opaque" : "");
+    const md_str_t defines = md_alloc_printf(alloc, "%s\n%s\n" MD_STR_FMT "\n" MD_STR_FMT, variant, opaque ? "#define OPAQUE" : "", MD_STR_ARG(output),
+                                             MD_STR_ARG(shared));
+    if (!iso_program_setup(&iso.prog[index], v_shader, source, defines)) {
+        MD_LOG_ERROR("Isosurface shader compilation failed (\"%s\"%s), keeping the previous program", variant, opaque ? ", opaque" : "");
     }
-    iso.prog_failed[mode][index] = iso.prog[mode][index].program == 0;
+    iso.prog_failed[index] = iso.prog[index].program == 0;
     md_temp_end(temp);
 }
 
-// The program of a mode and an iso_program_index, compiled the first time it is asked for; NULL if it does not compile
-static const IsoProgram* iso_program_get(int mode, int index) {
-    IsoProgram& p = iso.prog[mode][index];
-    if (!p.program && !iso.prog_failed[mode][index]) {
+// The program of an iso_program_index, compiled the first time it is asked for; NULL if it does not compile
+static const IsoProgram* iso_program_get(int index) {
+    IsoProgram& p = iso.prog[index];
+    if (!p.program && !iso.prog_failed[index]) {
         GLuint v_shader = gl::compile_shader_from_source(v_shader_src_fs_quad, GL_VERTEX_SHADER);
         if (v_shader) {
-            iso_program_compile(mode, index, v_shader);
+            iso_program_compile(index, v_shader);
             glDeleteShader(v_shader);
         } else {
-            iso.prog_failed[mode][index] = true;
+            iso.prog_failed[index] = true;
         }
     }
     return p.program ? &p : NULL;
@@ -334,12 +315,10 @@ static void iso_initialize() {
         return;
     }
     // Programs already made are rebuilt (a reinitialize picks up shader changes); the others wait until used
-    for (int m = 0; m < IsoMode_Count; ++m) {
-        for (int v = 0; v < ISO_PROGRAM_COUNT; ++v) {
-            iso.prog_failed[m][v] = false;
-            if (iso.prog[m][v].program) {
-                iso_program_compile(m, v, v_shader);
-            }
+    for (int v = 0; v < ISO_PROGRAM_COUNT; ++v) {
+        iso.prog_failed[v] = false;
+        if (iso.prog[v].program) {
+            iso_program_compile(v, v_shader);
         }
     }
 
@@ -726,15 +705,7 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
     // A field takes the place of the colour volume: the two are alternatives, never both
     const bool use_field        = desc.iso.use_field && desc.texture.field_volume && desc.texture.field_colormap;
     const bool use_color_volume = !use_field && desc.iso.use_color_volume && desc.texture.color_volume;
-    const bool use_normals      = desc.texture.normal_volume != 0;
-    const int index = iso_program_index(use_field ? IsoVariant_Field : use_color_volume ? IsoVariant_ColorVolume : IsoVariant_Uniform, use_normals, opaque);
-    int mode = desc.iso.exact ? IsoMode_Exact : IsoMode_Fast;
-    const IsoProgram* pp = iso_program_get(mode, index);
-    if (!pp) {
-        // The other mode rather than nothing
-        mode = (mode == IsoMode_Exact) ? IsoMode_Fast : IsoMode_Exact;
-        pp = iso_program_get(mode, index);
-    }
+    const IsoProgram* pp = iso_program_get(iso_program_index(use_field ? IsoVariant_Field : use_color_volume ? IsoVariant_ColorVolume : IsoVariant_Uniform, opaque));
 
     int dim[3] = {};
     if (!pp || !gl::get_texture_dim(dim, desc.texture.density_volume) || dim[0] <= 0 || dim[1] <= 0 || dim[2] <= 0) {
@@ -774,7 +745,6 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
     data.model_to_view     = model_to_view;
     data.grad_offsets      = view_to_model * md_float4x4_scale(h, h, h);
     data.clip_min          = desc.clip_volume.min;
-    data.block_size        = 1.0f;
     data.clip_max          = desc.clip_volume.max;
     data.use_depth         = desc.render_target.depth && !opaque ? 1.0f : 0.0f;     // the G-buffer's by the depth test
     const md_gl_shading_t& look = desc.shading.look;
@@ -799,20 +769,14 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
     const SavedState saved = save_state();
 
     PUSH_GPU_SECTION("ISOSURFACES")
-    // Empty space: the blocks that can hold one of these surfaces, drawn as boxes for the span of every ray,
-    // and walked by the raycaster to cross the others in one step
+    // Empty space: the blocks that can hold one of these surfaces, drawn as boxes for the span of every ray
     bool use_proxy = false;
     const BlockGrid* grid = count > 0 ? block_grid_update(desc.texture.density_volume, dim) : NULL;
     if (grid) {
         use_proxy = proxy_render(*grid, model_to_clip, desc.clip_volume.min, desc.clip_volume.max, values, tau, count,
                                  (int)desc.render_target.width, (int)desc.render_target.height);
-        data.block_size = (float)grid->block_size;
     }
     data.use_proxy  = use_proxy ? 1.0f : 0.0f;
-    data.use_blocks = grid ? 1.0f : 0.0f;
-    if (mode == IsoMode_Fast) {
-        data.block_size = 1.0f;     // samples per voxel
-    }
 
     bool bound = true;
     if (opaque) {
@@ -855,12 +819,6 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
         glBindTexture(GL_TEXTURE_2D, use_proxy ? iso.proxy.tex_entry : 0);
         glActiveTexture(GL_TEXTURE6);
         glBindTexture(GL_TEXTURE_2D, use_proxy ? iso.proxy.tex_exit : 0);
-        glActiveTexture(GL_TEXTURE7);
-        glBindTexture(GL_TEXTURE_3D, grid ? grid->minmax : 0);
-        if (use_normals) {
-            glActiveTexture(GL_TEXTURE8);
-            glBindTexture(GL_TEXTURE_3D, desc.texture.normal_volume);
-        }
         glActiveTexture(GL_TEXTURE0);
 
         glUseProgram(p.program);
@@ -872,14 +830,6 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
         if (p.loc_tex_field_colormap != -1) glUniform1i(p.loc_tex_field_colormap, 4);
         glUniform1i(p.loc_tex_entry, 5);
         glUniform1i(p.loc_tex_exit,  6);
-        glUniform1i(p.loc_tex_minmax, 7);
-        if (p.loc_tex_normals != -1) {
-            // the normals are directions in the space model maps to: to view space by the inverse transpose of view
-            const md_float4x4_t n = md_float4x4_transpose(md_float4x4_inverse(desc.matrix.view));
-            const float m3[9] = { n.elem[0][0], n.elem[0][1], n.elem[0][2], n.elem[1][0], n.elem[1][1], n.elem[1][2], n.elem[2][0], n.elem[2][1], n.elem[2][2] };
-            glUniform1i(p.loc_tex_normals, 8);
-            glUniformMatrix3fv(p.loc_normal_to_view, 1, GL_FALSE, m3);
-        }
         glUniform1fv(p.loc_iso_values, count, values);
         glUniform4fv(p.loc_iso_colors, count, (const float*)colors);
         glUniform1fv(p.loc_iso_tau,    count, tau);
@@ -921,12 +871,6 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE6);
         glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE7);
-        glBindTexture(GL_TEXTURE_3D, 0);
-        if (use_normals) {
-            glActiveTexture(GL_TEXTURE8);
-            glBindTexture(GL_TEXTURE_3D, 0);
-        }
         glActiveTexture(GL_TEXTURE0);
     }
     POP_GPU_SECTION()

@@ -63,12 +63,8 @@ void compute_point_color_volume(uint32_t vol_texture, const int volume_dim[3], c
 // Up to 8 isovalues, each a surface with its own colour and an optional optical density (tau): how fast what
 // lies inside that surface fades to its colour with the depth beneath it. The surfaces are those of the trilinearly
 // interpolated field. A point is inside the surface of value v when the density d >= v (v >= 0) or d <= v
-// (v < 0). Two ways to find them along a ray (iso.exact):
-//  - fast: one filtered sample per voxel, crossings refined between samples. A part of a surface thinner
-//    than about a voxel along the ray can be missed, and up close or at grazing angles the sampling can
-//    show. A finer volume makes both smaller.
-//  - exact: every cell the ray passes through is intersected exactly, so no part of a surface is missed
-//    and where a crossing lies does not depend on any sampling. Roughly twice the cost of fast.
+// (v < 0). The rays take one filtered sample per voxel, crossings refined between samples: a part of a surface thinner
+// than about a voxel along the ray can be missed.
 //
 // The output is linear, premultiplied radiance with coverage in alpha, blended over the target with
 // (ONE, ONE_MINUS_SRC_ALPHA). It is meant for an HDR target (RGBA16F) that is composited over the
@@ -88,10 +84,6 @@ struct IsoRenderDesc {
         uint32_t color_volume   = 0;    // optional, see iso.use_color_volume
         uint32_t field_volume   = 0;    // the box of density_volume at any resolution, see iso.use_field
         uint32_t field_colormap = 0;    // 2D, N x 1
-        // optional: RGB10A2, of density_volume's dimensions, the direction of the field's gradient at each voxel in
-        // the axes of the space matrix.model maps to, as (n + 1) / 2 (md_gto_gpu_gradient_pack). The surfaces' normals
-        // are then those, filtered, rather than the volume's differences a voxel apart (where they are near 0, those).
-        uint32_t normal_volume  = 0;
     } texture;
 
     struct {
@@ -113,7 +105,6 @@ struct IsoRenderDesc {
         const float* optical_densities = NULL;  // optional, 0 per surface when not given
         bool use_color_volume = false;          // the surfaces take their colour from the colour volume instead of iso.colors
         bool use_field = false;                 // the surfaces are coloured by the field volume through the field colormap, over field.range_*
-        bool exact = false;                     // exact intersection instead of one sample per voxel, see above
     } iso;
 
     // The range of the field the colour map spans, when iso.use_field

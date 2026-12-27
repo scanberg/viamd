@@ -1393,7 +1393,7 @@ void electronic_structure_meshes_update(ApplicationState* state, Representation*
     // as draw_representations_transparent_mesh draws them
     if (rep->type != RepresentationType::ElectronicStructure || !rep->type_is_valid || !representation_shown(*state, *rep)) return;
     ElectronicStructureRepresentation& es = rep->electronic_structure;
-    if (!es_mesh_mode(state, es) || state->mold.sys.atom.count == 0) return;
+    if (!electronic_structure_source_meshable(es.shown.source) || state->mold.sys.atom.count == 0) return;
     if (es.display != ElectronicStructureDisplay::Isosurface) return;
     IsoDesc iso;
     electronic_structure_iso_desc_init(&iso, es);

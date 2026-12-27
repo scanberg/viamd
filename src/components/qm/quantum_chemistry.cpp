@@ -498,7 +498,7 @@ enum OrbitalColumn {
     OrbitalColumn_EneBeta,
 };
 
-// The panels' isosurfaces as meshes (IsosurfaceRendering_Mesh): a field per panel, all extracted together
+// The panels' isosurfaces, as meshes: a field per panel, all extracted together
 // (iso_meshes.h), and the running mean of each panel's image
 struct PanelMeshes {
     static constexpr int MAX = (int)ISO_MESHES_MAX_SLOTS;
@@ -581,88 +581,6 @@ static void panel_meshes_update(PanelMeshes* pm, ApplicationState* state, double
     geometry.atom_xyz = pm->xyz.data();
     geometry.num_atoms = pm->xyz.size();
     iso_meshes_update(&pm->meshes, state, slots, n, iso_meshes_cell_size(VolumeResolution::Mid), key, &geometry);
-}
-
-// The panels' fields as volumes, for their isosurfaces to be raycast from. Each is evaluated into a volume of its own and
-// takes the place of the one shown once it is there, so what a panel shows is always of what it says it is: nothing, or
-// of the atoms where they were a moment ago.
-struct PanelVolumes {
-    static constexpr int MAX = 16;
-    struct Slot {
-        Volume   vol = {};
-        uint64_t what = 0;          // what its values are of, 0: nothing (as after a failure)
-        uint64_t where = 0;         // and where: the atoms' positions and the grid
-        Volume   next = {};         // on its way
-        uint64_t next_what = 0;
-        uint64_t next_where = 0;
-    } slot[MAX];
-};
-
-static void panel_volumes_free(PanelVolumes* pv, ApplicationState* state) {
-    bool any = false;
-    for (PanelVolumes::Slot& s : pv->slot) {
-        any |= s.vol.tex_id || s.next.tex_id;
-        gpu_volume_job_cancel(state, s.next.tex_id);
-    }
-    if (!any) return;
-    gpu_volume_jobs_drain(state);       // nothing may land in a texture that is gone
-    for (PanelVolumes::Slot& s : pv->slot) {
-        if (s.vol.tex_id)  gl::free_texture(&s.vol.tex_id);
-        if (s.next.tex_id) gl::free_texture(&s.next.tex_id);
-    }
-    *pv = {};
-}
-
-// Brings the panels' volumes to what they show (what[i], 0: none) at the atoms where they are, over grid. evaluate(i, vol)
-// puts panel i's into vol: 1 when it is on its way, 0 when it would have to wait (asked again next frame), -1 when it
-// failed.
-template <typename F>
-static void panel_volumes_update(PanelVolumes* pv, ApplicationState* state, const uint64_t (&what)[PanelVolumes::MAX], const md_grid_t& grid, F evaluate) {
-    const uint64_t where = md_hash64(&grid, sizeof(grid), atom_positions_hash(*state));
-    for (PanelVolumes::Slot& s : pv->slot) {
-        if (!s.next_what || gpu_volume_job_in_flight(state, s.next.tex_id)) continue;
-        ImSwap(s.vol, s.next);          // there
-        s.what = s.next_what;
-        s.where = s.next_where;
-        s.next_what = 0;
-        gl::free_texture(&s.next.tex_id);
-        s.next = {};
-    }
-    // One which is another panel's now goes there rather than being evaluated again
-    for (int i = 0; i < PanelVolumes::MAX; ++i) {
-        const auto of = [&](int k, uint64_t w) { return pv->slot[k].what == w || pv->slot[k].next_what == w; };
-        if (!what[i] || of(i, what[i])) continue;
-        for (int j = 0; j < PanelVolumes::MAX; ++j) {
-            if (of(j, what[i]) && !(what[j] && of(j, what[j]))) {
-                ImSwap(pv->slot[i], pv->slot[j]);
-                break;
-            }
-        }
-    }
-    for (int i = 0; i < PanelVolumes::MAX; ++i) {
-        PanelVolumes::Slot& s = pv->slot[i];
-        if (!what[i] || (s.what == what[i] && s.where == where)) continue;
-        // One on its way lands first, also where the atoms have moved since: those that keep moving would else show none
-        if (s.next_what == what[i]) continue;
-        const int r = evaluate(i, &s.next);
-        if (r > 0) {
-            s.next_what = what[i];
-            s.next_where = where;
-        } else if (r < 0) {
-            MD_LOG_ERROR("Panel %d: its volume could not be evaluated", i);
-            s.next_what = 0;
-            s.what = what[i];           // not again until it is of something else, or the atoms move
-            s.where = where;
-            if (s.vol.tex_id) gl::free_texture(&s.vol.tex_id);
-            s.vol = {};
-        }
-    }
-}
-
-// Panel i's volume, if there is one of what it shows
-static const Volume* panel_volume(const PanelVolumes& pv, int i, uint64_t what) {
-    const PanelVolumes::Slot& s = pv.slot[i];
-    return what && s.what == what && s.vol.tex_id ? &s.vol : nullptr;
 }
 
 // Panel i's surfaces: the positive sheet in colors[0], the negative one in colors[1]
@@ -1617,8 +1535,7 @@ struct QuantumChemistry : viamd::EventHandler {
         int  sort_column    = OrbitalColumn_Idx;
         bool sort_ascending = false;
 
-        PanelMeshes mesh = {};          // of the orbitals, or
-        PanelVolumes volumes = {};      // where the isosurfaces are raycast
+        PanelMeshes mesh = {};          // of the orbitals
 
         IsoDesc iso = {
             .count = 2,
@@ -1638,8 +1555,7 @@ struct QuantumChemistry : viamd::EventHandler {
         bool show_window = false;
         ViewPanels panels = {};         // The isosurfaces of a density each
         uint64_t render_hash = 0;       // of everything the panels were last rendered from: they are redrawn when it changes
-        PanelMeshes mesh = {};          // of the densities, or
-        PanelVolumes volumes = {};      // where the isosurfaces are raycast
+        PanelMeshes mesh = {};          // of the densities
 
         int sel_nto_idx = -1;
 
@@ -2216,8 +2132,6 @@ struct QuantumChemistry : viamd::EventHandler {
                 if (app) {
                     panel_meshes_free(&orb.mesh, app);
                     panel_meshes_free(&nto.mesh, app);
-                    panel_volumes_free(&orb.volumes, app);
-                    panel_volumes_free(&nto.volumes, app);
                 }
                 ctv_free();
                 view_panels_free(&orb.panels);
@@ -2755,8 +2669,6 @@ struct QuantumChemistry : viamd::EventHandler {
         if (app) {
             panel_meshes_free(&orb.mesh, app);
             panel_meshes_free(&nto.mesh, app);
-            panel_volumes_free(&orb.volumes, app);
-            panel_volumes_free(&nto.volumes, app);
         }
         orb = QuantumChemistry::Orb{};
         nto = QuantumChemistry::Nto{};
@@ -3044,18 +2956,6 @@ struct QuantumChemistry : viamd::EventHandler {
     bool evaluate_mo(ApplicationState& state, uint32_t vol_tex, const md_grid_t& grid, SpinChannel mo_type, size_t mo_idx, bool magnitude) {
         const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)mo_idx);
         return orbital_evaluate(&state, vol_tex, grid, mo_path(mo_type), &slice, magnitude);
-    }
-
-    // The grid the panels' volumes are evaluated on: about the atoms where they are
-    md_grid_t panel_volume_grid() const {
-        const double samples_per_unit_length = DEFAULT_SAMPLES_PER_ANGSTROM * BOHR_TO_ANGSTROM;
-        md_grid_t grid = {};
-#if USE_AABB_GRID
-        init_grid(&grid, md_float3x3_ident(), aabb.min_ext, aabb.max_ext, samples_per_unit_length);
-#else
-        init_grid(&grid, oabb.orientation, oabb.min_ext, oabb.max_ext, samples_per_unit_length);
-#endif
-        return grid;
     }
 
     // One excited state's attachment, detachment or difference density: from its tiles, made of the state's factors
@@ -8338,25 +8238,12 @@ struct QuantumChemistry : viamd::EventHandler {
                 }
             }
 
-            // The mesh rendering mode: each panel's orbital as a field, the meshes of all of them extracted together.
-            // Else its volume, evaluated as there are slots for it and raycast.
-            const bool mesh_mode = state.settings.isosurface_rendering == IsosurfaceRendering_Mesh;
-            if (mesh_mode) {
-                panel_volumes_free(&orb.volumes, &state);
-                panel_meshes_fields(&orb.mesh, &state, panel_what, [&](int i) {
-                    const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)panel_mo_idx[i]);
-                    return iso_field_create_orbital(&state, mo_path(panel_mo_type[i]), &slice);
-                });
-                panel_meshes_update(&orb.mesh, &state, fabs((double)orb.iso.values[0]), MD_GTO_ISO_SHEET_BOTH);
-            } else {
-                if (orb.mesh.meshes.key || orb.mesh.positions) panel_meshes_free(&orb.mesh, &state);
-                const md_grid_t grid = panel_volume_grid();
-                panel_volumes_update(&orb.volumes, &state, panel_what, grid, [&](int i, Volume* vol) {
-                    if (!orbital_evaluate_ready(&state)) return 0;
-                    init_volume(vol, grid);
-                    return evaluate_mo(state, vol->tex_id, grid, panel_mo_type[i], panel_mo_idx[i], false) ? 1 : -1;
-                });
-            }
+            // Each panel's orbital as a field, the meshes of all of them extracted together
+            panel_meshes_fields(&orb.mesh, &state, panel_what, [&](int i) {
+                const md_attribute_slice_t slice = md_attribute_slice_1((uint32_t)panel_mo_idx[i]);
+                return iso_field_create_orbital(&state, mo_path(panel_mo_type[i]), &slice);
+            });
+            panel_meshes_update(&orb.mesh, &state, fabs((double)orb.iso.values[0]), MD_GTO_ISO_SHEET_BOTH);
 
             ImVec2 canvas_sz = ImMax(ImVec2(50.0f, 50.0f), ImGui::GetContentRegionAvail());   // Resize canvas to what's available
 
@@ -8523,30 +8410,21 @@ struct QuantumChemistry : viamd::EventHandler {
             const float aspect_ratio = orb_win_sz.x / orb_win_sz.y;
             md_float4x4_t view_mat = camera_world_to_view_matrix(orb.camera);
             md_float4x4_t proj_mat = camera_view_to_clip_matrix_persp(orb.camera, aspect_ratio);
-            md_float4x4_t inv_proj_mat = camera_clip_to_view_matrix_persp(orb.camera, aspect_ratio);
 
             // The panels are only redrawn when something they show changed, or while their meshes are refined
             // over the frames: a static grid costs nothing
             uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), view_panels_hash(state));
             {
-                render_hash = md_hash64(&state.settings.isosurface_rendering, sizeof(state.settings.isosurface_rendering), render_hash);
-                if (mesh_mode) {
-                    render_hash = md_hash64(&orb.mesh.meshes.mesh.version, sizeof(orb.mesh.meshes.mesh.version), render_hash);
-                }
+                render_hash = md_hash64(&orb.mesh.meshes.mesh.version, sizeof(orb.mesh.meshes.mesh.version), render_hash);
                 const int layout[3] = { width, height, num_panels };
                 render_hash = md_hash64(layout, sizeof(layout), render_hash);
                 render_hash = md_hash64(panel_what, sizeof(panel_what), render_hash);
-                for (int i = 0; i < num_panels; ++i) {
-                    const Volume* vol = panel_volume(orb.volumes, i, panel_what[i]);
-                    render_hash = md_hash64_combine(render_hash, vol ? orb.volumes.slot[i].where : 0);
-                }
                 render_hash = md_hash64(&proj_mat, sizeof(proj_mat), render_hash);
                 render_hash = md_hash64(&orb.iso, sizeof(orb.iso), render_hash);
-                render_hash = md_hash64(&state.settings.exact_isosurfaces, sizeof(state.settings.exact_isosurfaces), render_hash);
                 render_hash = render_hash ? render_hash : 1;
             }
 
-            if (gl_color.count && (render_hash != orb.render_hash || (mesh_mode && !orb.mesh.converged))) {
+            if (gl_color.count && (render_hash != orb.render_hash || !orb.mesh.converged)) {
                 orb.render_hash = render_hash;
 
                 view_panels_draw_atoms(&orb.panels, &state, gl_color, view_mat, proj_mat, false);
@@ -8559,72 +8437,36 @@ struct QuantumChemistry : viamd::EventHandler {
                 PUSH_GPU_SECTION("ORB GRID PANELS")
                 bool converged = true;
                 for (int i = 0; i < num_panels; ++i) {
-                    bool iso_written = false;
-                    if (mesh_mode) {
-                        // The sheet of each sign in the colour of the isovalue of that sign
-                        const bool pos_first = orb.iso.values[0] >= 0.0f;
-                        const md_float4_t colors[2] = {orb.iso.colors[pos_first ? 0 : 1], orb.iso.colors[pos_first ? 1 : 0]};
-                        isomesh::Surface surfaces[2];
-                        const size_t num_surfaces = panel_meshes_surfaces(surfaces, orb.mesh, i, colors);
-                        const isomesh::RenderDesc mesh_desc = {
-                            .render_target = {
-                                .depth  = gbuf.depth,
-                                .color  = orb.panels.surfaces[i],
-                                .width  = (uint32_t)width,
-                                .height = (uint32_t)height,
-                                .clear_color = true,
-                            },
-                            .matrix = {
-                                .view = view_mat,
-                                .proj = proj_mat,
-                                .proj_no_jitter = proj_mat,
-                            },
-                            .surfaces = surfaces,
-                            .num_surfaces = num_surfaces,
-                            .shading = {
-                                .roughness = 0.3f,
-                                .ior = 1.5f,
-                                .look = settings.shading,
-                            },
-                            .scene_hash = render_hash,
-                        };
-                        bool panel_converged = true;
-                        iso_written = isomesh::render(&orb.mesh.target[i], mesh_desc, &panel_converged);
-                        converged &= panel_converged;
-                    } else {
-                        const Volume* vol = panel_volume(orb.volumes, i, panel_what[i]);
-                        volume::IsoRenderDesc vol_desc = {
-                            .render_target = {
-                                .depth  = gbuf.depth,
-                                .color  = orb.panels.surfaces[i],
-                                .width  = (uint32_t)width,
-                                .height = (uint32_t)height,
-                                .clear_color = true,
-                            },
-                            .texture = {
-                                .density_volume = vol ? vol->tex_id : 0,
-                            },
-                            .matrix = {
-                                .model = vol ? vol->texture_to_world : md_float4x4_ident(),
-                                .view  = view_mat,
-                                .proj  = proj_mat,
-                                .inv_proj = inv_proj_mat,
-                            },
-                            .iso = {
-                                .count  = (size_t)orb.iso.count,
-                                .values = orb.iso.values,
-                                .colors = orb.iso.colors,
-                                .exact  = state.settings.exact_isosurfaces,
-                            },
-                            .shading = {
-                                .roughness = 0.3f,
-                                .ior = 1.5f,
-                                .look = settings.shading,
-                            },
-                        };
-                        iso_written = volume::render_isosurfaces(vol_desc);
-                    }
-
+                    // The sheet of each sign in the colour of the isovalue of that sign
+                    const bool pos_first = orb.iso.values[0] >= 0.0f;
+                    const md_float4_t colors[2] = {orb.iso.colors[pos_first ? 0 : 1], orb.iso.colors[pos_first ? 1 : 0]};
+                    isomesh::Surface surfaces[2];
+                    const size_t num_surfaces = panel_meshes_surfaces(surfaces, orb.mesh, i, colors);
+                    const isomesh::RenderDesc mesh_desc = {
+                        .render_target = {
+                            .depth  = gbuf.depth,
+                            .color  = orb.panels.surfaces[i],
+                            .width  = (uint32_t)width,
+                            .height = (uint32_t)height,
+                            .clear_color = true,
+                        },
+                        .matrix = {
+                            .view = view_mat,
+                            .proj = proj_mat,
+                            .proj_no_jitter = proj_mat,
+                        },
+                        .surfaces = surfaces,
+                        .num_surfaces = num_surfaces,
+                        .shading = {
+                            .roughness = 0.3f,
+                            .ior = 1.5f,
+                            .look = settings.shading,
+                        },
+                        .scene_hash = render_hash,
+                    };
+                    bool panel_converged = true;
+                    const bool iso_written = isomesh::render(&orb.mesh.target[i], mesh_desc, &panel_converged);
+                    converged &= panel_converged;
                     view_panels_finish(&orb.panels, state, i, iso_written, settings, view_mat, proj_mat);
                 }
                 orb.mesh.converged = converged;
@@ -9705,10 +9547,8 @@ struct QuantumChemistry : viamd::EventHandler {
                     }
                 }
 
-                // The attachment and detachment densities, of the state's factors through their tiles on the device: in the
-                // mesh rendering mode as fields, extracted together, else as volumes. Neither before the tiles are there
-                // (made by a pool task).
-                const bool mesh_mode = state.settings.isosurface_rendering == IsosurfaceRendering_Mesh;
+                // The attachment and detachment densities, of the state's factors through their tiles on the device: as
+                // fields, extracted together, not before the tiles are there (made by a pool task)
                 const auto panel_path = [](int i) { return i == NTO_Attachment ? es_path::attachment_density : es_path::detachment_density; };
                 const md_attribute_slice_t panel_slice = md_attribute_slice_1((uint32_t)MD_MAX(nto.sel_nto_idx, 0));
                 uint64_t panel_what[16] = {};
@@ -9716,65 +9556,46 @@ struct QuantumChemistry : viamd::EventHandler {
                     const int id[2] = {nto.sel_nto_idx, i};
                     if (nto.sel_nto_idx >= 0) panel_what[i] = md_hash64(id, sizeof(id), 0x0b17);
                 }
-                if (mesh_mode) {
-                    panel_volumes_free(&nto.volumes, &state);
-                    bool there = true;
+                bool there = true;
 #if MD_ENABLE_GPU
-                    std::shared_ptr<const DensityGpuTiles> tiles[2];
-                    for (int i : nto_target_idx) {
-                        if (panel_what[i]) there &= density_gpu_tiles_prepare(&state, panel_path(i), &panel_slice, &tiles[i == NTO_Attachment]) != 0;
-                    }
+                std::shared_ptr<const DensityGpuTiles> tiles[2];
+                for (int i : nto_target_idx) {
+                    if (panel_what[i]) there &= density_gpu_tiles_prepare(&state, panel_path(i), &panel_slice, &tiles[i == NTO_Attachment]) != 0;
+                }
 #endif
-                    const uint64_t none[16] = {};
-                    const bool shown = md_memcmp(nto.mesh.what, panel_what, sizeof(panel_what)) == 0;
-                    if (there || !shown) {      // of the same at other positions, not there yet: the meshes shown stay
-                        panel_meshes_fields(&nto.mesh, &state, there ? panel_what : none, [&](int i) {
-                            md_gto_iso_field_t* f = iso_field_create_density(&state, panel_path(i), &panel_slice);
+                const uint64_t none[16] = {};
+                const bool shown = md_memcmp(nto.mesh.what, panel_what, sizeof(panel_what)) == 0;
+                if (there || !shown) {      // of the same at other positions, not there yet: the meshes shown stay
+                    panel_meshes_fields(&nto.mesh, &state, there ? panel_what : none, [&](int i) {
+                        md_gto_iso_field_t* f = iso_field_create_density(&state, panel_path(i), &panel_slice);
 #if MD_ENABLE_GPU
-                            if (const std::shared_ptr<const DensityGpuTiles>& t = tiles[i == NTO_Attachment]; f && t) {
-                                md_gto_iso_field_set_gpu_dmat(f, t->dm);
-                                iso_field_hold(f, t);
-                            }
+                        if (const std::shared_ptr<const DensityGpuTiles>& t = tiles[i == NTO_Attachment]; f && t) {
+                            md_gto_iso_field_set_gpu_dmat(f, t->dm);
+                            iso_field_hold(f, t);
+                        }
 #endif
-                            return f;
-                        });
-                    }
-                    panel_meshes_update(&nto.mesh, &state, nto.iso_val * nto.iso_val, MD_GTO_ISO_SHEET_POSITIVE);
-                } else {
-                    if (nto.mesh.meshes.key || nto.mesh.positions) panel_meshes_free(&nto.mesh, &state);
-                    const md_grid_t grid = panel_volume_grid();
-                    panel_volumes_update(&nto.volumes, &state, panel_what, grid, [&](int i, Volume* vol) {
-                        if (!density_evaluate_ready(&state, panel_path(i), &panel_slice)) return 0;
-                        init_volume(vol, grid, GL_R32F);
-                        return density_evaluate(&state, vol->tex_id, grid, panel_path(i), &panel_slice, MD_GTO_OP_SET, true) ? 1 : -1;
+                        return f;
                     });
                 }
+                panel_meshes_update(&nto.mesh, &state, nto.iso_val * nto.iso_val, MD_GTO_ISO_SHEET_POSITIVE);
 
                 // The panels are only redrawn when something they show changed, or while their meshes are
                 // refined over the frames: a static view costs nothing
                 uint64_t render_hash = md_hash64(&view_mat, sizeof(view_mat), view_panels_hash(state));
                 {
-                    render_hash = md_hash64(&state.settings.isosurface_rendering, sizeof(state.settings.isosurface_rendering), render_hash);
-                    if (mesh_mode) {
-                        render_hash = md_hash64(&nto.mesh.meshes.mesh.version, sizeof(nto.mesh.meshes.mesh.version), render_hash);
-                    }
+                    render_hash = md_hash64(&nto.mesh.meshes.mesh.version, sizeof(nto.mesh.meshes.mesh.version), render_hash);
                     const int layout[2] = { width, height };
                     render_hash = md_hash64(layout, sizeof(layout), render_hash);
                     render_hash = md_hash64(panel_what, sizeof(panel_what), render_hash);
-                    for (int i : nto_target_idx) {
-                        const Volume* vol = panel_volume(nto.volumes, i, panel_what[i]);
-                        render_hash = md_hash64_combine(render_hash, vol ? nto.volumes.slot[i].where : 0);
-                    }
                     render_hash = md_hash64(&proj_mat, sizeof(proj_mat), render_hash);
                     render_hash = md_hash64(&nto.iso_val, sizeof(nto.iso_val), render_hash);
-                    render_hash = md_hash64(&state.settings.exact_isosurfaces, sizeof(state.settings.exact_isosurfaces), render_hash);
                     const md_float4_t iso_colors[5] = { nto.col_pos, nto.col_neg, nto.col_den, nto.col_att, nto.col_det };
                     render_hash = md_hash64(iso_colors, sizeof(iso_colors), render_hash);
                     render_hash = md_hash64(&nto.link_attachment_detachment_density, sizeof(nto.link_attachment_detachment_density), render_hash);
                     render_hash = render_hash ? render_hash : 1;
                 }
 
-                if (render_hash != nto.render_hash || (mesh_mode && !nto.mesh.converged)) {
+                if (render_hash != nto.render_hash || !nto.mesh.converged) {
                     nto.render_hash = render_hash;
 
                     // With the marks of the selection and the highlight, put over each panel as it is presented
@@ -9786,95 +9607,35 @@ struct QuantumChemistry : viamd::EventHandler {
                     PUSH_GPU_SECTION("NTO PANELS")
                     bool converged = true;
                     for (int i : nto_target_idx) {
-                        bool is_density = (i == NTO_Attachment || i == NTO_Detachment);
-                    
-                        bool enabled = true;
-                        bool iso_written = false;
-                        size_t count = is_density ? 1 : 2;
-                        float  values[2];
-                        md_float4_t colors[2];
-                    
-                        if (is_density) {
-                            if (nto.link_attachment_detachment_density) {
-                                colors[0] = nto.col_den;
-                            } else {
-                                if (i == NTO_Attachment) {
-                                    colors[0] = nto.col_att;
-                                } else {
-                                    colors[0] = nto.col_det;
-                                }
-                            }
-                            values[0] = (float)(nto.iso_val * nto.iso_val);
-                        } else {
-                            colors[0] = nto.col_pos;
-                            colors[1] = nto.col_neg;
-                            values[0] =  (float)nto.iso_val;
-                            values[1] = -(float)nto.iso_val;
-                        }
-
-                        if (enabled && mesh_mode) {
-                            const md_float4_t sheet_colors[2] = {colors[0], colors[0]};
-                            isomesh::Surface surfaces[2];
-                            const size_t num_surfaces = panel_meshes_surfaces(surfaces, nto.mesh, i, sheet_colors);
-                            const isomesh::RenderDesc mesh_desc = {
-                                .render_target = {
-                                    .depth  = gbuf.depth,
-                                    .color  = nto.panels.surfaces[i],
-                                    .width  = (uint32_t)width,
-                                    .height = (uint32_t)height,
-                                    .clear_color = true,
-                                },
-                                .matrix = {
-                                    .view = view_mat,
-                                    .proj = proj_mat,
-                                    .proj_no_jitter = proj_mat,
-                                },
-                                .surfaces = surfaces,
-                                .num_surfaces = num_surfaces,
-                                .shading = {
-                                    .roughness = 0.3f,
-                                    .ior = 1.5f,
-                                    .look = settings.shading,
-                                },
-                                .scene_hash = render_hash,
-                            };
-                            bool panel_converged = true;
-                            iso_written = isomesh::render(&nto.mesh.target[i], mesh_desc, &panel_converged);
-                            converged &= panel_converged;
-                        } else if (enabled) {
-                            const Volume* vol = panel_volume(nto.volumes, i, panel_what[i]);
-                            volume::IsoRenderDesc vol_desc = {
-                                .render_target = {
-                                    .depth  = gbuf.depth,
-                                    .color  = nto.panels.surfaces[i],
-                                    .width  = (uint32_t)width,
-                                    .height = (uint32_t)height,
-                                    .clear_color = true,
-                                },
-                                .texture = {
-                                    .density_volume = vol ? vol->tex_id : 0,
-                                },
-                                .matrix = {
-                                    .model = vol ? vol->texture_to_world : md_float4x4_ident(),
-                                    .view  = view_mat,
-                                    .proj  = proj_mat,
-                                    .inv_proj = inv_proj_mat,
-                                },
-                                .iso = {
-                                    .count   = count,
-                                    .values  = values,
-                                    .colors  = colors,
-                                    .exact   = state.settings.exact_isosurfaces,
-                                },
-                                .shading = {
-                                    .roughness = 0.3f,
-                                    .ior = 1.5f,
-                                    .look = settings.shading,
-                                },
-                            };
-                            iso_written = volume::render_isosurfaces(vol_desc);
-                        }
-
+                        const md_float4_t color = nto.link_attachment_detachment_density ? nto.col_den : i == NTO_Attachment ? nto.col_att : nto.col_det;
+                        const md_float4_t sheet_colors[2] = {color, color};
+                        isomesh::Surface surfaces[2];
+                        const size_t num_surfaces = panel_meshes_surfaces(surfaces, nto.mesh, i, sheet_colors);
+                        const isomesh::RenderDesc mesh_desc = {
+                            .render_target = {
+                                .depth  = gbuf.depth,
+                                .color  = nto.panels.surfaces[i],
+                                .width  = (uint32_t)width,
+                                .height = (uint32_t)height,
+                                .clear_color = true,
+                            },
+                            .matrix = {
+                                .view = view_mat,
+                                .proj = proj_mat,
+                                .proj_no_jitter = proj_mat,
+                            },
+                            .surfaces = surfaces,
+                            .num_surfaces = num_surfaces,
+                            .shading = {
+                                .roughness = 0.3f,
+                                .ior = 1.5f,
+                                .look = settings.shading,
+                            },
+                            .scene_hash = render_hash,
+                        };
+                        bool panel_converged = true;
+                        const bool iso_written = isomesh::render(&nto.mesh.target[i], mesh_desc, &panel_converged);
+                        converged &= panel_converged;
                         view_panels_finish(&nto.panels, state, i, iso_written, settings, view_mat, proj_mat);
                     }
                     nto.mesh.converged = converged;

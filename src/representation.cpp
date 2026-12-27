@@ -310,7 +310,6 @@ static void clear_owned(Representation* rep) {
     rep->bond_flags = nullptr;
     rep->electronic_structure.density_vol.tex_id = 0;
     rep->electronic_structure.color_vol.tex_id   = 0;
-    rep->electronic_structure.normal_tex         = 0;
     for (ElectronicStructurePlaneImage& im : rep->electronic_structure.plane_images) im = ElectronicStructurePlaneImage{};
     rep->electronic_structure.field_vol          = SurfaceFieldVolume{};
     rep->electronic_structure.source_vol         = SurfaceFieldVolume{};
@@ -352,8 +351,6 @@ Representation* create_representation(ApplicationState* state, RepresentationTyp
     OrbitalFrontier frontier = {};
     es_orbital_frontier(&frontier, state->mold.sys, es_path::alpha_occupation);
     rep->electronic_structure.shown.orbital_idx = MD_MAX(frontier.homo_idx, 0);
-    // as the windows' panels draw theirs, which was everyone's: an old workspace's surfaces look as they did
-    rep->electronic_structure.rendering = state->settings.isosurface_rendering;
     init_representation(state, rep);
 
     const uint32_t id = rep->node.id;
@@ -390,7 +387,6 @@ void remove_representation(ApplicationState* state, size_t idx) {
     gpu_volume_job_cancel(state, rep.electronic_structure.density_vol.tex_id);
     gpu_volume_jobs_drain(state);
     if (rep.electronic_structure.density_vol.tex_id) gl::free_texture(&rep.electronic_structure.density_vol.tex_id);
-    if (rep.electronic_structure.normal_tex) gl::free_texture(&rep.electronic_structure.normal_tex);
     if (rep.electronic_structure.color_vol.tex_id)   gl::free_texture(&rep.electronic_structure.color_vol.tex_id);
     for (ElectronicStructurePlaneImage& im : rep.electronic_structure.plane_images) {
         for (Volume& v : im.img) if (v.tex_id) gl::free_texture(&v.tex_id);
@@ -2095,7 +2091,6 @@ static const char* const surface_field_kind_names[]  = { "EmbeddingPotential", "
                                                          "GostshypEffectivePotential", "GostshypEnergyDensity", "ElectronDensity",
                                                          "ElectronLocalization", "LocalizedOrbitalLocator", "CpcmPotential" };
 static const char* const es_legacy_surface_names[]   = { "Other", "Own" };   // of older workspaces
-static const char* const iso_rendering_names[]       = { "Raycast", "Mesh" };
 static const char* const glyph_shape_names[]         = { "Cylinder", "Sphere" };
 static const char* const es_display_names[]          = { "Isosurface", "Volume", "Planes" };
 static const char* const plane_detail_names[]        = { "Coarse", "Fine", "Finest" };
@@ -2274,7 +2269,6 @@ static void write_electronic_structure(viamd::serialization_state_t& s, viamd::P
     viamd::write_enum(s, p("Resolution"), (int)es.resolution, viamd::enum_names(volume_resolution_names));
     viamd::write_dbl(s, p("Iso"), es.iso_value);
     viamd::write_dbl(s, p("FieldIso"), es.field_iso_value);
-    viamd::write_enum(s, p("Rendering"), es.rendering, viamd::enum_names(iso_rendering_names));
 
     viamd::PathPrefix c = p.sub("Color");
     viamd::write_vec4(s, c("Positive"),   es.col_psi_pos);
@@ -2378,7 +2372,6 @@ static void read_electronic_structure(viamd::Entries& e, viamd::PathPrefix p, El
         read_field_params(e, p.sub("SurfaceField"), legacy_surface_field);
         viamd::get(e, p("SurfaceValue"), legacy_surface_value);
     }
-    viamd::get_enum(e, p("Rendering"), es.rendering, viamd::enum_names(iso_rendering_names));
 
     viamd::PathPrefix c = p.sub("Color");
     viamd::get(e, c("Positive"),   es.col_psi_pos);
@@ -2913,7 +2906,7 @@ bool representations_deserialize(ApplicationState* app, md_str_t section, viamd:
 // How the isosurfaces of an electronic structure representation are coloured, as rows of its Color section: the
 // colouring, and for a field the field, its colour scale and its isolines. A field is offered whenever the dataset has
 // what one is made from.
-static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const md_system_t& sys, bool mesh_mode) {
+static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const md_system_t& sys, bool meshes) {
     bool update_rep = false;
 
     bool any_field = false;
@@ -2963,10 +2956,10 @@ static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const m
     // Where the field stands, on its label: how much of it has been evaluated, and where
     const SurfaceFieldVolume& vol = es.field_vol;
     char status[160] = "";
-    if (!mesh_mode && surface_field_busy(vol)) {
+    if (!meshes && surface_field_busy(vol)) {
         snprintf(status, sizeof(status), "evaluating, %zu of %zu voxels (%dx%dx%d) so far", vol.num_evaluated, vol.num_voxels,
                  vol.grid.dim[0], vol.grid.dim[1], vol.grid.dim[2]);
-    } else if (!mesh_mode && vol.num_surface_samples > 0) {
+    } else if (!meshes && vol.num_surface_samples > 0) {
         snprintf(status, sizeof(status), "%zu of %zu voxels (%dx%dx%d) evaluated on the %s", vol.num_evaluated, vol.num_voxels,
                  vol.grid.dim[0], vol.grid.dim[1], vol.grid.dim[2], vol.on_gpu ? "GPU" : "CPU");
     }
@@ -3015,7 +3008,7 @@ static bool draw_surface_coloring(ElectronicStructureRepresentation& es, const m
     // The colours are applied per pixel as the surface is shaded, so a change to the scale needs
     // nothing re-evaluated: it is not an update of the representation
     // With mesh rendering the field is evaluated at the vertices of the meshes, not on a volume
-    color_scale_draw_controls(&es.field_map, mesh_mode ? electronic_structure_mesh_field_span(es) : surface_field_span(vol),
+    color_scale_draw_controls(&es.field_map, meshes ? electronic_structure_mesh_field_span(es) : surface_field_span(vol),
                               surface_field_kind_info(es.field_kind).unit, "on surface", "its 1st to 99th percentile on the surface");
     // Drawn as the surface is shaded, like the colours: nothing to re-evaluate
     color_scale_draw_isoline_controls(&es.field_isolines, es.field_map, surface_field_kind_info(es.field_kind).unit);
@@ -3168,7 +3161,7 @@ static bool draw_representations_window_electronic_structure(ApplicationState* s
     ElectronicStructureRepresentation& es = rep.electronic_structure;
 
     bool update_rep = false;
-    const bool mesh_mode = es_mesh_mode(state, es);
+    const bool meshes = electronic_structure_source_meshable(es.shown.source);
 
     if (prop::section("Field")) {
         prop::row("field", "The field over space that is drawn: its isosurfaces, its volume, or its values on planes.\n"
@@ -3449,25 +3442,6 @@ static bool draw_representations_window_electronic_structure(ApplicationState* s
     if (es.display == ElectronicStructureDisplay::Isosurface) {
         if (prop::section("Surface")) {
             const bool field = electronic_structure_source_field_kind(es.shown.source) != SurfaceFieldKind::Count;
-            {
-                // meshes only of what they can be made of: the others raycast
-                const bool meshable = electronic_structure_source_meshable(es.shown.source);
-                prop::row("rendering", "Ray Casting: the surfaces are found in the evaluated volume, ray by ray, every frame\n"
-                                       "(Fast or Exact: Settings, Isosurfaces).\n"
-                                       "Mesh: extracted as triangle meshes from the field itself rather than from the volume, at a\n"
-                                       "spacing set by the resolution, and drawn with stochastic transparency refined over the\n"
-                                       "frames while the view is still. Extraction runs when the surface changes; drawing is cheap.\n"
-                                       "Meshes are made of the orbitals, the densities, ELF, LOL and the GOSTSHYP potentials: the\n"
-                                       "other fields' surfaces are ray cast.");
-                int r = meshable ? MD_CLAMP(es.rendering, 0, 1) : (int)IsosurfaceRendering_Raycast;
-                ImGui::BeginDisabled(!meshable);
-                if (ImGui::Combo("##iso_rendering", &r, "Ray Casting\0Mesh\0")) {
-                    es.rendering = r;
-                    update_rep = true;
-                }
-                ImGui::EndDisabled();
-                if (!meshable) ImGui::SetItemTooltip("Ray cast: meshes are made of the orbitals, the densities, ELF, LOL and the GOSTSHYP potentials");
-            }
             if (field) {
                 // over the field's values: its spread once evaluated, [0, 1] for ELF and LOL, about its default before
                 const SurfaceFieldKindInfo& info = surface_field_kind_info(electronic_structure_source_field_kind(es.shown.source));
@@ -3495,7 +3469,7 @@ static bool draw_representations_window_electronic_structure(ApplicationState* s
             }
             prop::row("optical density", "Optical density of the isosurfaces: how much they absorb of what they enclose");
             ImGui::SliderScalar("##optical_density", ImGuiDataType_Double, &es.iso_optical_density, &min_tau, &max_tau, "%.4f", ImGuiSliderFlags_Logarithmic);
-            prop::row("resolution", mesh_mode ? "The size of the cells the surfaces are extracted at" : "The resolution of the volume the surfaces are drawn from");
+            prop::row("resolution", meshes ? "The size of the cells the surfaces are extracted at" : "The resolution of the volume the surfaces are drawn from");
             if (ImGui::Combo("##resolution", (int*)&es.resolution, volume_resolution_str, IM_ARRAYSIZE(volume_resolution_str))) {
                 update_rep = true;
             }
@@ -3503,7 +3477,7 @@ static bool draw_representations_window_electronic_structure(ApplicationState* s
         }
 
         if (prop::section("Color")) {
-            update_rep |= draw_surface_coloring(es, state->mold.sys, mesh_mode);
+            update_rep |= draw_surface_coloring(es, state->mold.sys, meshes);
             if (es.coloring == SurfaceColoring::AtomColors) {
                 update_rep |= draw_representation_coloring(state, rep);
             }
@@ -4833,7 +4807,7 @@ void draw_representation_legends(ApplicationState& state) {
 
         if (rep.type == RepresentationType::ElectronicStructure) {
             ElectronicStructureRepresentation& es = rep.electronic_structure;
-            const bool has_field = es_mesh_mode(&state, es) ? electronic_structure_mesh_field_span(es).valid : es.field_vol.tex_id != 0;
+            const bool has_field = electronic_structure_source_meshable(es.shown.source) ? electronic_structure_mesh_field_span(es).valid : es.field_vol.tex_id != 0;
             const bool colored = es.display == ElectronicStructureDisplay::Isosurface && es.coloring == SurfaceColoring::Field;
             if (colored && es.field_map.show_legend && has_field) {
                 color_scale_draw_legend(&es.field_map, surface_field_kind_info(es.field_kind).unit, surface_field_kind_info(es.field_kind).label, rep.name, (int)rep.node.id, slot++, &es.field_isolines);

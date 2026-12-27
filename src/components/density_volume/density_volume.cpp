@@ -1736,7 +1736,6 @@ struct DensityVolume : viamd::EventHandler {
                             .count = iso.count,
                             .values = iso.values,
                             .colors = iso.colors,
-                            .exact = state->settings.exact_isosurfaces,
                         },
                         .shading = {
                             .roughness = 0.3f,

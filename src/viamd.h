@@ -374,7 +374,7 @@ static inline bool electronic_structure_source_is_surface_field(ElectronicStruct
 // Whether isosurface meshes can be extracted from the source (iso_meshes.h): the orbitals and densities, which
 // md_gto_iso evaluates, ELF and LOL, which it bounds through the density and the kinetic energy density, and the
 // GOSTSHYP potentials, orbitals over the tesserae (gostshyp_wall_orbital). The others' isosurfaces are raycast
-// through their volume, whatever the setting.
+// through their volume.
 static inline bool electronic_structure_source_meshable(ElectronicStructureSource s) {
     return s == ElectronicStructureSource::MolecularOrbital || s == ElectronicStructureSource::NaturalTransitionOrbital ||
            s == ElectronicStructureSource::TransitionDensity || s == ElectronicStructureSource::ElectronDensity ||
@@ -680,13 +680,6 @@ struct Volume {
 // the world. Defined in viamd.cpp because it is the half that touches GL.
 void init_volume(Volume* vol, const md_grid_t& grid, GLenum format = GL_R16F);
 
-// How isosurfaces are drawn: a Field representation's (ElectronicStructureRepresentation::rendering), and the
-// panels of the Orbital Grid and Transition Analysis windows (Settings::isosurface_rendering)
-enum IsosurfaceRendering {
-    IsosurfaceRendering_Raycast = 0,    // through the evaluated volume (volume::render_isosurfaces)
-    IsosurfaceRendering_Mesh    = 1,    // meshes extracted from the field itself (iso_meshes.h, isomesh::render)
-};
-
 // The meshes of an electronic structure representation (iso_meshes.cpp)
 struct EsIsoMesh;
 
@@ -730,10 +723,7 @@ struct FieldRef {
 struct ElectronicStructureRepresentation {
     Volume density_vol = {};
     Volume color_vol   = {};
-    // The analytic normals of density_vol (RGB10_A2, its dims), where its evaluation made them (es_normals_of): what the
-    // raycast isosurfaces are shaded with
-    uint32_t normal_tex = 0;
-    EsIsoMesh* iso_mesh = nullptr;     // owned: the mesh rendering mode's surfaces, made on first use
+    EsIsoMesh* iso_mesh = nullptr;     // owned: its isosurfaces' meshes, made on first use
     VolumeResolution resolution = VolumeResolution::Mid;
 
     // The isovalue of the orbitals and densities (a density's squared: electronic_structure_uses_density_iso_squared)
@@ -776,10 +766,6 @@ struct ElectronicStructureRepresentation {
     // The field (FieldRef): the data the representation draws, in every display - its isosurfaces, its volume, its
     // planes. The isosurface display can colour its surfaces by another (coloring, field_kind).
     FieldRef shown;
-
-    // How its isosurfaces are drawn (IsosurfaceRendering): meshes only of what they can be made of (es_mesh_mode),
-    // the others raycast whatever this says
-    int rendering = IsosurfaceRendering_Raycast;
 
     // The source evaluated as a surface field (electronic_structure_source_is_surface_field, and ELF and LOL without
     // their kernel): all of the grid, taken into density_vol once complete; its values' spread (1st to 99th
@@ -1345,11 +1331,6 @@ inline constexpr uint32_t GPU_VOLUME_DIM = 512;
 // GPU_PLANE_DIM^2 x 1 R32F texture, the largest plane image (es_plane_images.h)
 inline constexpr uint32_t GPU_PLANE_DIM = 2048;
 
-// The largest grid the analytic normals of an evaluation are made for (ApplicationState::gpu_grad): 20 bytes a voxel
-// on the device while it is evaluated (the gradient in float, its normals packed), 4 in the GL texture. Past it the
-// isosurfaces take their normals from the volume's differences.
-inline constexpr size_t GPU_GRAD_MAX_VOXELS = size_t(1) << 25;
-
 // What is derived from the core a loader gives and the user edits (the bonds, what the residues are, the structures,
 // the chemistry: md_system_infer), inferred in the background and put in place of what the system had between frames.
 // Until then the system is shown as it was: as loaded, its atoms, as spheres where a representation needs what is not
@@ -1389,17 +1370,6 @@ struct ApplicationState {
     // read: gpu_volume when null. An evaluation into another scratch sets it for its call; a readback queued records
     // its own.
     md_gpu_texture_t gpu_eval_target = nullptr;
-    // Normals of what is evaluated (for the raycast isosurfaces, es_normals_of): when gpu_eval_normals names a GL
-    // texture (RGB10_A2, the grid's dims) for the call, an orbital's evaluation writes its normals beside it, a
-    // density's its analytic gradient into gpu_grad (RGBA32F), setting gpu_grad_written, which the readback packs into
-    // gpu_normals (R32UI, md_gto_gpu_gradient_pack); the readback fills that texture too. gpu_grad and gpu_normals are
-    // made for the largest grid asked for so far (gpu_grad_dim), up to GPU_GRAD_MAX_VOXELS; past it no normals.
-    uint32_t         gpu_eval_normals = 0;
-    bool             gpu_grad_written = false;
-    md_gpu_texture_t gpu_grad    = nullptr;
-    md_gpu_texture_t gpu_normals = nullptr;
-    int              gpu_grad_dim[3] = {};
-
     // A volume (or a plane's image) evaluated on the GPU, on its way to its GL texture: a step job (task_system.h)
     // which issues the evaluation's pieces when it is a job of them (a density, ELF or LOL), copies the scratch to the
     // host behind it, and is done once the copy has landed there; gpu_volume_jobs_poll then puts it in the texture.
@@ -1411,12 +1381,9 @@ struct ApplicationState {
         ApplicationState* owner     = nullptr;
         uint32_t          tex_id    = 0;        // GL texture to receive the data
         md_gpu_texture_t  src       = nullptr;  // what it is read from (gpu_volume, gpu_plane, an orbital's own), until the copy is recorded
-        md_gpu_texture_t  src_normals = nullptr; // its normals, packed (an orbital's); nullptr: those of gpu_grad
         md_grid_t         grid      = {};
-        uint32_t          normal_tex = 0;       // GL texture to receive the normals (gpu_eval_normals), 0: none
         void*             density_job = nullptr; // md_gto_gpu_job_t: the evaluation as a job of pieces, until it ends
         md_gpu_mem_t      rb        = {};       // HOST_READ staging, once the copy is on the stream; read through rb.cpu
-        md_gpu_mem_t      rb_normals = {};      // the normals' staging
         size_t            size      = 0;
         md_gpu_sync_t     copied    = {};       // the copy's point on the stream
         bool              ready     = false;    // the copy has landed: to the texture (gpu_volume_jobs_poll, a drain)
@@ -1992,7 +1959,6 @@ struct ApplicationState {
     // Persisted in the ImGui .ini; see app_settings.h. Bound in main().
     struct {
         bool keep_representations = false;
-        bool exact_isosurfaces = false;     // volume::IsoRenderDesc::iso.exact for every isosurface view
         // The look a session starts with (Visuals > Save as Default), as the factory sets it until saved. A workspace
         // has its own, and loading one leaves these be. What depends on the computer rather than on the figure
         // (ambient occlusion, anti-aliasing, VSync) is bound to the .ini as it is, in visuals.
@@ -2002,8 +1968,6 @@ struct ApplicationState {
             decltype(visuals.tonemapping) tonemapping;
             decltype(visuals.dof)         dof;
         } look;
-        int  isosurface_rendering = 0;      // IsosurfaceRendering of the Orbital Grid and Transition Analysis panels (a
-                                            // representation has its own: ElectronicStructureRepresentation::rendering)
         float font_size = 18.0f;    // Matches the size the default font is baked at.
         // The scene rendered at this fraction of the display's resolution (each side) and upscaled to it: by the TAA,
         // which rebuilds the detail over frames, else a frame on its own. Screenshots are at the full resolution.
@@ -2713,8 +2677,6 @@ bool electronic_structure_plane_images_update(ApplicationState* state, Represent
 #define ES_PLANE_IMAGES_REVISION "plane-images r5"
 // Whether it is: the planes display, and the source on the GPU
 bool es_plane_images_supported(ApplicationState* state, const ElectronicStructureRepresentation& es);
-// Whether the representation's isosurfaces are drawn as meshes: its setting, for what meshes can be made of
-bool es_mesh_mode(const ApplicationState* state, const ElectronicStructureRepresentation& es);
 
 bool electronic_structure_representation_update(ApplicationState* state, Representation* rep, const uint32_t* atom_colors);
 
@@ -3055,10 +3017,6 @@ bool density_evaluate_ready(ApplicationState* state, md_str_t density_path, cons
 // Whether the evaluations above can run: the GPU is there, and the main thread only queues them. False when they
 // cannot, and what would be evaluated ahead of being asked for should not be asked for.
 bool gpu_volume_evaluation_available(const ApplicationState* state);
-
-// The analytic normals of a density volume's texels (RGB10_A2: ElectronicStructureRepresentation::normal_tex), where its
-// last evaluation made them along with it; 0 where it did not (the texels came without: from the CPU, of ELF, or before)
-uint32_t es_normals_of(uint32_t vol_tex);
 
 #if MD_ENABLE_GPU
 // The first half of density_evaluate: evaluates into the DEVICE scratch volume (ApplicationState::

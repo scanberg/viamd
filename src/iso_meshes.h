@@ -1,7 +1,7 @@
 #pragma once
 
 // Isosurface meshes of the electronic structure, extracted from the fields themselves (md_gto_iso) rather than
-// from a volume, for the mesh rendering mode (Settings::isosurface_rendering, isomesh_utils.h for the drawing).
+// from a volume (isomesh_utils.h for the drawing).
 //
 // A set of meshes is up to ISO_MESHES_MAX_SLOTS slots, each a field at an isovalue (one or both sheets), all in
 // one GL mesh. On the GPU (md_gto_iso_gpu) the slots are extracted together - the corner values are shared,
@@ -169,7 +169,7 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
 // Brings a representation's meshes up to date, once a frame whether or not the view is drawn: lazy rendering draws
 // the scene only when its key changes, and what electronic_structure_mesh_surfaces takes over frames (the field from
 // its worker thread, the extraction's job, the field at the vertices) is to arrive all the same. Nothing for a
-// representation that the mesh rendering does not draw (hidden, another display, the isosurfaces raycast).
+// representation without meshes to draw (hidden, another display, a field they are not made of).
 void electronic_structure_meshes_update(ApplicationState* state, Representation* rep);
 
 // What the representation's meshes are as drawn (their geometry and the values at their vertices), for the key of the
