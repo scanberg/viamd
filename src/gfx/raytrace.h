@@ -139,6 +139,10 @@ struct Light {
     bool     done = false;
 };
 
+// Whether some parts of the image have a sample that the others are yet to get. The points of the pixels that the translucent are seen from
+// (ViewParam layers_proj) are to stay until they have: each part would else only ever see some of them, and not those that are drawn
+bool between_parts();
+
 // Adds samples for the surfaces of the G-buffer. There is no light until all parts of the image have some. Leaves the framebuffer and the viewport as they were
 Light trace(const Desc& desc);
 

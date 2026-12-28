@@ -1223,7 +1223,7 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.texture("u_children", GL_TEXTURE_BUFFER, gl.children.tex);
     p.texture("u_solids",   GL_TEXTURE_BUFFER, gl.solids.tex);
     p.set("u_root", scene.root);
-    p.set("u_clip_to_world", md_float4x4_mul(view_to_world, md_float4x4_inverse(proj_on(g, m.proj))));
+    p.set("u_clip_to_world", md_float4x4_mul(view_to_world, md_float4x4_inverse(proj_on(g, layers ? desc.view->matrix.layers_proj : m.proj))));
     p.set("u_view_to_world", md_float3x3_from_float4x4(view_to_world));
     p.set("u_eye", md_float3_from_float4(view_to_world.col[3]));
     p.set("u_tolerance", md_float3_set(scene.tolerance.error, scene.tolerance.error_distance, scene.tolerance.error_max));
@@ -1602,6 +1602,8 @@ static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float
 void drop_beside() {
     if (gl.of_beside.fbo) pair_free(&gl.of_beside);
 }
+
+bool between_parts() { return gl.part > 0; }
 
 void restart(int first_sample) {
     gl.key = 0;

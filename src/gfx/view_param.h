@@ -15,6 +15,7 @@ struct ViewParam {
         Block curr;
         Block inv;
         Block prev;
+        md_float4x4_t layers_proj;      // Of the translucent: isosurface meshes as they are drawn, and all of them as they are traced (raytrace.h)
     } matrix;
 
     struct {

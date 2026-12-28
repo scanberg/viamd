@@ -498,6 +498,8 @@ struct SceneDetail {
     size_t   solids_max = 0;            // no more than so many, if that can be
 };
 
+static constexpr int RAY_TRACING_STILL_FRAMES = 2;     // that the view has to be the same before it is traced as one that stands still
+
 // The main view's (trace_light)
 static struct {
     raytrace::Light traced;             // of the frame
@@ -515,6 +517,7 @@ static struct {
     SceneDetail given_detail;
     uint64_t last_scene = 0, last_seen = 0;
     int   scene_still = 0, still = 0;   // frames the scene, and the view of it, have been the same
+    struct { md_float2_t at = {}; uint32_t next = 0, count = 0; } points;   // of the pixels, which the translucent are seen from: that of the frame, and how many there are so far (update_layers_proj)
     struct {
         int   pace = 0;                 // of RAY_TRACING_PACES, a slice: a few ms, of which a frame has as many as there is time for
         int   slices = 0;               // at that pace, and what they took
@@ -529,6 +532,7 @@ static struct {
     bool  moved = false;                // the last frame was one of those
     int   fixed_pace_moving = -1;       // measuring (raytrace_measure.inl): that instead, and a sample for each pixel in a frame of a view that stands still
 } ray_tracing;
+static bool ray_tracing_on(const ApplicationState* state);
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static void measure_frame_end();
 // Makes the images asked for, if any (raytrace_measure.inl)
@@ -1805,6 +1809,50 @@ int main(int argc, char** argv) {
 }
 
 // #misc
+
+// The isosurface meshes are drawn, and the translucent traced, from the same points of a pixel: the image of them is scaled by their light
+// (raytrace::shade_layers), and along an outline, where it is of two surfaces, that would else be the light of only one. The jitter goes on
+// with every frame, but where a frame has time for some parts of the image alone it takes several for all to be traced from one point.
+// So the point stays until they are, and the next is of their own: that of the last frame that moved is the first of a view that stands
+// still, as the mean of the meshes begins with it. Volumes alone are drawn with the jitter, and have no mean over the points. Of a view
+// through the lens there is one frame
+static void update_layers_proj(ApplicationState* data) {
+    ViewParam& param = data->view.param;
+    const auto& curr = param.matrix.curr;
+    const auto& prev = param.matrix.prev;
+    param.matrix.layers_proj = curr.proj;
+    if (lens.on) return;
+
+    const auto& rt = ray_tracing;
+    auto& points = ray_tracing.points;
+    if (!ray_tracing_on(data) || rt.scene != rt.last_scene || iso_mesh_target.frame == 0) {
+        points = {};
+        return;
+    }
+    const auto& sequence = data->view.jitter.sequence;
+    const bool jittered = memcmp(&curr.proj, &curr.proj_no_jitter, sizeof(curr.proj)) != 0;
+    const bool still = !data->render.atoms_moved && memcmp(&curr.view, &prev.view, sizeof(curr.view)) == 0 &&
+                       memcmp(&curr.proj_no_jitter, &prev.proj_no_jitter, sizeof(curr.proj_no_jitter)) == 0;
+    if (!still) {
+        points = {.at = jittered ? param.jitter.curr : sequence[0] - 0.5f};
+    } else {
+        if (iso_mesh_target.frame == 1) points.count = 0;       // The mean of the meshes began anew, with this one
+        // The one of them, or the other, may be done first: then the points are those that both have
+        const bool traced = data->render.traced && rt.traced.samples > 0;
+        const bool all    = traced || iso_mesh_target.frame >= isomesh::MAX_FRAMES;
+        const bool wait   = !traced && (rt.still < RAY_TRACING_STILL_FRAMES || raytrace::between_parts());
+        if (!wait && (!all || points.count > 0)) {
+            points.next = all ? (points.next + 1) % points.count : points.count++;
+            points.at   = sequence[(points.next + 1) % JITTER_SEQUENCE_MAX] - 0.5f;
+        }
+    }
+    // As the jitter: the pixels move over the image, which moves the other way
+    md_float4x4_t offset = md_float4x4_ident();
+    offset.elem[3][0] = -2.0f * points.at.x / (float)data->gbuffer.width;
+    offset.elem[3][1] = -2.0f * points.at.y / (float)data->gbuffer.height;
+    param.matrix.layers_proj = offset * curr.proj_no_jitter;
+}
+
 static void update_view_param(ApplicationState* data) {
     ViewParam& param = data->view.param;
     param.matrix.prev = param.matrix.curr;
@@ -1894,6 +1942,7 @@ static void update_view_param(ApplicationState* data) {
     }
 
     param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
+    update_layers_proj(data);
 }
 
 // ### DRAW WINDOWS ###
@@ -7758,7 +7807,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     uint64_t seen = md_hash64(&view.matrix.curr.view, sizeof(view.matrix.curr.view), scene);
     seen = md_hash64(&view.matrix.curr.proj_no_jitter, sizeof(view.matrix.curr.proj_no_jitter), seen);
 
-    constexpr int STILL_FRAMES = 2, STILL_FRAMES_SCENE = 4, STILL_FRAMES_DETAIL = 15;
+    constexpr int STILL_FRAMES = RAY_TRACING_STILL_FRAMES, STILL_FRAMES_SCENE = 4, STILL_FRAMES_DETAIL = 15;
     rt.scene_still = scene == rt.last_scene ? rt.scene_still + 1 : 0;
     rt.still       = seen  == rt.last_seen  ? rt.still + 1 : 0;
     rt.last_scene  = scene;
@@ -8640,7 +8689,7 @@ static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSu
         },
         .matrix = {
             .view = state->view.param.matrix.curr.view,
-            .proj = state->view.param.matrix.curr.proj,
+            .proj = state->view.param.matrix.layers_proj,
             .proj_no_jitter = state->view.param.matrix.curr.proj_no_jitter,
         },
         .surfaces = meshes.translucent,
