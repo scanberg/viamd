@@ -674,6 +674,12 @@ void representation_picking(md_gl_rep_t* rep, const ApplicationState& state) {
     };
 }
 
+static void push_batches(md_array(md_gl_batch_t)* batches, md_gl_mol_t* mol, const md_gl_rep_t& rep, md_allocator_i* alloc) {
+    const size_t count = md_gl_mol_batch_count(mol, &rep);
+    md_gl_batch_t* out = md_array_extend(*batches, count, alloc);
+    md_gl_mol_batches(out, count, mol, &rep);
+}
+
 void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* state, const Representation& rep, const RepresentationPlace& place, md_allocator_i* alloc) {
     MD_ASSERT(batches && state);
     // Not coloured yet, of this system
@@ -706,7 +712,7 @@ void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* 
 
     if (rep.sphere_fallback) {
         r.ball = 1.0f;
-        md_gl_mol_batches(batches, &state->mold.gl_mol, &r, alloc);
+        push_batches(batches, &state->mold.gl_mol, r, alloc);
         return;
     }
 
@@ -763,7 +769,7 @@ void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* 
         if (range && range->end - range->beg >= num_bonds) r.pick.extra_bond = range->beg;
     }
 
-    md_gl_mol_batches(batches, &state->mold.gl_mol, &r, alloc);
+    push_batches(batches, &state->mold.gl_mol, r, alloc);
 }
 
 // The colours of all atoms of the system for a representation which colours by atom, by its colour mapping, then towards

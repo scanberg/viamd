@@ -748,13 +748,13 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
     data.clip_max          = desc.clip_volume.max;
     data.use_depth         = desc.render_target.depth && !opaque ? 1.0f : 0.0f;     // the G-buffer's by the depth test
     const md_gl_shading_t& look = desc.shading.look;
-    const md_gl_lighting_t light = md_gl_lighting(look.mode);    // as the surfaces of the G-buffer
-    data.sky_radiance      = light.sky_radiance * MD_MAX(look.environment, 0.0f);
+    const md_directional_light_t& light = look.lighting.directional_lights[0];
+    data.sky_radiance      = look.lighting.environment.sky_radiance * MD_MAX(look.environment, 0.0f);
     data.roughness         = desc.shading.roughness;
-    data.dir_radiance      = light.light_irradiance;
+    data.dir_radiance      = light.irradiance;
     data.F0                = powf((n1 - n2) / (n1 + n2), 2.0f);
-    data.light_dir         = light.light_dir;
-    data.ground_radiance   = light.ground_radiance * MD_MAX(look.environment, 0.0f);
+    data.light_dir         = md_float3_normalize(md_float4x4_mul_float3(desc.matrix.view, light.direction, 0.0f));
+    data.ground_radiance   = look.lighting.environment.ground_radiance * MD_MAX(look.environment, 0.0f);
     data.field_beg         = desc.field.range_beg;
     data.inv_res           = {1.0f / (float)desc.render_target.width, 1.0f / (float)desc.render_target.height};
     data.field_inv_ext     = field_ext != 0.0f ? 1.0f / field_ext : 0.0f;

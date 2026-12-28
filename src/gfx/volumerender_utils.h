@@ -117,7 +117,7 @@ struct IsoRenderDesc {
     // from the gradient of the field volume and ray differentials: see isosurface.glsl.
     IsolineDesc isolines = {};
 
-    // The model of the G-buffer's surfaces, under the same lights (md_gl_shading_t, md_gl_lighting).
+    // The model of the G-buffer's surfaces, under the same lights (md_gl_shading_t), of which there is to be a key light.
     // Physically based: a simplified Cook-Torrance model of the colours as albedo, with the roughness in [0,1]
     // and the ior of the surfaces (1.5 ~ plastic, which is the F0 = 0.04 the compose pass uses). Basic: the
     // colours as given, darkened away from the light down to ambient, with a highlight of strength

@@ -3067,12 +3067,17 @@ bool picking_range_reserve(PickingRange* out_range, PickingSpace* space, Picking
 // The range a keyed object was given this frame, or NULL when it was not reserved one.
 const PickingRange* picking_space_find_range(const PickingSpace& space, PickingDomainID domain, uint64_t key);
 
-// How the views are lit: the visuals as md_gl_post.h has them, which the surfaces lit as they are drawn use too
-static inline md_gl_shading_t visuals_shading(const ApplicationState& state) {
+// How a view is lit: the visuals as md_gl_post.h has them, which the surfaces lit as they are drawn use too. By a key light which moves
+// with the view (world to view), and is in the frame allocator: for this frame only.
+static inline md_gl_shading_t visuals_shading(const ApplicationState& state, const md_float4x4_t& view) {
     const auto& s = state.visuals.shading;
+    md_directional_light_t* key_light = (md_directional_light_t*)md_alloc(state.allocator.frame, sizeof(md_directional_light_t));
+    const md_lighting_t lighting = md_gl_lighting(key_light, s.mode, view.elem[0]);
+    key_light->radius = state.visuals.shadows.softness;
     return {
         .mode        = s.mode,
         .colors      = s.colors,
+        .lighting    = lighting,
         .light       = s.light,
         .environment = s.environment,
         .ambient     = s.ambient,
@@ -3081,11 +3086,11 @@ static inline md_gl_shading_t visuals_shading(const ApplicationState& state) {
 }
 
 // What the views of the components share with the main view: how they are lit and shown. The rest is off, but for FXAA.
-static inline md_gl_post_settings_t visuals_post_settings(const ApplicationState& state) {
+static inline md_gl_post_settings_t visuals_post_settings(const ApplicationState& state, const md_float4x4_t& view) {
     const auto& v = state.visuals;
     md_gl_post_settings_t s = {};
     s.background = v.background.color;
-    s.shading    = visuals_shading(state);
+    s.shading    = visuals_shading(state, view);
     s.tonemap    = { .enabled = v.tonemapping.enabled, .curve = v.tonemapping.tonemapper, .exposure = v.tonemapping.exposure, .gamma = v.tonemapping.gamma };
     s.fxaa       = true;
     return s;

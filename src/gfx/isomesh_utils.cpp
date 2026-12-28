@@ -695,7 +695,12 @@ static uint64_t desc_hash(const RenderDesc& desc) {
     h = md_hash64(&desc.render_target.depth, sizeof(desc.render_target.depth), h);
     h = md_hash64(&desc.matrix.view, sizeof(desc.matrix.view), h);
     h = md_hash64(&desc.matrix.proj_no_jitter, sizeof(desc.matrix.proj_no_jitter), h);
-    h = md_hash64(&desc.shading, sizeof(desc.shading), h);
+    const md_gl_shading_t& look = desc.shading.look;
+    const float shading[8] = {desc.shading.roughness, desc.shading.ior, (float)look.mode, (float)look.colors, look.light, look.environment, look.ambient, look.specular};
+    h = md_hash64(shading, sizeof(shading), h);
+    const md_lighting_t& lighting = look.lighting;     // By what the lights are, not by where they are stored
+    h = md_hash64(&lighting.environment, sizeof(lighting.environment), h);
+    h = md_hash64(lighting.directional_lights, lighting.num_directional_lights * sizeof(md_directional_light_t), h);
     for (size_t i = 0; i < desc.num_surfaces; ++i) {
         const Surface& s = desc.surfaces[i];
         const uint64_t mesh_id[3] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0, s.mesh ? s.mesh->vao : 0};
@@ -1074,10 +1079,11 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         const bool ortho = P.elem[3][3] == 1.0f;
 
         const md_gl_shading_t& look = desc.shading.look;
-        const md_gl_lighting_t light = md_gl_lighting(look.mode);
+        const md_directional_light_t& light = look.lighting.directional_lights[0];
+        const md_float3_t light_dir = md_float3_normalize(md_float4x4_mul_float3(V, light.direction, 0.0f));
         const float env = MD_MAX(look.environment, 0.0f);
-        const md_float3_t sky    = light.sky_radiance * env;
-        const md_float3_t ground = light.ground_radiance * env;
+        const md_float3_t sky    = look.lighting.environment.sky_radiance * env;
+        const md_float3_t ground = look.lighting.environment.ground_radiance * env;
         const float n2 = desc.shading.ior;
         const float F0 = powf((1.0f - n2) / (1.0f + n2), 2.0f);
         const md_float4x4_t inv_proj = md_float4x4_inverse(P);
@@ -1114,8 +1120,8 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glUniform2fv(m.inv_res, 1, inv_res);
             glUniform1i(m.ortho, ortho ? 1 : 0);
             glUniform1i(m.eye_outside, eye_outside ? 1 : 0);
-            glUniform3fv(m.light_dir, 1, light.light_dir.elem);
-            glUniform3fv(m.dir_radiance, 1, light.light_irradiance.elem);
+            glUniform3fv(m.light_dir, 1, light_dir.elem);
+            glUniform3fv(m.dir_radiance, 1, light.irradiance.elem);
             glUniform3fv(m.sky_radiance, 1, sky.elem);
             glUniform3fv(m.ground_radiance, 1, ground.elem);
             glUniform1f(m.roughness, desc.shading.roughness);

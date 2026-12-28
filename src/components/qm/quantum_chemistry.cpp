@@ -8237,7 +8237,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                 view_panels_draw_atoms(&orb.panels, &state, gl_color, view_mat, proj_mat, false);
 
-                md_gl_post_settings_t settings = visuals_post_settings(state);
+                md_gl_post_settings_t settings = visuals_post_settings(state, view_mat);
                 settings.background = {1.f, 1.f, 1.f};
 
                 // Every panel is its own orbital's isosurfaces over the one opaque image they share, put
@@ -9408,7 +9408,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
                     // With the marks of the selection and the highlight, put over each panel as it is presented
                     view_panels_draw_atoms(&nto.panels, &state, nto.gl_color, view_mat, proj_mat, true);
-                    const md_gl_post_settings_t settings = visuals_post_settings(state);
+                    const md_gl_post_settings_t settings = visuals_post_settings(state, view_mat);
 
                     // Every panel is its own density's isosurfaces over the opaque image (and selection) the two
                     // share, put through post-processing on its own: the surfaces are composited in HDR
@@ -11472,7 +11472,7 @@ struct QuantumChemistry : viamd::EventHandler {
             ctv.render_hash = render_hash;
             bool converged = true;
             view_panels_draw_atoms(&ctv.panels, &state, ctv.gl_color, view_mat, proj_mat, true);
-            const md_gl_post_settings_t settings = visuals_post_settings(state);
+            const md_gl_post_settings_t settings = visuals_post_settings(state, view_mat);
 
             for (int i = 0; i < 2; ++i) {
                 bool iso_written = false;

@@ -1740,7 +1740,7 @@ struct DensityVolume : viamd::EventHandler {
                         .shading = {
                             .roughness = 0.3f,
                             .ior = 1.5f,
-                            .look = visuals_shading(*state),
+                            .look = visuals_shading(*state, world_to_view),
                         },
                     };
                     iso_written = volume::render_isosurfaces(vol_desc);
@@ -1753,11 +1753,11 @@ struct DensityVolume : viamd::EventHandler {
                 md_gl_list_box(&boxes, clip_volume.min, clip_volume.max, &model_mat, convert_color(clip_volume_color));
                 md_gl_list_box(&boxes, {0,0,0}, {1,1,1}, &model_mat, convert_color(bounding_box_color));
 
-                md_array(md_gl_batch_t) box_batches = nullptr;
-                md_gl_list_batches(&box_batches, &boxes, temp_arena);
+                const size_t box_cap = md_gl_list_batch_count(&boxes);
+                md_gl_batch_t* box_batches = (md_gl_batch_t*)md_alloc(temp_arena, box_cap * sizeof(md_gl_batch_t));
                 md_gl_frame_t box_frame = frame;
                 box_frame.batches     = box_batches;
-                box_frame.batch_count = md_array_size(box_batches);
+                box_frame.batch_count = md_gl_list_batches(box_batches, box_cap, &boxes);
 
                 md_gl_gbuffer_bind_overlay(&gbuf);
                 glEnable(GL_DEPTH_TEST);
@@ -1765,7 +1765,7 @@ struct DensityVolume : viamd::EventHandler {
                 md_gl_list_free(&boxes);
             }
 
-            view_panels_finish(&panels, *state, 0, iso_written, visuals_post_settings(*state), world_to_view, view_to_clip);
+            view_panels_finish(&panels, *state, 0, iso_written, visuals_post_settings(*state, world_to_view), world_to_view, view_to_clip);
 
             POP_GPU_SECTION();
         }

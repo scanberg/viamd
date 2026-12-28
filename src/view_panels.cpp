@@ -57,14 +57,15 @@ void view_panels_draw_atoms(ViewPanels* panels, ApplicationState* state, const m
         .bond_orders = true,
     };
     representation_picking(&rep, *state);
-    md_array(md_gl_batch_t) batches = 0;
-    md_gl_mol_batches(&batches, &state->mold.gl_mol, &rep, state->allocator.frame);
+    const size_t batch_cap = md_gl_mol_batch_count(&state->mold.gl_mol, &rep);
+    md_gl_batch_t* batches = (md_gl_batch_t*)md_alloc(state->allocator.frame, batch_cap * sizeof(md_gl_batch_t));
+    const size_t batch_count = md_gl_mol_batches(batches, batch_cap, &state->mold.gl_mol, &rep);
 
     const md_gl_frame_t frame = {
         .camera      = { .view = &view.elem[0][0], .proj = &proj.elem[0][0] },
         .saturation  = state->selection.color.saturation,
         .batches     = batches,
-        .batch_count = md_array_size(batches),
+        .batch_count = batch_count,
     };
     md_gl_draw(&frame);
 

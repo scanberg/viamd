@@ -1187,10 +1187,6 @@ constexpr float LAYERS_NEEDED = 1.0f;
 constexpr int   PARTS_HURRIED = 8;
 static int units_used = 6;              // Of the textures
 
-static md_float3_t direction_to_world(const md_float4x4_t& view_to_world, md_float3_t d) {
-    return md_float3_normalize(md_float3_from_float4(md_float4x4_mul_float4(view_to_world, md_float4_from_float3(d, 0.0f))));
-}
-
 static bool is_perspective(const md_float4x4_t& P) { return P.elem[2][3] != 0.0f; }
 
 // The projection to a grid: as that of the pixels its own are, their middles where its own are
@@ -1209,7 +1205,7 @@ static int key_samples(const Desc& desc) {
 }
 
 // Or of the layers only what there is in each pixel (look), into the guide, which has no use until the light is filtered
-static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float environment, bool layers, bool look = false) {
+static void add_samples(const Desc& desc, const md_lighting_t& light, float environment, bool layers, bool look = false) {
     const auto& m = desc.view->matrix.curr;
     const Grid& g = *gl.grid;
     const md_float4x4_t view_to_world = md_float4x4_inverse(m.view);
@@ -1228,13 +1224,15 @@ static void add_samples(const Desc& desc, const md_gl_lighting_t& light, float e
     p.set("u_eye", md_float3_from_float4(view_to_world.col[3]));
     p.set("u_tolerance", md_float3_set(scene.tolerance.error, scene.tolerance.error_distance, scene.tolerance.error_max));
     p.set("u_tolerance_eye", scene.tolerance.eye);
-    p.set("u_up",  direction_to_world(view_to_world, md_float3_set(0.0f, 1.0f, 0.0f)));
+    const md_directional_light_t& key = light.directional_lights[0];
+    const md_environment_light_t& surroundings = light.environment;
+    p.set("u_up",  md_float3_normalize(surroundings.up));
     p.set("u_inv_size", 1.0f / (float)g.width, 1.0f / (float)g.height);
-    p.set("u_light_dir", direction_to_world(view_to_world, light.light_dir));
+    p.set("u_light_dir", md_float3_normalize(key.direction));
     p.set("u_light_radius", desc.light_radius);
-    p.set("u_light_irradiance", light.light_irradiance * MD_MAX(desc.shading.light, 0.0f));
-    p.set("u_sky",    light.sky_radiance * environment);
-    p.set("u_ground", light.ground_radiance * environment);
+    p.set("u_light_irradiance", key.irradiance * MD_MAX(desc.shading.light, 0.0f));
+    p.set("u_sky",    surroundings.sky_radiance * environment);
+    p.set("u_ground", surroundings.ground_radiance * environment);
     p.set("u_linear_colors", desc.shading.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
     p.set("u_bounces", desc.bounces);
     p.set("u_bounce_light", desc.bounce_light);
@@ -1382,7 +1380,7 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
     POP_GPU_SECTION()
 }
 
-static void begin_layers(const Desc& desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir, const Grid* from) {
+static void begin_layers(const Desc& desc, const md_lighting_t& light, float environment, md_float3_t light_dir, const Grid* from) {
     const auto& m = desc.view->matrix.curr;
     const Grid& g = *gl.grid;
     PUSH_GPU_SECTION("Carry layers")
@@ -1529,7 +1527,7 @@ static void resolve_layers(const Desc& desc) {
 
 // The passes of a view that moves, from this one that does not, drawn beside their targets. The driver compiles a program when it is
 // first drawn with, and again for other kinds of textures and targets: the first frame of a turn would wait half a second for them
-static void rehearse(Desc desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir) {
+static void rehearse(Desc desc, const md_lighting_t& light, float environment, md_float3_t light_dir) {
     Grid* const still = gl.grid;
     const Grid* from = still;
     desc.moving = true;
@@ -1551,7 +1549,7 @@ static void rehearse(Desc desc, const md_gl_lighting_t& light, float environment
 }
 
 // The light of a view beside the one that stands still, whose samples stay as they are
-static Light trace_beside(const Desc& desc, const md_gl_lighting_t& light, float environment, md_float3_t light_dir) {
+static Light trace_beside(const Desc& desc, const md_lighting_t& light, float environment, md_float3_t light_dir) {
     constexpr int PARTS = 4096;         // All but none, as samples are of what is new
     constexpr int FIRST = 1 << 20;
     Grid* const still = gl.grid;
@@ -1627,17 +1625,23 @@ Light trace(const Desc& desc) {
     Grid& g = desc.moving && !desc.beside ? ensure_grid(MD_CLAMP(desc.moving_scale, 1, GRID_SCALE_MAX)) : all_pixels;
     const bool layers = scene_has_layers();
 
-    const md_gl_lighting_t light = md_gl_lighting(desc.shading.mode);
+    const md_lighting_t& light = desc.shading.lighting;
+    const md_directional_light_t& key_light = light.directional_lights[0];
+    const md_float3_t light_dir = md_float3_normalize(key_light.direction);
     const float environment = MD_MAX(desc.shading.environment, 0.0f);
 
     // What the samples are of
     const auto& m = desc.view->matrix.curr;
-    uint64_t key = md_hash64(&light, sizeof(light), desc.scene_key);
+    const md_float3_t lights[3] = {key_light.irradiance, light.environment.sky_radiance, light.environment.ground_radiance};
+    uint64_t key = md_hash64(lights, sizeof(lights), desc.scene_key);
     const float lit[5] = {environment, desc.shading.light, desc.light_radius, (float)desc.bounces, desc.bounce_light};
     key = md_hash64(lit, sizeof(lit), key);
     const float look[5] = {(float)desc.shading.mode, (float)desc.shading.colors, desc.shading.ambient, desc.shading.specular, desc.shadows ? 1.0f : 0.0f};
     key = md_hash64(look, sizeof(look), key);
     const uint64_t lit_key = key;
+    // Where the lights are is not part of that: they turn with the view, and what was found is worth less by how far (turned)
+    const md_float3_t directions[2] = {light_dir, light.environment.up};
+    key = md_hash64(directions, sizeof(directions), key);
     key = md_hash64(&m.view, sizeof(m.view), key);
     key = md_hash64(&m.proj_no_jitter, sizeof(m.proj_no_jitter), key);
     key = key ? key : 1;
@@ -1666,7 +1670,7 @@ Light trace(const Desc& desc) {
     if (desc.beside) {
         Light beside = {.done = true};
         if (&g == gl.grid && gl.lit && lit_key == gl.lit_key) {
-            beside = trace_beside(desc, light, environment, direction_to_world(md_float4x4_inverse(m.view), light.light_dir));
+            beside = trace_beside(desc, light, environment, light_dir);
         }
         end();
         return beside;
@@ -1681,7 +1685,6 @@ Light trace(const Desc& desc) {
     gl.grid = &g;
     if (other && !stopped) gl.shown = &g;
     if (g.scale > 1) shrink_surfaces(desc);
-    const md_float3_t light_dir = direction_to_world(md_float4x4_inverse(m.view), light.light_dir);
     if (other) {
         gl.first += gl.samples + (gl.part > 0 ? gl.part_samples : 0);
         gl.samples = gl.part = gl.resolved_samples = 0;

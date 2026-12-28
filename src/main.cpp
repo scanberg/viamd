@@ -7469,8 +7469,9 @@ static void draw_batches(const ApplicationState* state, const md_array(md_gl_bat
 
 // What was put into a list for this frame, which is then empty for the next
 static void draw_list(ApplicationState* state, md_gl_list_t* list) {
-    md_array(md_gl_batch_t) batches = 0;
-    md_gl_list_batches(&batches, list, frame_alloc);
+    const size_t count = md_gl_list_batch_count(list);
+    md_array(md_gl_batch_t) batches = md_array_create(md_gl_batch_t, count, frame_alloc);
+    md_gl_list_batches(batches, count, list);
     draw_batches(state, batches);
     md_gl_list_clear(list);
 }
@@ -7545,11 +7546,10 @@ static md_float2_t lens_point(int i) {
 // How the main view is made into an image
 static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     const auto& v = state->visuals;
-    md_gl_post_settings_t s = visuals_post_settings(*state);
+    md_gl_post_settings_t s = visuals_post_settings(*state, state->view.param.matrix.curr.view);
 
     s.occlusion.temporal        = v.occlusion_temporal;
     s.occlusion.shadow.enabled  = v.shadows.enabled;
-    s.occlusion.shadow.softness = v.shadows.softness;
     s.occlusion.ao.enabled      = v.ssao.enabled;
     s.occlusion.ao.mode         = v.ssao.mode;
     // Traced light starts from this and has no strength: what is occluded and what is passed on are in balance as they are found
@@ -7786,7 +7786,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     raytrace::Desc desc = {
         .gbuffer = &state->gbuffer,
         .view = &view,
-        .shading = visuals_shading(*state),
+        .shading = visuals_shading(*state, state->view.param.matrix.curr.view),
         .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
         .shadows = state->visuals.shadows.enabled,
         .scene_key = scene,
@@ -8697,7 +8697,7 @@ static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSu
         .shading = {
             .roughness = 0.3f,
             .ior = 1.5f,
-            .look = visuals_shading(*state),
+            .look = visuals_shading(*state, state->view.param.matrix.curr.view),
         },
         .scene_hash = md_hash64_combine(opaque_scene_hash(state), meshes.colors_hash),
         .keep_drawing = state->profiler_keep_isomeshes,
@@ -8752,7 +8752,7 @@ static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, Electronic
         .shading = {
             .roughness = 0.3f,
             .ior = 1.5f,
-            .look = visuals_shading(*state),
+            .look = visuals_shading(*state, state->view.param.matrix.curr.view),
         },
     };
 }

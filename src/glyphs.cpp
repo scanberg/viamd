@@ -541,9 +541,6 @@ uint32_t glyphs_count(const GlyphRepresentation& g) { return g.data ? g.data->nu
 // ---------------------------------------------------------------------------
 
 bool glyphs_batch(md_gl_batch_t* out, const GlyphRepresentation& g, uint32_t pick) {
-    // With flat ends, of the radius of its points
-    static const md_gl_stick_style_t cylinder = { .shape = MD_GL_STICK_CONE, .radius = 1.0f };
-
     const GlyphData* d = g.data;
     if (!d || d->num == 0 || !d->gl.xyz.id) return false;
     *out = {};
@@ -553,7 +550,8 @@ bool glyphs_batch(md_gl_batch_t* out, const GlyphRepresentation& g, uint32_t pic
     out->pick_points = pick;
     out->pick_prims  = UINT32_MAX;
     if (d->cylinders) {
-        out->sticks.styles      = &cylinder;
+        // With flat ends, of the radius of its points
+        out->sticks.styles[0]   = { .shape = MD_GL_STICK_CONE, .radius = 1.0f };
         out->sticks.style_count = 1;
         out->sticks.radius      = 1.0f;
     } else {
