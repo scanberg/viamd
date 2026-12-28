@@ -3,6 +3,7 @@
 #include <representation.h>
 #include <field.h>
 
+#include <md_color.h>
 #include <md_system.h>
 
 #include <core/md_log.h>
@@ -784,39 +785,40 @@ void representation_atom_colors(uint32_t* colors, size_t num_atoms, ApplicationS
         color_atoms_uniform(colors, num_atoms, convert_color(rep->base_color));
         break;
     case ColorMapping::Type:
-        color_atoms_type(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_PARTICLE_TYPE);
         break;
     case ColorMapping::Serial:
-        color_atoms_idx(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_ATOM_INDEX);
         break;
     case ColorMapping::ResName:
-        color_atoms_res_name(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_RESIDUE_NAME);
         break;
     case ColorMapping::ResType:
-        color_atoms_res_type(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_RESIDUE_TYPE);
         break;
     case ColorMapping::ResSeqId:
-        color_atoms_res_seq_id(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_RESIDUE_SEQ_ID);
         break;
     case ColorMapping::ResIndex:
-        color_atoms_res_idx(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_RESIDUE_INDEX);
         break;
     case ColorMapping::ChainId:
-        color_atoms_chain_id(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_CHAIN_ID);
         break;
     case ColorMapping::ChainIndex:
-        color_atoms_chain_idx(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_CHAIN_INDEX);
         break;
     case ColorMapping::PartIndex:
-        color_atoms_part_idx(colors, num_atoms, sys);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_PART_INDEX);
         break;
     case ColorMapping::SecondaryStructure: {
-        SecondaryStructurePalette palette = {
+        const md_secondary_structure_colors_t ss_colors = {
             .coil  = convert_color(rep->secondary_structure.color_coil),
             .helix = convert_color(rep->secondary_structure.color_helix),
             .sheet = convert_color(rep->secondary_structure.color_sheet),
+            .other = 0xFF555555,
         };
-        color_atoms_secondary_structure(colors, num_atoms, sys, displayed_secondary_structure(state), palette);
+        md_system_atom_colors_secondary_structure(colors, num_atoms, &sys, displayed_secondary_structure(state), &ss_colors);
         break;
     }
     case ColorMapping::Attribute: {

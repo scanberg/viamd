@@ -19,6 +19,7 @@
 
 #include <md_gto.h>
 #include <md_gto_iso.h>
+#include <md_color.h>
 #include <md_system.h>
 #include <md_element.h>
 #include <md_topo.h>
@@ -2734,7 +2735,7 @@ struct QuantumChemistry : viamd::EventHandler {
 
         size_t num_colors = state.mold.sys.atom.count;
         uint32_t* colors = (uint32_t*)md_vm_arena_push(state.allocator.frame, num_colors * sizeof(uint32_t));
-        color_atoms_type(colors, num_colors, state.mold.sys);
+        md_system_atom_colors(colors, num_colors, &state.mold.sys, MD_COLOR_BY_PARTICLE_TYPE);
 
         if (qm.system_index) {
             md_bitset_t mask = md_bitset_from_indices((uint32_t*)qm.system_index, qm.count, state.allocator.frame);

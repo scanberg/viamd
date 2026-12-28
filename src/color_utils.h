@@ -271,30 +271,8 @@ constexpr inline uint32_t convert_color(md_float4_t in) {
     return out;
 }
 
-struct SecondaryStructurePalette {
-    uint32_t unknown = 0xFF555555;
-    uint32_t coil    = 0xFFDDDDDD;
-    uint32_t helix   = 0xFF22DD22;
-    uint32_t sheet   = 0xFF2222DD;
-};
-
+// The other colors of atoms are those of mdlib (md_color.h)
 void color_atoms_uniform            (uint32_t* colors, size_t count, uint32_t color);
-void color_atoms_cpk                (uint32_t* colors, size_t count, const md_system_t& sys);
-void color_atoms_type               (uint32_t* colors, size_t count, const md_system_t& sys);
-void color_atoms_idx                (uint32_t* colors, size_t count, const md_system_t& sys);
-void color_atoms_res_name           (uint32_t* colors, size_t count, const md_system_t& sys);
-// The colour of the type of each residue (sys.residue.type), white before the types are inferred
-void color_atoms_res_type           (uint32_t* colors, size_t count, const md_system_t& sys);
-void color_atoms_res_seq_id         (uint32_t* colors, size_t count, const md_system_t& sys);
-void color_atoms_res_idx            (uint32_t* colors, size_t count, const md_system_t& sys);
-// By the chains (md_chain_data_t): their ids, or their positions. An atom in no chain is white.
-void color_atoms_chain_id           (uint32_t* colors, size_t count, const md_system_t& sys);
-void color_atoms_chain_idx          (uint32_t* colors, size_t count, const md_system_t& sys);
-// By the parts (md_part_data_t), their positions: each strand, ligand and water. An atom in no part is white.
-void color_atoms_part_idx           (uint32_t* colors, size_t count, const md_system_t& sys);
-// secondary_structure: one per segment of sys.protein_backbone, for the displayed state usually
-// displayed_secondary_structure (viamd.h); NULL colors everything as unknown
-void color_atoms_secondary_structure(uint32_t* colors, size_t count, const md_system_t& sys, const md_secondary_structure_t* secondary_structure, const SecondaryStructurePalette& palette = SecondaryStructurePalette());
 
 static inline md_float4_t scale_saturation(md_float4_t rgba, float scale) {
     md_float3_t lab = linear_srgb_to_oklab(md_float3_from_float4(rgba));

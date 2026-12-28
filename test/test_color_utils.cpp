@@ -2,6 +2,7 @@
 
 #include <color_utils.h>
 
+#include <md_color.h>
 #include <md_system.h>
 #include <md_infer.h>
 #include <md_pdb.h>
@@ -138,7 +139,7 @@ UTEST(viamd_color, res_type) {
     ASSERT_EQ(3, (int)sys.residue.count);
 
     uint32_t colors[9] = {};
-    color_atoms_res_type(colors, 9, sys);
+    md_system_atom_colors(colors, 9, &sys, MD_COLOR_BY_RESIDUE_TYPE);
     for (int a = 0; a < 4; ++a) EXPECT_EQ(md_monomer_color(MD_MONOMER_ALA), colors[a]);
     for (int a = 4; a < 8; ++a) EXPECT_EQ(md_monomer_color(MD_MONOMER_HIS), colors[a]);
     EXPECT_EQ(md_residue_type_color(&sys.residue.type, (size_t)md_system_residue_type_idx(&sys, 2)) | 0xFF000000u, colors[8]);
@@ -146,7 +147,7 @@ UTEST(viamd_color, res_type) {
     // A color of its own, opaque whatever alpha it was given
     const md_residue_type_idx_t his = md_system_residue_type_idx(&sys, 1);
     sys.residue.type.color[his] = 0x00102030u;
-    color_atoms_res_type(colors, 9, sys);
+    md_system_atom_colors(colors, 9, &sys, MD_COLOR_BY_RESIDUE_TYPE);
     for (int a = 4; a < 8; ++a) EXPECT_EQ(0xFF102030u, colors[a]);
 
     md_arena_allocator_destroy(alloc);
