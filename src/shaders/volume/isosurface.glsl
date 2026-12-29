@@ -17,7 +17,7 @@ uniform float u_basic;
 uniform float u_basic_ambient;
 uniform float u_basic_specular;
 uniform float u_linear_colors;
-uniform float u_light_strength;
+uniform float u_basic_light;
 #else
 #ifndef MAX_ISO
 #define MAX_ISO 8
@@ -54,7 +54,7 @@ layout(std140) uniform IsoUniforms {
     float u_basic_ambient;
     float u_basic_specular;
     float u_linear_colors;      // 1: the colours are linear reflectances, 0: sRGB (as in the compose pass)
-    float u_light_strength;     // of the directional light, relative to u_dir_radiance (and to the basic light)
+    float u_basic_light;        // of the basic model, which only has the direction of the key light
 };
 
 uniform float u_iso_values[MAX_ISO];
@@ -132,10 +132,10 @@ const float BASIC_SHININESS = 48.0;
 
 vec3 shade_basic(vec3 color, vec3 N, vec3 V, float highlight) {
     float w = 0.5 + 0.5 * dot(N, u_light_dir);
-    vec3  c = clamp(color, 0.0, 1.0) * (u_basic_ambient + u_light_strength * (1.0 - u_basic_ambient) * w * w);
+    vec3  c = clamp(color, 0.0, 1.0) * (u_basic_ambient + u_basic_light * (1.0 - u_basic_ambient) * w * w);
     c /= max(1.0, max(c.r, max(c.g, c.b)));
     vec3  H = normalize(u_light_dir + V);
-    float s = u_light_strength * highlight * pow(max(dot(N, H), 0.0), BASIC_SHININESS);
+    float s = u_basic_light * highlight * pow(max(dot(N, H), 0.0), BASIC_SHININESS);
     c = mix(c, vec3(1.0), clamp(s, 0.0, 1.0));
     return (u_linear_colors > 0.5) ? c : srgb_to_linear(c);
 }
@@ -146,7 +146,7 @@ vec3 shade_basic(vec3 color, vec3 N, vec3 V, float highlight) {
 vec3 medium_radiance(vec3 color, vec3 N, vec3 V) {
     if (u_basic > 0.5) return shade_basic(color, N, V, 0.0);
     vec3 albedo = (u_linear_colors > 0.5) ? clamp(color, 0.0, 1.0) : srgb_to_linear(color);
-    vec3 direct = INV_PI * u_dir_radiance * u_light_strength * clamp(dot(N, u_light_dir), 0.0, 1.0);
+    vec3 direct = INV_PI * u_dir_radiance * clamp(dot(N, u_light_dir), 0.0, 1.0);
     return albedo * (direct + environment_irradiance(N));
 }
 
@@ -184,7 +184,7 @@ void shade_surface(vec3 color, float alpha, vec3 N, vec3 V, out vec3 L, out floa
         float D = DistributionGGX(NdotH, roughness);
         float G = GeometrySchlickGGX(NdotV, roughness) * GeometrySchlickGGX(NdotL, roughness);
         float F = FresnelSchlick(HdotV, F0);
-        vec3  E = u_dir_radiance * u_light_strength;
+        vec3  E = u_dir_radiance;
         specular += vec3(D * G * F / (4.0 * NdotV * NdotL + 0.0001)) * E * NdotL;
         diffuse  += diffuse_share(roughness) * (1.0 - F) * albedo * INV_PI * E * NdotL;
     }
@@ -284,7 +284,7 @@ const float CUTOUT = 0.5;
 void write_surface(vec3 p, vec3 N, vec3 color) {
     vec3 x = (u_model_to_view * vec4(p, 1.0)).xyz;
     vec4 c = u_view_to_clip * vec4(x, 1.0);
-    gl_FragDepth = (c.z / c.w) * 0.5 + 0.5;
+    gl_FragDepth = c.z / c.w;
     write_gbuffer(x, vec3(0.0), N, vec4(color, 1.0), 0xFFFFFFFFu);
 }
 #else
@@ -315,7 +315,8 @@ bool clip_ray(vec2 ndc, out vec3 p0, out vec3 ray) {
         }
     }
 
-    float depth = (u_use_depth > 0.5) ? texelFetch(u_tex_depth, px, 0).r : 1.0;
+    // Reversed in the G-buffer, not in the proxy's
+    float depth = (u_use_depth > 0.5) ? 1.0 - texelFetch(u_tex_depth, px, 0).r : 1.0;
     if (proxy_entry >= depth) return false;
     vec3 pn  = unproject(ndc, 0.0);
     vec3 pf  = unproject(ndc, depth);

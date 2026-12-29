@@ -26,7 +26,7 @@
 
 uniform sampler2D   u_tex_history_color;
 uniform sampler2D   u_tex_history_t;
-uniform sampler2D   u_tex_depth;        // of the opaque scene in this frame
+uniform sampler2D   u_tex_depth;        // of the opaque scene in this frame, reversed as in the G-buffer
 uniform int         u_use_depth;
 uniform vec4        u_proj_zw;          // of the projection, what makes z and w: [2][2], [3][2], [2][3], [3][3]
 uniform float       u_pixel_size;       // the height of a pixel where w is 1
@@ -74,7 +74,7 @@ float distance_of(float depth) {
 // How far away the opaque scene is
 float scene_distance(ivec2 px) {
     if (u_use_depth == 0) return 0.0;
-    return min(distance_of(texelFetch(u_tex_depth, px, 0).r), 65000.0);    // half floats
+    return min(distance_of(1.0 - texelFetch(u_tex_depth, px, 0).r), 65000.0);    // half floats
 }
 
 // Whether that is on another surface than what is at z0: farther from it than the jitter moves over on a surface at an

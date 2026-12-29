@@ -2405,7 +2405,7 @@ void load_workspace(ApplicationState* data, md_str_t filename) {
                 if      (md_str_eq(ident, MD_STR_LIT("BackgroundColor")))      viamd::extract_vec3(v.background.color, arg);
                 // BackgroundIntensity scaled the background radiance up to the white point of the tone mappers.
                 // The background now shows as picked, so it is ignored.
-                else if (md_str_eq(ident, MD_STR_LIT("ShadingMode")))          viamd::extract_enum(v.shading.mode, arg, (int)MD_GL_SHADING_COUNT);
+                else if (md_str_eq(ident, MD_STR_LIT("ShadingMode")))          viamd::extract_enum(v.shading.mode, arg, (int)ShadingMode::Count);
                 else if (md_str_eq(ident, MD_STR_LIT("ShadingColors")))        viamd::extract_enum(v.shading.colors, arg, (int)MD_GL_COLORS_COUNT);
                 else if (md_str_eq(ident, MD_STR_LIT("ShadingLight")))         viamd::extract_flt(v.shading.light, arg);
                 else if (md_str_eq(ident, MD_STR_LIT("ShadingEnvironment")))   viamd::extract_flt(v.shading.environment, arg);
@@ -6532,6 +6532,7 @@ bool picking_surface_poll_hit(
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.depth_pbo);
     glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof(depth), &depth);
+    depth = 1.0f - depth;   // That of the G-buffer is reversed: 1 is now where nothing is
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     POP_GPU_SECTION()

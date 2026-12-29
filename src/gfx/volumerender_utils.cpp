@@ -184,7 +184,7 @@ struct IsoUniformData {
     float  basic_ambient;
     float  basic_specular;
     float  linear_colors;   // 1: MD_GL_COLORS_LINEAR
-    float  light_strength;
+    float  basic_light;
 };
 static_assert(sizeof(IsoUniformData) == 3 * 64 + 9 * 16, "IsoUniformData must match the std140 layout of IsoUniforms");
 
@@ -749,22 +749,22 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
     data.use_depth         = desc.render_target.depth && !opaque ? 1.0f : 0.0f;     // the G-buffer's by the depth test
     const md_gl_shading_t& look = desc.shading.look;
     const md_directional_light_t& light = look.lighting.directional_lights[0];
-    data.sky_radiance      = look.lighting.environment.sky_radiance * MD_MAX(look.environment, 0.0f);
+    data.sky_radiance      = look.lighting.environment.sky_radiance;
     data.roughness         = desc.shading.roughness;
     data.dir_radiance      = light.irradiance;
     data.F0                = powf((n1 - n2) / (n1 + n2), 2.0f);
     data.light_dir         = md_float3_normalize(md_float4x4_mul_float3(desc.matrix.view, light.direction, 0.0f));
-    data.ground_radiance   = look.lighting.environment.ground_radiance * MD_MAX(look.environment, 0.0f);
+    data.ground_radiance   = look.lighting.environment.ground_radiance;
     data.field_beg         = desc.field.range_beg;
     data.inv_res           = {1.0f / (float)desc.render_target.width, 1.0f / (float)desc.render_target.height};
     data.field_inv_ext     = field_ext != 0.0f ? 1.0f / field_ext : 0.0f;
     data.optical_scale     = ISO_OPTICAL_SCALE;
     data.entry_from_near   = near_plane_cuts(model_to_clip, desc.clip_volume.min, desc.clip_volume.max) ? 1.0f : 0.0f;
     data.basic             = look.mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f;
-    data.basic_ambient     = MD_CLAMP(look.ambient, 0.0f, 1.0f);
-    data.basic_specular    = MD_MAX(look.specular, 0.0f);
+    data.basic_ambient     = MD_CLAMP(look.basic.ambient, 0.0f, 1.0f);
+    data.basic_specular    = MD_MAX(look.basic.specular, 0.0f);
     data.linear_colors     = look.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f;
-    data.light_strength    = MD_MAX(look.light, 0.0f);
+    data.basic_light       = MD_MAX(look.basic.light, 0.0f);
 
     const SavedState saved = save_state();
 
@@ -907,7 +907,7 @@ layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec4 out_distance;
 
 float distance_of(float depth) {
-    float z = depth * 2.0 - 1.0;
+    float z = 1.0 - 2.0 * depth;    // Reversed in the G-buffer
     return abs((u_proj_zw.w * z - u_proj_zw.y) / (u_proj_zw.x - u_proj_zw.z * z));
 }
 

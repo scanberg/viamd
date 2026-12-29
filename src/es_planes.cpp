@@ -891,14 +891,14 @@ void main() {
 
 static const char* outline_fs = R"(
 #version 330 core
-uniform sampler2D u_depth;      // the scene's, window depth
+uniform sampler2D u_depth;      // the scene's, reversed: 1 at the near plane
 uniform vec2 u_scale;           // its texels per framebuffer pixel
 uniform vec2 u_origin;          // the view's corner in the framebuffer (the viewport's): the depth's first texel
 in vec4 v_col;
 in vec2 v_edge;
 out vec4 out_frag;
 void main() {
-    float scene = texelFetch(u_depth, ivec2((gl_FragCoord.xy - u_origin) * u_scale), 0).r;
+    float scene = 1.0 - texelFetch(u_depth, ivec2((gl_FragCoord.xy - u_origin) * u_scale), 0).r;
     // behind the scene (a margin for the scene's jitter and the depth's rounding)
     if (gl_FragCoord.z > scene + 2.0e-6) discard;
     // its edges feathered over a pixel

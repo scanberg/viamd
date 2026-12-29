@@ -61,7 +61,7 @@ float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
 uniform sampler2D u_depth;
 uniform sampler2D u_normal;
-uniform vec4  u_linearize;      // The depth along the view axis from that of the device: (x * d + y) / (z * d + w)
+uniform vec4  u_linearize;      // z of view space from the depth of the G-buffer: (x * d + y) / (z * d + w)
 uniform vec4  u_unproject;      // View space xy of a pixel at depth 1: xy * p + zw
 uniform float u_perspective;
 
@@ -86,9 +86,8 @@ Surface surface_of(ivec2 p, float z) {
 }
 
 Surface surface_at(ivec2 p) {
-    float d   = texelFetch(u_depth, p, 0).r;
-    float ndc = d * 2.0 - 1.0;
-    return surface_of(p, d < 1.0 ? (u_linearize.x * ndc + u_linearize.y) / (u_linearize.z * ndc + u_linearize.w) : 0.0);
+    float d = texelFetch(u_depth, p, 0).r;
+    return surface_of(p, d > 0.0 ? (u_linearize.x * d + u_linearize.y) / (u_linearize.z * d + u_linearize.w) : 0.0);
 }
 
 float pixel_size(float z) {
@@ -383,10 +382,10 @@ uniform vec4 u_coarse_unproject;
 uniform int  u_scale;
 
 Surface coarse_surface_at(ivec2 q) {
-    float d = texelFetch(u_coarse_depth, q, 0).r, ndc = d * 2.0 - 1.0;
-    float z = (u_linearize.x * ndc + u_linearize.y) / (u_linearize.z * ndc + u_linearize.w);
+    float d = texelFetch(u_coarse_depth, q, 0).r;
+    float z = (u_linearize.x * d + u_linearize.y) / (u_linearize.z * d + u_linearize.w);
     return Surface(vec3(((vec2(q) + 0.5) * u_coarse_unproject.xy + u_coarse_unproject.zw) * mix(1.0, -z, u_perspective), z),
-                   decode_normal(texelFetch(u_coarse_normal, q, 0).xy), d < 1.0);
+                   decode_normal(texelFetch(u_coarse_normal, q, 0).xy), d > 0.0);
 }
 
 #if PASS == PASS_BESIDE

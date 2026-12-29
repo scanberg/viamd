@@ -89,7 +89,7 @@ uniform float u_F0;
 uniform float u_basic;                  // As isosurface.glsl
 uniform float u_basic_ambient;
 uniform float u_basic_specular;
-uniform float u_light_strength;
+uniform float u_basic_light;
 uniform float u_shadows;                // 0: the key light reaches all of them
 uniform vec3  u_layers_min;             // The box around them
 uniform vec3  u_layers_max;
@@ -764,8 +764,9 @@ vec4 first_numbers(ivec2 pixel, uint k, out vec2 choices) {
 }
 #endif
 
+// By the depth of the G-buffer: 1 at the near plane, 0 at the far plane and where nothing is
 vec3 to_world(vec2 pixel, float depth) {
-    vec4 p = u_clip_to_world * vec4(vec3(pixel * u_inv_size, depth) * 2.0 - 1.0, 1.0);
+    vec4 p = u_clip_to_world * vec4(pixel * u_inv_size * 2.0 - 1.0, 1.0 - 2.0 * depth, 1.0);
     return p.xyz / p.w;
 }
 
@@ -786,7 +787,7 @@ bool has_path(ivec2 pixel) {
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     float depth = texelFetch(u_depth, pixel, 0).r;
-    if (depth >= 1.0) discard;
+    if (depth <= 0.0) discard;
     bool  paths = has_path(pixel);
     if (!paths && u_key_everywhere == 0) discard;
 
@@ -798,7 +799,7 @@ void main() {
     Ground here = Ground(N, offset, 0.0);       // Nothing translucent is in the G-buffer
     rng = hash(uvec2(pixel));
 #if TRANSLUCENT
-    vec4  media = paths ? media_at(o, normalize(to_world(gl_FragCoord.xy, 0.0) - P)) : vec4(0.0);
+    vec4  media = paths ? media_at(o, normalize(to_world(gl_FragCoord.xy, 1.0) - P)) : vec4(0.0);
 #else
     vec4  media = vec4(0.0);
 #endif
@@ -864,7 +865,7 @@ void key_light(vec3 N, vec3 V, vec3 L, out float specular, out float rest) {
 
 // The basic model, of a color as it is stored
 vec3 shade_basic(vec3 color, vec3 N, vec3 V, float highlight, float light) {
-    light *= u_light_strength;
+    light *= u_basic_light;
     float w = 0.5 + 0.5 * dot(N, u_light_dir);
     vec3  c = color * (u_basic_ambient + light * (1.0 - u_basic_ambient) * w * w);
     c /= max(1.0, max(c.r, max(c.g, c.b)));
@@ -926,7 +927,7 @@ void main() {
 #endif
 
     // The ray of the camera to the surface in the G-buffer, or as far as there is
-    vec3  o = to_world(gl_FragCoord.xy, 0.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
+    vec3  o = to_world(gl_FragCoord.xy, 1.0), end = to_world(gl_FragCoord.xy, texelFetch(u_depth, pixel, 0).r);
     float reach = distance(o, end);
     vec3  d = (end - o) / reach, V = -d;
     vec3  inv = 1.0 / (d + vec3(equal(d, vec3(0.0))) * 1.0e-9);

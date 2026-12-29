@@ -31,7 +31,7 @@ void main() {
     vec3 n = (x - v_c) / v_r;
 
     vec4 clip = u_view_to_clip * vec4(x, 1.0);
-    gl_FragDepth = (clip.z / clip.w) * 0.5 + 0.5;
+    gl_FragDepth = clip.z / clip.w;
 
     vec3 color = texelFetch(u_sphere_color, v_sphere).rgb;
 

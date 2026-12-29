@@ -788,7 +788,7 @@ void representation_atom_colors(uint32_t* colors, size_t num_atoms, ApplicationS
         md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_PARTICLE_TYPE);
         break;
     case ColorMapping::Serial:
-        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_ATOM_INDEX);
+        md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_PARTICLE_INDEX);
         break;
     case ColorMapping::ResName:
         md_system_atom_colors(colors, num_atoms, &sys, MD_COLOR_BY_RESIDUE_NAME);

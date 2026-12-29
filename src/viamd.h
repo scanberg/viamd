@@ -155,6 +155,9 @@ enum class CameraMode { Perspective, Orthographic, Count };
 enum class InterpolationMode { Nearest, Linear, CubicSpline, BSpline, Count };
 // TAA: each frame blended with the ones before; FXAA: each frame on its own (nothing carried over time)
 enum class AntiAliasingMode { TAA, FXAA, Count };
+// Stored by value, in workspaces and the .ini: append, never insert or reorder
+enum class ShadingMode { Physical, Basic, Count };
+enum class AmbientOcclusionMode { Performance, Quality, Count };
 
 // Stored in workspaces by value: append, never insert or reorder. The order shown is color_mapping_order.
 enum class ColorMapping {
@@ -1487,7 +1490,8 @@ struct ApplicationState {
     } screenshot;
 
     struct {
-        md_gl_post_t* post = nullptr;              // Of the main view, whose history it keeps, and of the components' (which have none)
+        md_gl_post_t* post = nullptr;              // Of the main view and of the components'
+        md_gl_post_history_t* history = nullptr;   // Of the main view alone: the images of the components' are each on their own
     } gl;
 
     // --- MDLIB DATA ---
@@ -1693,7 +1697,7 @@ struct ApplicationState {
     // The image of the view as it was made last, before the marks (md_gl_post_present)
     struct {
         int width = 0, height = 0;
-        bool matte = false;             // How much it hides of the background is in alpha (md_gl_post_settings_t)
+        bool matte = false;             // How much it hides of the background is in alpha (MD_GL_POST_FLAG_MATTE)
         uint32_t fbo = 0;
         uint32_t tex = 0;
     } image;
@@ -1778,7 +1782,7 @@ struct ApplicationState {
         } background;
 
         struct {
-            md_gl_shading_mode_t mode = MD_GL_SHADING_PHYSICAL;
+            ShadingMode mode = ShadingMode::Physical;
             md_gl_colors_t colors = MD_GL_COLORS_LINEAR;   // the look the colours had before
             float light = 1.0f;         // strength of the directional light
             float environment = 1.0f;   // strength of the light from the surroundings (physically based)
@@ -1796,10 +1800,10 @@ struct ApplicationState {
         struct { 
             bool enabled = true;
             float intensity = 5.0f;     // this one: as occluded as it is
-            md_gl_ao_mode_t mode = MD_GL_AO_PERFORMANCE;
+            AmbientOcclusionMode mode = AmbientOcclusionMode::Performance;
         } ssao;
 
-        bool occlusion_temporal = true; // accumulate the shadows and the ambient occlusion over frames
+        bool occlusion_temporal = true; // accumulate the shadows and the ambient occlusion over frames. With TAA they always are
 
         // In place of both, and with the light the surfaces pass on to each other, once the view stands still
         raytrace::Settings ray_tracing;
@@ -3072,16 +3076,21 @@ const PickingRange* picking_space_find_range(const PickingSpace& space, PickingD
 static inline md_gl_shading_t visuals_shading(const ApplicationState& state, const md_float4x4_t& view) {
     const auto& s = state.visuals.shading;
     md_directional_light_t* key_light = (md_directional_light_t*)md_alloc(state.allocator.frame, sizeof(md_directional_light_t));
-    const md_lighting_t lighting = md_gl_lighting(key_light, s.mode, view.elem[0]);
-    key_light->radius = state.visuals.shadows.softness;
+    md_lighting_t lighting = md_gl_lighting(key_light, view.elem[0]);
+    const float light = MD_MAX(s.light, 0.0f), environment = MD_MAX(s.environment, 0.0f);
+    key_light->irradiance = key_light->irradiance * light;
+    key_light->radius     = state.visuals.shadows.softness;
+    lighting.environment.sky_radiance    = lighting.environment.sky_radiance * environment;
+    lighting.environment.ground_radiance = lighting.environment.ground_radiance * environment;
+    if (s.mode == ShadingMode::Basic) {
+        // Closer to the view axis, so that the surfaces facing the viewer keep close to their full color
+        key_light->direction = md_float4x4_mul_float3(md_float4x4_inverse(view), {0.3f, 0.4f, 1.0f}, 0.0f);
+    }
     return {
-        .mode        = s.mode,
-        .colors      = s.colors,
-        .lighting    = lighting,
-        .light       = s.light,
-        .environment = s.environment,
-        .ambient     = s.ambient,
-        .specular    = s.specular,
+        .mode     = s.mode == ShadingMode::Basic ? MD_GL_SHADING_BASIC : MD_GL_SHADING_PHYSICAL,
+        .colors   = s.colors,
+        .lighting = lighting,
+        .basic    = {.light = light, .ambient = s.ambient, .specular = s.specular},
     };
 }
 
@@ -3091,8 +3100,10 @@ static inline md_gl_post_settings_t visuals_post_settings(const ApplicationState
     md_gl_post_settings_t s = {};
     s.background = v.background.color;
     s.shading    = visuals_shading(state, view);
-    s.tonemap    = { .enabled = v.tonemapping.enabled, .curve = v.tonemapping.tonemapper, .exposure = v.tonemapping.exposure, .gamma = v.tonemapping.gamma };
-    s.fxaa       = true;
+    // The curve None of the menu still has the exposure and the gamma, which without tone mapping there is none of
+    const md_gl_curve_t curve = MD_MAX(v.tonemapping.tonemapper, MD_GL_CURVE_EXPOSURE_GAMMA);
+    s.tonemap    = { .curve = v.tonemapping.enabled ? curve : MD_GL_CURVE_NONE, .exposure = v.tonemapping.exposure, .gamma = v.tonemapping.gamma };
+    s.aa.mode    = MD_GL_AA_FXAA;
     return s;
 }
 

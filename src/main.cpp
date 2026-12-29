@@ -150,7 +150,9 @@ static bool iso_mesh_converged = true;
 // Made, or made again
 static void init_shaders(ApplicationState* state) {
     md_gl_post_destroy(state->gl.post);
-    state->gl.post = md_gl_post_create();
+    md_gl_post_history_destroy(state->gl.history);
+    state->gl.post    = md_gl_post_create();
+    state->gl.history = md_gl_post_history_create();
 }
 
 // The image the scene is made into and kept in, of the size of the view
@@ -407,9 +409,14 @@ static constexpr int   RAY_TRACING_SAMPLES_MAX  = 16384;
 static constexpr float RAY_TRACING_FRAME_MS_MIN = 6.0f;
 static constexpr float RAY_TRACING_FRAME_MS_MAX = 100.0f;
 
+// Whether the main view has a history (md_gl_post_history_t), in which the TAA and the shadows and the occlusion accumulate
+static inline bool accumulates(const ApplicationState* state) {
+    return taa_active(state) || state->visuals.occlusion_temporal;
+}
+
 static inline bool occlusion_temporal_active(const ApplicationState* state) {
     const bool shadows = state->visuals.shadows.enabled && state->visuals.shading.light > 0.0f;
-    return (shadows || state->visuals.ssao.enabled) && state->visuals.occlusion_temporal;
+    return (shadows || state->visuals.ssao.enabled) && accumulates(state);
 }
 
 // The colour and alpha of a slice's edge as the slices are drawn (behind what of them is in front): none for the one
@@ -648,7 +655,7 @@ static void apply_visual_settings(void* user_data) {
     const decltype(state->visuals) factory = {};
     auto& v    = state->visuals;
     auto& look = state->settings.look;
-    if (!(0 <= (int)v.ssao.mode && (int)v.ssao.mode < MD_GL_AO_COUNT)) v.ssao.mode = factory.ssao.mode;
+    if (!(0 <= (int)v.ssao.mode && (int)v.ssao.mode < (int)AmbientOcclusionMode::Count)) v.ssao.mode = factory.ssao.mode;
     if (!(0 <= (int)v.anti_aliasing.mode && (int)v.anti_aliasing.mode < (int)AntiAliasingMode::Count)) v.anti_aliasing.mode = factory.anti_aliasing.mode;
     v.temporal_aa.jitter_samples = jitter_samples_options[jitter_samples_index(v.temporal_aa.jitter_samples)];
     state->settings.render_scale = MD_CLAMP(state->settings.render_scale, RENDER_SCALE_MIN, 1.0f);
@@ -657,7 +664,7 @@ static void apply_visual_settings(void* user_data) {
     v.ray_tracing.bounce_light = MD_CLAMP(v.ray_tracing.bounce_light, 0.0f, 1.0f);
     v.ray_tracing.samples  = MD_CLAMP(v.ray_tracing.samples, RAY_TRACING_SAMPLES_MIN, RAY_TRACING_SAMPLES_MAX);
     v.ray_tracing.frame_ms = MD_CLAMP(v.ray_tracing.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX);
-    if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < MD_GL_SHADING_COUNT)) look.shading.mode = factory.shading.mode;
+    if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < (int)ShadingMode::Count)) look.shading.mode = factory.shading.mode;
     if (!(0 <= (int)look.shading.colors && (int)look.shading.colors < MD_GL_COLORS_COUNT)) look.shading.colors = factory.shading.colors;
     if (!(0 <= (int)look.tonemapping.tonemapper && (int)look.tonemapping.tonemapper < MD_GL_CURVE_COUNT)) look.tonemapping.tonemapper = factory.tonemapping.tonemapper;
     visual_look_restore(state);
@@ -1758,6 +1765,7 @@ int main(int argc, char** argv) {
     md_gl_list_free(&state.gfx.world);
     md_gl_list_free(&state.gfx.overlay);
     md_gl_post_destroy(state.gl.post);
+    md_gl_post_history_destroy(state.gl.history);
     md_gl_shutdown();
     state.gl = {};
     md_gl_set_profiler(nullptr, nullptr);
@@ -2000,7 +2008,7 @@ static void draw_main_menu(ApplicationState* data) {
         }
         */
         if (ImGui::BeginMenu("Visuals")) {
-            const bool basic_shading = data->visuals.shading.mode == MD_GL_SHADING_BASIC;
+            const bool basic_shading = data->visuals.shading.mode == ShadingMode::Basic;
             const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
 
             // A menu sizes itself to what is in it, and the rows fill what there is: the width is set here
@@ -2135,12 +2143,12 @@ static void draw_main_menu(ApplicationState* data) {
 
             // How the scene is lit, how its colors are read, and what it is shown over
             if (prop::section("Shading")) {
-                const char* modes[MD_GL_SHADING_COUNT] = {"Physically Based", "Basic"};
+                const char* modes[(int)ShadingMode::Count] = {"Physically Based", "Basic"};
                 int mode = (int)data->visuals.shading.mode;
                 prop::row("mode", "Physically Based: lit as a plastic-like material by a light and its surroundings, then tone mapped.\n"
                                   "Basic: the colors as they are picked where a surface faces the light, darker away from it. No tone mapping.");
                 if (ImGui::Combo("##mode", &mode, modes, IM_ARRAYSIZE(modes))) {
-                    data->visuals.shading.mode = (md_gl_shading_mode_t)mode;
+                    data->visuals.shading.mode = (ShadingMode)mode;
                 }
                 prop::row("light", "Strength of the directional light, relative to the default (1).\n"
                                    "More makes the shapes stand out more, its shadows deeper, and the scene brighter. 0 leaves the surroundings only.");
@@ -2200,12 +2208,12 @@ static void draw_main_menu(ApplicationState* data) {
                                                "Quality: screen-space slices with a visibility bitmask, finds creases and cavities more reliably and avoids halos behind small atoms.");
                 machine_dirty |= ImGui::Checkbox("##ssao", &data->visuals.ssao.enabled);
                 if (ao_on) {
-                    const char* modes[MD_GL_AO_COUNT] = {"Performance", "Quality"};
+                    const char* modes[(int)AmbientOcclusionMode::Count] = {"Performance", "Quality"};
                     int mode = (int)data->visuals.ssao.mode;
                     ImGui::SameLine(0.0f, gap);
                     ImGui::SetNextItemWidth(-FLT_MIN);
                     if (ImGui::Combo("##ssao_mode", &mode, modes, IM_ARRAYSIZE(modes))) {
-                        data->visuals.ssao.mode = (md_gl_ao_mode_t)mode;
+                        data->visuals.ssao.mode = (AmbientOcclusionMode)mode;
                         machine_dirty = true;
                     }
                     const bool traced = data->visuals.ray_tracing.enabled;
@@ -2217,9 +2225,18 @@ static void draw_main_menu(ApplicationState* data) {
                 }
 
                 if (shadows_on || ao_on) {
-                    prop::row("temporal filter", "Accumulate the shadows and the occlusion over frames: removes the flicker in crevasses and smooths the soft shadows.\n"
-                                                 "Off gives a fixed sample pattern instead.");
-                    machine_dirty |= ImGui::Checkbox("##occlusion_temporal", &data->visuals.occlusion_temporal);
+                    // The history of the view is that of the TAA too: where there is one, both use it
+                    const bool taa = taa_active(data);
+                    prop::row("temporal filter", taa ? "Always on with TAA, which accumulates the frames as well"
+                                                     : "Accumulate the shadows and the occlusion over frames: removes the flicker in crevasses and smooths the soft shadows.\n"
+                                                       "Off gives a fixed sample pattern instead.");
+                    ImGui::BeginDisabled(taa);
+                    bool temporal = taa || data->visuals.occlusion_temporal;
+                    if (ImGui::Checkbox("##occlusion_temporal", &temporal)) {
+                        data->visuals.occlusion_temporal = temporal;
+                        machine_dirty = true;
+                    }
+                    ImGui::EndDisabled();
 
                     // Their GPU time in the main view (the component windows' have their own). The filtering is of both at once
                     const float total_ms = profiler::gpu_ms("Occlusion", "Render");
@@ -2287,13 +2304,13 @@ static void draw_main_menu(ApplicationState* data) {
             if (prop::section_toggle("Tone Mapping", &data->visuals.tonemapping.enabled, nullptr, false,
                                      basic_shading ? "Not used by Basic shading, which shows the colors as they are picked"
                                                    : "Map the lighting into the colors a display can show.\nOff: no curve, what is brighter than white is clipped.")) {
-                // ACES first: it is the default, the look the shading had before. Exposure Gamma is the same as None
-                // (exposure and gamma apply to every curve), and shows as it.
+                // ACES first: it is the default, the look the shading had before. None is that without a curve (exposure and
+                // gamma apply to all of them), also where MD_GL_CURVE_NONE is stored, as it was before (visuals_post_settings).
                 static const md_gl_curve_t tonemappers[] = {
                     MD_GL_CURVE_ACES,
                     MD_GL_CURVE_NEUTRAL,
                     MD_GL_CURVE_FILMIC,
-                    MD_GL_CURVE_NONE,
+                    MD_GL_CURVE_EXPOSURE_GAMMA,
                 };
                 static const char* tonemapper_names[] = {"ACES", "Neutral", "Filmic", "None"};
                 int idx = (int)MD_COUNTOF(tonemappers) - 1;
@@ -7159,14 +7176,13 @@ static void update_md_buffers(ApplicationState* data) {
     const bool   moved = (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) && !(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity);
     data->render.atoms_moved = moved;
     data->render.atoms_moving = moved ? data->render.atoms_moving + 1 : 0;
-    const float* atoms_from  = moved ? pbc_ext.elem : nullptr;
     const float* glyphs_from = moved && glyphs.positions_valid ? pbc_ext.elem : nullptr;
 
     if (data->mold.dirty_gpu_buffers & (MolBit_DirtyPosition | MolBit_ClearVelocity)) {
         // Placed from the atoms below, when a cartoon shows them
         glyphs.positions_valid = false;
         if (state.num_atoms >= sys.atom.count) {
-            md_gl_mol_set_xyz(&data->mold.gl_mol, state.xyz, atoms_from);
+            md_gl_mol_set_xyz(&data->mold.gl_mol, state.xyz, &state.unitcell, moved);
             for (size_t i = 0; i < md_array_size(data->view.assembly_subsets); ++i) {
                 md_gl_subset_set_box(&data->view.assembly_subsets[i], state.xyz);
             }
@@ -7548,41 +7564,36 @@ static md_gl_post_settings_t main_view_settings(const ApplicationState* state) {
     const auto& v = state->visuals;
     md_gl_post_settings_t s = visuals_post_settings(*state, state->view.param.matrix.curr.view);
 
-    s.occlusion.temporal        = v.occlusion_temporal;
-    s.occlusion.shadow.enabled  = v.shadows.enabled;
-    s.occlusion.ao.enabled      = v.ssao.enabled;
-    s.occlusion.ao.mode         = v.ssao.mode;
-    // Traced light starts from this and has no strength: what is occluded and what is passed on are in balance as they are found
-    s.occlusion.ao.intensity    = v.ray_tracing.enabled ? decltype(v.ssao){}.intensity : v.ssao.intensity;
+    // Kept, and presented after (render())
+    s.output = MD_GL_OUTPUT_KEEP;
+    if (v.shadows.enabled)  s.flags |= MD_GL_POST_FLAG_SHADOWS;
+    if (state->image.matte) s.flags |= MD_GL_POST_FLAG_MATTE;
 
-    s.dof.enabled     = v.dof.enabled;
-    s.dof.focus_depth = v.dof.focus_depth;
-    s.dof.aperture    = v.dof.aperture * 0.01f;
+    if (v.ssao.enabled) {
+        s.ao.mode = v.ssao.mode == AmbientOcclusionMode::Quality ? MD_GL_AO_QUALITY : MD_GL_AO_PERFORMANCE;
+        // Traced light starts from this and has no strength: what is occluded and what is passed on are in balance as they are found
+        s.ao.intensity = v.ray_tracing.enabled ? decltype(v.ssao){}.intensity : v.ssao.intensity;
+    }
 
-    s.fxaa = fxaa_active(state);
-    if (taa_active(state)) {
-        s.taa.enabled      = true;
-        s.taa.feedback_min = v.temporal_aa.feedback_min;
-        s.taa.feedback_max = v.temporal_aa.feedback_max;
+    if (v.dof.enabled) {
+        // Through the lens each frame is one of those averaged. What is far out of focus would show as so many images: each is blurred
+        // by as much as they are apart
+        s.dof.focus_depth = v.dof.focus_depth;
+        s.dof.aperture    = v.dof.aperture * 0.01f * (lens.on ? LENS_BLUR : 1.0f);
+    }
+
+    s.aa.mode = fxaa_active(state) ? MD_GL_AA_FXAA : MD_GL_AA_NONE;
+    if (taa_active(state) && !lens.on) {
+        s.aa.mode             = MD_GL_AA_TAA;
+        s.aa.taa.feedback_min = v.temporal_aa.feedback_min;
+        s.aa.taa.feedback_max = v.temporal_aa.feedback_max;
         // Of atoms that move, not of a view that does: of a scene that stands still it would only take time and hide what turns
         if (v.temporal_aa.motion_blur.enabled && state->render.atoms_moved) {
             // That of a frame of 1/60 s, whatever this one takes
             constexpr float MOTION_BLUR_REFERENCE_DT = 1.0f / 60.0f;
-            s.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
+            s.aa.taa.motion_blur = v.temporal_aa.motion_blur.motion_scale * MOTION_BLUR_REFERENCE_DT / (float)state->app.timing.delta_s;
         }
     }
-
-    if (lens.on) {
-        // Each frame by itself, which are averaged. What is far out of focus would show as so many images: each is blurred by as much as
-        // they are apart
-        s.taa.enabled = false;
-        s.occlusion.temporal = false;   // The frames of the view from the middle go on from the last of it
-        s.dof.aperture *= LENS_BLUR;
-    }
-
-    // Kept, and presented after (render())
-    s.keep  = true;
-    s.matte = state->image.matte;
     return s;
 }
 
@@ -7956,6 +7967,8 @@ static void render_scene(ApplicationState* state) {
     const md_gl_post_input_t input = {
         .gbuffer  = &state->gbuffer,
         .camera   = gl_camera(state->view.param),
+        // Not of the views through the lens: the frames of the one from the middle go on from the last of it
+        .history  = accumulates(state) && !lens.on ? state->gl.history : nullptr,
         .radiance = radiance_written ? state->gbuffer.radiance : 0,
         .radiance_depth = radiance_depth,
         .traced   = {.light = ray_tracing.traced.light, .visibility = ray_tracing.traced.visibility},

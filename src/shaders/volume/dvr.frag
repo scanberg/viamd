@@ -114,7 +114,7 @@ void main() {
     // One of its four, not the same as of the next
     if (u_scale > 1) px = min(px * 2 + ((px.x + px.y) & 1), textureSize(u_tex_depth, 0) - 1);
 
-    float depth = (u_use_depth > 0.5) ? texelFetch(u_tex_depth, px, 0).r : 1.0;
+    float depth = (u_use_depth > 0.5) ? 1.0 - texelFetch(u_tex_depth, px, 0).r : 1.0;     // Reversed in the G-buffer
     vec3 pn  = unproject(ndc, 0.0);
     vec3 pf  = unproject(ndc, depth);
     vec3 seg = pf - pn;

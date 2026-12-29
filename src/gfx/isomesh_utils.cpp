@@ -64,7 +64,7 @@ struct MeshProgram {
     GLint medium_id, medium_count, bounds_min, bounds_max, inv_view, tex_medium_last, tex_medium_first;
     GLint tex_stochastic_depth, tex_peel_depth0, tex_peel_depth1, tex_peel_opacity;
     GLint light_dir, dir_radiance, sky_radiance, ground_radiance, roughness, F0;
-    GLint basic, basic_ambient, basic_specular, linear_colors, light_strength;
+    GLint basic, basic_ambient, basic_specular, linear_colors, basic_light;
     GLint isoline_count, isoline_values, isoline_hover, isoline_hover_value, isoline_width;
 };
 
@@ -230,7 +230,7 @@ static void mesh_locations(MeshProgram* mp) {
     m.light_dir = LOC(p, "u_light_dir"); m.dir_radiance = LOC(p, "u_dir_radiance"); m.sky_radiance = LOC(p, "u_sky_radiance");
     m.ground_radiance = LOC(p, "u_ground_radiance"); m.roughness = LOC(p, "u_roughness"); m.F0 = LOC(p, "u_F0");
     m.basic = LOC(p, "u_basic"); m.basic_ambient = LOC(p, "u_basic_ambient"); m.basic_specular = LOC(p, "u_basic_specular");
-    m.linear_colors = LOC(p, "u_linear_colors"); m.light_strength = LOC(p, "u_light_strength");
+    m.linear_colors = LOC(p, "u_linear_colors"); m.basic_light = LOC(p, "u_basic_light");
     m.isoline_count = LOC(p, "u_isoline_count"); m.isoline_values = LOC(p, "u_isoline_values");
     m.isoline_hover = LOC(p, "u_isoline_hover"); m.isoline_hover_value = LOC(p, "u_isoline_hover_value");
     m.isoline_width = LOC(p, "u_isoline_width");
@@ -696,7 +696,7 @@ static uint64_t desc_hash(const RenderDesc& desc) {
     h = md_hash64(&desc.matrix.view, sizeof(desc.matrix.view), h);
     h = md_hash64(&desc.matrix.proj_no_jitter, sizeof(desc.matrix.proj_no_jitter), h);
     const md_gl_shading_t& look = desc.shading.look;
-    const float shading[8] = {desc.shading.roughness, desc.shading.ior, (float)look.mode, (float)look.colors, look.light, look.environment, look.ambient, look.specular};
+    const float shading[7] = {desc.shading.roughness, desc.shading.ior, (float)look.mode, (float)look.colors, look.basic.light, look.basic.ambient, look.basic.specular};
     h = md_hash64(shading, sizeof(shading), h);
     const md_lighting_t& lighting = look.lighting;     // By what the lights are, not by where they are stored
     h = md_hash64(&lighting.environment, sizeof(lighting.environment), h);
@@ -1081,9 +1081,8 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
         const md_gl_shading_t& look = desc.shading.look;
         const md_directional_light_t& light = look.lighting.directional_lights[0];
         const md_float3_t light_dir = md_float3_normalize(md_float4x4_mul_float3(V, light.direction, 0.0f));
-        const float env = MD_MAX(look.environment, 0.0f);
-        const md_float3_t sky    = look.lighting.environment.sky_radiance * env;
-        const md_float3_t ground = look.lighting.environment.ground_radiance * env;
+        const md_float3_t sky    = look.lighting.environment.sky_radiance;
+        const md_float3_t ground = look.lighting.environment.ground_radiance;
         const float n2 = desc.shading.ior;
         const float F0 = powf((1.0f - n2) / (1.0f + n2), 2.0f);
         const md_float4x4_t inv_proj = md_float4x4_inverse(P);
@@ -1127,10 +1126,10 @@ bool render(Target* t, const RenderDesc& desc, bool* converged) {
             glUniform1f(m.roughness, desc.shading.roughness);
             glUniform1f(m.F0, F0);
             glUniform1f(m.basic, look.mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
-            glUniform1f(m.basic_ambient, MD_CLAMP(look.ambient, 0.0f, 1.0f));
-            glUniform1f(m.basic_specular, MD_MAX(look.specular, 0.0f));
+            glUniform1f(m.basic_ambient, MD_CLAMP(look.basic.ambient, 0.0f, 1.0f));
+            glUniform1f(m.basic_specular, MD_MAX(look.basic.specular, 0.0f));
             glUniform1f(m.linear_colors, look.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
-            glUniform1f(m.light_strength, MD_MAX(look.light, 0.0f));
+            glUniform1f(m.basic_light, MD_MAX(look.basic.light, 0.0f));
         };
 
         // A pass: its program, then the surfaces. The same in all of them, which compare depths
@@ -1356,7 +1355,10 @@ void draw_opaque(const Surface* surfaces, size_t num_surfaces, const ViewParam& 
     glUniform1i(m.tex_field, 3);
     glUniform1i(m.tex_field_colormap, 4);
     glUniformMatrix4fv(m.view, 1, GL_FALSE, view.matrix.curr.view.elem[0]);
-    glUniformMatrix4fv(m.proj, 1, GL_FALSE, P.elem[0]);
+    // Drawn with the depth of the G-buffer, which is reversed: z / w from 1 at the near plane to -1 at the far one
+    md_float4x4_t reversed = P;
+    for (int i = 0; i < 4; ++i) reversed.elem[i][2] = -P.elem[i][2];
+    glUniformMatrix4fv(m.proj, 1, GL_FALSE, reversed.elem[0]);
     glUniformMatrix4fv(m.inv_proj, 1, GL_FALSE, inv_proj.elem[0]);
     glUniform2f(m.inv_res, 1.0f / (float)gbuffer.width, 1.0f / (float)gbuffer.height);
     glUniform1i(m.ortho, P.elem[3][3] == 1.0f ? 1 : 0);

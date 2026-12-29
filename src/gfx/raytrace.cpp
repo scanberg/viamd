@@ -1205,7 +1205,7 @@ static int key_samples(const Desc& desc) {
 }
 
 // Or of the layers only what there is in each pixel (look), into the guide, which has no use until the light is filtered
-static void add_samples(const Desc& desc, const md_lighting_t& light, float environment, bool layers, bool look = false) {
+static void add_samples(const Desc& desc, const md_lighting_t& light, bool layers, bool look = false) {
     const auto& m = desc.view->matrix.curr;
     const Grid& g = *gl.grid;
     const md_float4x4_t view_to_world = md_float4x4_inverse(m.view);
@@ -1230,9 +1230,9 @@ static void add_samples(const Desc& desc, const md_lighting_t& light, float envi
     p.set("u_inv_size", 1.0f / (float)g.width, 1.0f / (float)g.height);
     p.set("u_light_dir", md_float3_normalize(key.direction));
     p.set("u_light_radius", desc.light_radius);
-    p.set("u_light_irradiance", key.irradiance * MD_MAX(desc.shading.light, 0.0f));
-    p.set("u_sky",    surroundings.sky_radiance * environment);
-    p.set("u_ground", surroundings.ground_radiance * environment);
+    p.set("u_light_irradiance", key.irradiance);
+    p.set("u_sky",    surroundings.sky_radiance);
+    p.set("u_ground", surroundings.ground_radiance);
     p.set("u_linear_colors", desc.shading.colors == MD_GL_COLORS_LINEAR ? 1.0f : 0.0f);
     p.set("u_bounces", desc.bounces);
     p.set("u_bounce_light", desc.bounce_light);
@@ -1269,9 +1269,9 @@ static void add_samples(const Desc& desc, const md_lighting_t& light, float envi
         p.set("u_roughness", LAYERS_ROUGHNESS);
         p.set("u_F0", LAYERS_F0);
         p.set("u_basic", desc.shading.mode == MD_GL_SHADING_BASIC ? 1.0f : 0.0f);
-        p.set("u_basic_ambient",  MD_CLAMP(desc.shading.ambient, 0.0f, 1.0f));
-        p.set("u_basic_specular", MD_MAX(desc.shading.specular, 0.0f));
-        p.set("u_light_strength", MD_MAX(desc.shading.light, 0.0f));
+        p.set("u_basic_ambient",  MD_CLAMP(desc.shading.basic.ambient, 0.0f, 1.0f));
+        p.set("u_basic_specular", MD_MAX(desc.shading.basic.specular, 0.0f));
+        p.set("u_basic_light",    MD_MAX(desc.shading.basic.light, 0.0f));
         p.set("u_shadows", desc.shadows ? 1.0f : 0.0f);
         p.set("u_layers_min", md_float3_set(scene.layers.min[0], scene.layers.min[1], scene.layers.min[2]));
         p.set("u_layers_max", md_float3_set(scene.layers.max[0], scene.layers.max[1], scene.layers.max[2]));
@@ -1303,8 +1303,8 @@ static void set_input(Program& p, const Desc& desc, const Grid& g, const Pair& f
     p.texture("u_visibility", GL_TEXTURE_2D, from.visibility);
     p.texture("u_depth",      GL_TEXTURE_2D, g.depth  ? g.depth  : desc.gbuffer->depth);
     p.texture("u_normal",     GL_TEXTURE_2D, g.normal ? g.normal : desc.gbuffer->normal);
-    // z of view space from that of the device: (P32 - d P33) / (d P23 - P22)
-    p.set("u_linearize", md_float4_set(-P.elem[3][3], P.elem[3][2], P.elem[2][3], -P.elem[2][2]));
+    // z of view space from that of the device: (P32 - z P33) / (z P23 - P22), where z = 1 - 2 d by the reversed depth d
+    p.set("u_linearize", md_float4_set(2.0f * P.elem[3][3], P.elem[3][2] - P.elem[3][3], -2.0f * P.elem[2][3], P.elem[2][3] - P.elem[2][2]));
     p.set("u_unproject", unproject(g, P));
     p.set("u_perspective", is_perspective(P) ? 1.0f : 0.0f);
 }
@@ -1380,12 +1380,12 @@ static void begin_surfaces(const Desc& desc, md_float3_t light_dir, const Grid* 
     POP_GPU_SECTION()
 }
 
-static void begin_layers(const Desc& desc, const md_lighting_t& light, float environment, md_float3_t light_dir, const Grid* from) {
+static void begin_layers(const Desc& desc, const md_lighting_t& light, md_float3_t light_dir, const Grid* from) {
     const auto& m = desc.view->matrix.curr;
     const Grid& g = *gl.grid;
     PUSH_GPU_SECTION("Carry layers")
     if (from) {
-        add_samples(desc, light, environment, true, true);
+        add_samples(desc, light, true, true);
         const md_float4x4_t to_last = md_float4x4_mul(from->last.view, md_float4x4_inverse(m.view));
         const md_float3_t middle = md_float3_set(0.5f * (scene.layers.min[0] + scene.layers.max[0]), 0.5f * (scene.layers.min[1] + scene.layers.max[1]), 0.5f * (scene.layers.min[2] + scene.layers.max[2]));
         Program p(LAYERS_CARRY);
@@ -1527,7 +1527,7 @@ static void resolve_layers(const Desc& desc) {
 
 // The passes of a view that moves, from this one that does not, drawn beside their targets. The driver compiles a program when it is
 // first drawn with, and again for other kinds of textures and targets: the first frame of a turn would wait half a second for them
-static void rehearse(Desc desc, const md_lighting_t& light, float environment, md_float3_t light_dir) {
+static void rehearse(Desc desc, const md_lighting_t& light, md_float3_t light_dir) {
     Grid* const still = gl.grid;
     const Grid* from = still;
     desc.moving = true;
@@ -1536,10 +1536,10 @@ static void rehearse(Desc desc, const md_lighting_t& light, float environment, m
     gl.grid = &g;
     shrink_surfaces(desc);
     begin_surfaces(desc, light_dir, from);
-    add_samples(desc, light, environment, false);
+    add_samples(desc, light, false);
     if (scene_has_layers()) {
-        begin_layers(desc, light, environment, light_dir, from);
-        add_samples(desc, light, environment, true);
+        begin_layers(desc, light, light_dir, from);
+        add_samples(desc, light, true);
     }
     resolve(desc);
     if (scene_has_layers()) resolve_layers(desc);
@@ -1549,7 +1549,7 @@ static void rehearse(Desc desc, const md_lighting_t& light, float environment, m
 }
 
 // The light of a view beside the one that stands still, whose samples stay as they are
-static Light trace_beside(const Desc& desc, const md_lighting_t& light, float environment, md_float3_t light_dir) {
+static Light trace_beside(const Desc& desc, const md_lighting_t& light, md_float3_t light_dir) {
     constexpr int PARTS = 4096;         // All but none, as samples are of what is new
     constexpr int FIRST = 1 << 20;
     Grid* const still = gl.grid;
@@ -1569,12 +1569,12 @@ static Light trace_beside(const Desc& desc, const md_lighting_t& light, float en
     shrink_surfaces(desc);
     begin_surfaces(desc, light_dir, still);
     PUSH_GPU_SECTION("Trace")
-    add_samples(desc, light, environment, false);
+    add_samples(desc, light, false);
     POP_GPU_SECTION()
     if (layers) {
-        begin_layers(desc, light, environment, light_dir, still);
+        begin_layers(desc, light, light_dir, still);
         PUSH_GPU_SECTION("Trace layers")
-        add_samples(desc, light, environment, true);
+        add_samples(desc, light, true);
         POP_GPU_SECTION()
     }
     resolve(desc);
@@ -1628,15 +1628,15 @@ Light trace(const Desc& desc) {
     const md_lighting_t& light = desc.shading.lighting;
     const md_directional_light_t& key_light = light.directional_lights[0];
     const md_float3_t light_dir = md_float3_normalize(key_light.direction);
-    const float environment = MD_MAX(desc.shading.environment, 0.0f);
 
     // What the samples are of
     const auto& m = desc.view->matrix.curr;
     const md_float3_t lights[3] = {key_light.irradiance, light.environment.sky_radiance, light.environment.ground_radiance};
     uint64_t key = md_hash64(lights, sizeof(lights), desc.scene_key);
-    const float lit[5] = {environment, desc.shading.light, desc.light_radius, (float)desc.bounces, desc.bounce_light};
+    const float lit[3] = {desc.light_radius, (float)desc.bounces, desc.bounce_light};
     key = md_hash64(lit, sizeof(lit), key);
-    const float look[5] = {(float)desc.shading.mode, (float)desc.shading.colors, desc.shading.ambient, desc.shading.specular, desc.shadows ? 1.0f : 0.0f};
+    const md_gl_basic_shading_t& basic = desc.shading.basic;
+    const float look[6] = {(float)desc.shading.mode, (float)desc.shading.colors, basic.light, basic.ambient, basic.specular, desc.shadows ? 1.0f : 0.0f};
     key = md_hash64(look, sizeof(look), key);
     const uint64_t lit_key = key;
     // Where the lights are is not part of that: they turn with the view, and what was found is worth less by how far (turned)
@@ -1670,7 +1670,7 @@ Light trace(const Desc& desc) {
     if (desc.beside) {
         Light beside = {.done = true};
         if (&g == gl.grid && gl.lit && lit_key == gl.lit_key) {
-            beside = trace_beside(desc, light, environment, light_dir);
+            beside = trace_beside(desc, light, light_dir);
         }
         end();
         return beside;
@@ -1712,12 +1712,12 @@ Light trace(const Desc& desc) {
             gl.part_samples = MD_MAX(desc.samples, 1);
         }
         PUSH_GPU_SECTION("Trace")
-        add_samples(desc, light, environment, false);
+        add_samples(desc, light, false);
         POP_GPU_SECTION()
         if (layers) {
-            if (other && first) begin_layers(desc, light, environment, light_dir, from);
+            if (other && first) begin_layers(desc, light, light_dir, from);
             PUSH_GPU_SECTION("Trace layers")
-            add_samples(desc, light, environment, true);
+            add_samples(desc, light, true);
             POP_GPU_SECTION()
         }
         if (desc.moving) {
@@ -1751,7 +1751,7 @@ Light trace(const Desc& desc) {
 
     bool& rehearsed = gl.rehearsed[scene.info.copies > 0][scene.info.translucent > 0][scene.info.volumes];
     if (!rehearsed && !desc.moving && gl.shown == &g) {
-        rehearse(desc, light, environment, light_dir);
+        rehearse(desc, light, light_dir);
         rehearsed = true;
     }
 

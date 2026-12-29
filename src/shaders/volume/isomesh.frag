@@ -364,7 +364,7 @@ void main() {
 #else
     ivec2 px = ivec2(gl_FragCoord.xy);
     float z  = gl_FragCoord.z;
-    float z_opaque = (u_use_depth != 0) ? texelFetch(u_tex_depth, px, 0).r : 1.0;
+    float z_opaque = (u_use_depth != 0) ? 1.0 - texelFetch(u_tex_depth, px, 0).r : 1.0;      // Reversed in the G-buffer, not in the targets here
     bool  occluded = z >= z_opaque;     // behind the opaque scene
 #endif
 
