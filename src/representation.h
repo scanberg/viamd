@@ -151,17 +151,15 @@ void recompute_atom_visibility_mask(ApplicationState* app);
 // Whether the system has what a type draws: atoms, bonds, a backbone
 bool representation_particle_type_valid(const ApplicationState& app, RepresentationType type);
 
-// Where a representation is drawn: the copies, and which of the atoms (and of the points of the cartoon glyphs, for the
-// same atoms), NULL for all.
+// Where a representation is drawn: the copies, and which of the atoms, NULL for all.
 struct RepresentationPlace {
     md_gl_copies_t copies = {};
     const md_gl_subset_t* subset = nullptr;
-    const md_gl_subset_t* glyph_subset = nullptr;
     float max_bond_length = 0.0f;       // a longer one is across the periodic boundary (bond_length_limit). 0: any
 };
 
 // The batches of a representation of atoms or bonds (SpaceFill to Cartoon, Bonds), pushed to an array of alloc, for a draw in this
-// frame: with its colours, its weak bonds and, of a Cartoon, the glyphs of the lipids and nucleic acids (cartoon_glyphs.h).
+// frame: with its colours and its weak bonds.
 // They pick in the ranges reserved this frame: its weak bonds as bonds of the representation (PickingDomain_Bond, keyed by its
 // id), as long as that range holds them all, otherwise as their atoms.
 void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* app, const Representation& rep, const RepresentationPlace& place, md_allocator_i* alloc);

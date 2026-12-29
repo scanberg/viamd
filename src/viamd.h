@@ -42,7 +42,6 @@
 #include <surface_field.h>
 #include <glyphs.h>
 #include <vdw_surface.h>
-#include <cartoon_glyphs.h>
 #include <loader.h>
 #include <file_list.h>
 #include <load_order.h>
@@ -121,10 +120,13 @@ constexpr PickingDomainID PickingDomain_BackboneSegment = HASH_STR_LIT64("pickin
 // A ring of the system (md_system_t::ring): what the circle of an aromatic ring picks as (licorice, ball and stick with
 // bond orders). A hit names the ring, ring(local_idx + 1) in the script, and resolves to its atoms.
 constexpr PickingDomainID PickingDomain_Ring = HASH_STR_LIT64("picking domain ring");
-// A point of the cartoon of the lipids and nucleic acids (CartoonGlyphs): a head, a point along a tail or a backbone, or
-// the part of a tube around a control point. A hit names the point (cartoon_glyphs_picked_point) and resolves to the
-// residue it stands for.
-constexpr PickingDomainID PickingDomain_CartoonGlyph = HASH_STR_LIT64("picking domain cartoon glyph");
+// What the cartoon of the lipids and nucleic acids picks as: a head or a tail of a lipid (md_system_t::lipid), a lipid whose
+// heads and tails are not known, a nucleotide (a segment of md_system_t::nucleic_backbone). A hit resolves to its residue
+// (picked_cartoon).
+constexpr PickingDomainID PickingDomain_LipidHead  = HASH_STR_LIT64("picking domain lipid head");
+constexpr PickingDomainID PickingDomain_LipidTail  = HASH_STR_LIT64("picking domain lipid tail");
+constexpr PickingDomainID PickingDomain_Lipid      = HASH_STR_LIT64("picking domain lipid");
+constexpr PickingDomainID PickingDomain_Nucleotide = HASH_STR_LIT64("picking domain nucleotide");
 // The gap of a chain over a break (md_gl_rep_t chain_gaps): the dashed line where residues are missing. A hit names
 // the residue before the break (MD_RESIDUE_FLAG_BREAK_AFTER) and resolves to it and the one after it.
 constexpr PickingDomainID PickingDomain_ChainGap = HASH_STR_LIT64("picking domain chain gap");
@@ -136,7 +138,8 @@ constexpr PickingDomainID PickingDomain_Glyph = HASH_STR_LIT64("picking domain p
 // to the selection
 static inline bool picking_domain_resolves_to_atoms(PickingDomainID domain) {
     return domain == PickingDomain_Atom || domain == PickingDomain_Bond || domain == PickingDomain_BackboneSegment || domain == PickingDomain_Ring ||
-           domain == PickingDomain_CartoonGlyph || domain == PickingDomain_ChainGap;
+           domain == PickingDomain_LipidHead || domain == PickingDomain_LipidTail || domain == PickingDomain_Lipid ||
+           domain == PickingDomain_Nucleotide || domain == PickingDomain_ChainGap;
 }
 
 constexpr uint64_t interaction_surface_main = HASH_STR_LIT64("interaction surface main"); // This is the main interaction surface which corresponds to the main interaction window, but we want to keep it separate from the picking source and domain ids as we may want to have different picking sources/domains for different interaction surfaces in the future
@@ -1124,6 +1127,11 @@ struct BoxRepresentation {
 };
 
 // The representations, the groups they can be put in and everything done with them is in representation.h.
+// The radii of the cartoon of a nucleic acid at a scale of 1 (md_gl_rep_t band, rim), Å: half the thickness of the band of its
+// backbone, and the rims of its rings
+constexpr float CARTOON_NUCLEIC_BAND_RADIUS = 0.25f;
+constexpr float CARTOON_NUCLEIC_RING_RADIUS = 0.2f;
+
 struct Representation {
     RepresentationNode node = {};   // where it is in the Representations window, see representation_tree.h
 
@@ -1141,10 +1149,6 @@ struct Representation {
     // (representation_set_weak_bonds)
     md_gl_buffer_t gl_color = {};
     md_gl_bonds_t  gl_bonds = {};
-    // The colors of the cartoon of the lipids and nucleic acids (CartoonGlyphs), drawn by a Cartoon, and whether
-    // it shows any of them (a cartoon of proteins alone draws none)
-    md_gl_buffer_t glyph_color = {};
-    bool glyphs_shown = false;
 
     bool enabled = true;            // its own switch: it is shown when every group around it is too (representation_shown)
 	bool needs_update = true;
@@ -1190,7 +1194,7 @@ struct Representation {
     BondDashes bond_dashes = BondDashes::ByKind;
     bool   open_properties = false; // The window opens its properties the next time it lists it (one made from the context menu, to be styled)
     double invalid_since = 0.0;     // ImGui::GetTime() when its filter was found not valid, for the notice in the viewport; 0 while valid
-    bool   two_head_spheres = false;  // Cartoon: the head of a phospholipid as its head group and its backbone (CartoonGlyphs)
+    bool   two_head_spheres = false;  // Cartoon: the head of a phospholipid as its head group and its backbone (md_gl_rep_t split_heads)
     // Cartoon of nucleic acids, Å (before the scale of the lipids and nucleic acids): the radius of the band of the
     // backbone, half its thickness, and that of the rims of the rings of the sugars and bases and of the sticks between them
     float  nucleic_band_radius = CARTOON_NUCLEIC_BAND_RADIUS;
@@ -1473,10 +1477,9 @@ struct ApplicationState {
         md_array(uint32_t) assembly_copy_offset = 0;
 
         // Of the assembly shown, the instances of each group as a subset of the atoms (md_gl_subset_t), which its
-        // copies draw, and the subset of the points of the cartoon glyphs which that makes. A group of all instances has none
-        // ({}): the whole system. Made when another assembly is shown, or another system (assembly_subsets_update).
-        md_array(md_gl_subset_t) assembly_subsets       = 0;
-        md_array(md_gl_subset_t) assembly_glyph_subsets = 0;
+        // copies draw. A group of all instances has none ({}): the whole system. Made when another assembly is shown, or
+        // another system (assembly_subsets_update).
+        md_array(md_gl_subset_t) assembly_subsets = 0;
         int assembly_subsets_of = -1;           // The assembly they are of
     } view;
 
@@ -1503,9 +1506,6 @@ struct ApplicationState {
         // computed where it is produced and uploaded straight away (upload_secondary_structure_weights,
         // interpolate_system_state), never read back and kept nowhere else.
         md_gl_mol_t         gl_mol = {};
-        // The spheres, tubes and capsules of the cartoon of the lipids and nucleic acids, built from sys beside gl_mol
-        // and placed from its atoms (see cartoon_glyphs.h)
-        CartoonGlyphs       cartoon_glyphs = {};
         md_system_t         sys = {};
         SystemInference     inference;
 
@@ -1714,7 +1714,10 @@ struct ApplicationState {
     PickingRange   picking_range_bond {};   // Reserved picking range for bonds
     PickingRange   picking_range_backbone {};   // Reserved picking range for protein backbone segments (cartoon, ribbons)
     PickingRange   picking_range_ring {};   // Reserved picking range for rings (circles of aromatic rings)
-    PickingRange   picking_range_glyph {};  // Reserved picking range for the points of the cartoon of lipids and nucleic acids
+    PickingRange   picking_range_lipid_head {};  // Reserved picking ranges for the cartoon of the lipids
+    PickingRange   picking_range_lipid_tail {};
+    PickingRange   picking_range_lipid {};
+    PickingRange   picking_range_nucleotide {};  // and of the nucleic acids
     PickingRange   picking_range_gap {};    // Reserved picking range for the gaps of the chains, one index per residue
 
     // The glyph under the cursor (PickingDomain_Glyph): its representation's id and its point. Marked in the marks of the
@@ -2566,6 +2569,10 @@ md_atom_flags_t frame_atom_flags(const ApplicationState& app, size_t atom_idx, i
 // The atoms and flags of ring idx of the ring picking domain: a ring of the system, or one of the frame's chemistry
 // after them. False when there is none.
 bool picked_ring(const ApplicationState& app, size_t idx, const int32_t** atoms, size_t* count, md_ring_flags_t* flags);
+// What a hit on the cartoon of a lipid or a nucleic acid stands for: its residue, -1 for none (a nucleic backbone found from the
+// bonds alone), and an atom of it: the heaviest of a head (its phosphorus), the first of a tail or a lipid, the C4' of a
+// nucleotide. False for a hit on anything else
+bool picked_cartoon(const ApplicationState& app, const PickingHit& hit, int32_t* atom, int32_t* res_idx);
 
 // What a picked bond is (picked_bond)
 enum class PickedBondSource {
@@ -3065,7 +3072,7 @@ const PickingSpace* picking_handler_find_space(const PickingHandler& handler, ui
 // Returns true if the range was successfully reserved, false if there was not enough space. If successful, out_range will be filled with the reserved range.
 // out_range is optional and can be null if the caller does not need the details of the reserved range (e.g. just needs to know if the reservation was successful or not).
 // Reserves 'count' consecutive indices for a domain. 'key' names what they index for a domain whose
-// objects are not the system's own arrays; see PickingRange. Fails once the space is full.
+// objects are not the system's own arrays; see PickingRange. Fails once the space is full. What is not reserved is empty.
 bool picking_range_reserve(PickingRange* out_range, PickingSpace* space, PickingDomainID domain, size_t count, uint64_t key = 0);
 
 // The range a keyed object was given this frame, or NULL when it was not reserved one.

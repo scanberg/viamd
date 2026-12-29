@@ -176,7 +176,6 @@ set(CORE_FILES
     src/file_list.cpp
     src/load_order.cpp
     src/gfx/camera_utils.cpp
-    src/cartoon_glyphs.cpp
     src/color_utils.cpp
     src/script_engine.cpp
     src/script_engine_v1.cpp
@@ -229,7 +228,6 @@ set(SRC_FILES
     src/window_menu_draw.cpp
 
     src/app_settings.h
-    src/cartoon_glyphs.h
     src/color_scale.h
     src/color_utils.h
     src/display_units.h

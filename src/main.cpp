@@ -7168,19 +7168,12 @@ static void update_md_buffers(ApplicationState* data) {
         data->mold.gpu_scene_version += 1;
     }
 
-    CartoonGlyphs& glyphs = data->mold.cartoon_glyphs;
-
-    // The atoms and the glyphs move from where they were in the last frame, or are at rest where they are
-    md_float3_t pbc_ext = {0};
-    md_unitcell_diag_extract_float(pbc_ext.elem, &state.unitcell);
+    // The atoms move from where they were in the last frame, or are at rest where they are
     const bool   moved = (data->mold.dirty_gpu_buffers & MolBit_DirtyPosition) && !(data->mold.dirty_gpu_buffers & MolBit_ClearVelocity);
     data->render.atoms_moved = moved;
     data->render.atoms_moving = moved ? data->render.atoms_moving + 1 : 0;
-    const float* glyphs_from = moved && glyphs.positions_valid ? pbc_ext.elem : nullptr;
 
     if (data->mold.dirty_gpu_buffers & (MolBit_DirtyPosition | MolBit_ClearVelocity)) {
-        // Placed from the atoms below, when a cartoon shows them
-        glyphs.positions_valid = false;
         if (state.num_atoms >= sys.atom.count) {
             md_gl_mol_set_xyz(&data->mold.gl_mol, state.xyz, &state.unitcell, moved);
             for (size_t i = 0; i < md_array_size(data->view.assembly_subsets); ++i) {
@@ -7191,7 +7184,6 @@ static void update_md_buffers(ApplicationState* data) {
 
     if (data->mold.dirty_gpu_buffers & MolBit_ResetBackboneHistory) {
         md_gl_spline_reset(&data->mold.gl_mol.backbone);
-        md_gl_spline_reset(&glyphs.tubes);
     }
 
     if (data->mold.dirty_gpu_buffers & MolBit_DirtyRadius) {
@@ -7242,7 +7234,6 @@ static void update_md_buffers(ApplicationState* data) {
             }
         }
         md_gl_points_set_flags(&data->mold.gl_mol.atoms, flags, sys.atom.count, persistent_alloc);
-        cartoon_glyphs_update_flags(&glyphs, flags, sys.atom.count);
     }
 
     if (data->mold.dirty_gpu_buffers & MolBit_DirtyBonds) {
@@ -7253,18 +7244,6 @@ static void update_md_buffers(ApplicationState* data) {
         // The interactions of the system are drawn dashed by the licorice and ball and stick representations
         for (size_t i = 0; i < md_array_size(data->representation.reps); ++i) {
             representation_set_weak_bonds(data, &data->representation.reps[i]);
-        }
-    }
-
-    // The glyphs of the cartoon of the lipids and nucleic acids go where the atoms are: only while a cartoon shows them
-    if (cartoon_glyphs_valid(glyphs) && !glyphs.positions_valid) {
-        bool shown = false;
-        for (size_t i = 0; i < md_array_size(data->representation.reps) && !shown; ++i) {
-            const Representation& rep = data->representation.reps[i];
-            shown = representation_shown(*data, rep) && rep.type == RepresentationType::Cartoon && rep.glyphs_shown;
-        }
-        if (shown) {
-            cartoon_glyphs_update_positions(&glyphs, state, glyphs_from);
         }
     }
 
@@ -8306,7 +8285,7 @@ static void place_representation(md_array(md_gl_batch_t)* batches, ApplicationSt
     const size_t num_parts = shown ? a.group_offset[view.assembly + 1] - a.group_offset[view.assembly] : 0;
     // Without an assembly, or its copies or subsets not of it (yet)
     if (num_parts == 0 || md_array_size(view.assembly_copy_offset) != num_parts + 1 || view.assembly_subsets_of != view.assembly ||
-        md_array_size(view.assembly_subsets) != num_parts || md_array_size(view.assembly_glyph_subsets) != num_parts) {
+        md_array_size(view.assembly_subsets) != num_parts) {
         place.copies = rep_copies(*state, rep);
         representation_batches(batches, state, rep, place, frame_alloc);
         return;
@@ -8317,8 +8296,7 @@ static void place_representation(md_array(md_gl_batch_t)* batches, ApplicationSt
         if (c0 == c1) continue;
         place.copies.transforms = &view.assembly_transforms[c0].elem[0][0];
         place.copies.count      = c1 - c0;
-        place.subset       = view.assembly_subsets[p].count       ? &view.assembly_subsets[p]       : nullptr;
-        place.glyph_subset = view.assembly_glyph_subsets[p].count ? &view.assembly_glyph_subsets[p] : nullptr;
+        place.subset = view.assembly_subsets[p].count ? &view.assembly_subsets[p] : nullptr;
         representation_batches(batches, state, rep, place, frame_alloc);
     }
 }

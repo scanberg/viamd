@@ -44,15 +44,11 @@ constexpr size_t DENSITY_VOLUME_MAX_SHOWN_STRUCTURES = 256;
 // the Representations window: the same Representation, edited and drawn by the same code (representation.h). Its
 // filter is evaluated within each reference structure, which is its context as a group's filter is the context of what
 // is in the group: 'all' is the structure, residue(1) its first residue, and 'out' reaches outside of it. What it picks
-// within each structure shown is a subset of the molecule, drawn under the transform of that structure. A Cartoon draws
-// the cartoon of the lipids and nucleic acids within it too: the glyphs whose molecule the subset holds the reference
-// atom of (md_gl_subset_set_mapped).
+// within each structure shown is a subset of the molecule, drawn under the transform of that structure.
 struct DensityVolumeRep {
     Representation rep = {};
     md_array(md_gl_subset_t) subsets = nullptr;       // [structures shown] What the filter picks within each
-    md_array(md_gl_subset_t) glyph_subsets = nullptr; // [structures shown] Of a Cartoon: the glyphs of what each subset holds
     md_gl_buffer_t members = {};                      // The colours of the structures after the first, faded (ensemble_fade)
-    md_gl_buffer_t members_glyphs = {};               // And of their glyphs
     bool dirty = true;                            // What its filter picks within the structures to be found again, then its colours
     bool colors_dirty = true;                     // Its colours to be made again
 
@@ -60,7 +56,6 @@ struct DensityVolumeRep {
     uint64_t built_version = 0;                   // DensityVolume::structures_version
     size_t   built_shown = 0;
     float    built_fade = 0.0f;
-    bool     built_cartoon = false;               // With the glyphs of a Cartoon
 };
 
 // An empty filter, or 'all' (v1's) or 'particles' (VIAL's), picks all of a structure: nothing to evaluate
@@ -222,23 +217,11 @@ struct DensityVolume : viamd::EventHandler {
         }
         md_array_free(r.subsets, md_get_heap_allocator());
         r.subsets = nullptr;
-        release_glyph_subsets(r);
         md_gl_buffer_free(&r.rep.gl_color);
-        md_gl_buffer_free(&r.rep.glyph_color);
         md_gl_buffer_free(&r.members);
-        md_gl_buffer_free(&r.members_glyphs);
-        r.rep.glyphs_shown = false;
         md_bitset_free(&r.rep.atom_mask, md_get_heap_allocator());
         r.dirty = true;
         r.colors_dirty = true;
-    }
-
-    static void release_glyph_subsets(DensityVolumeRep& r) {
-        for (size_t i = 0; i < md_array_size(r.glyph_subsets); ++i) {
-            md_gl_subset_free(&r.glyph_subsets[i]);
-        }
-        md_array_free(r.glyph_subsets, md_get_heap_allocator());
-        r.glyph_subsets = nullptr;
     }
 
     void remove_rep(size_t idx) {
@@ -256,7 +239,6 @@ struct DensityVolume : viamd::EventHandler {
         copy.rep = reps[idx].rep;
         // Its own GPU side and atoms, made when it is drawn
         copy.rep.gl_color = {};
-        copy.rep.glyph_color = {};
         copy.rep.atom_mask = {};
         copy.rep.node.id = next_rep_id++;
         md_array_push(reps, copy, md_get_heap_allocator());
@@ -376,22 +358,6 @@ struct DensityVolume : viamd::EventHandler {
             picked_all = md_bitset_or(picked_all, picked, frame);
         }
 
-        // Of a Cartoon, the glyphs of the lipids and nucleic acids of each subset
-        const CartoonGlyphs& glyphs = state->mold.cartoon_glyphs;
-        if (rep.type == RepresentationType::Cartoon && cartoon_glyphs_valid(glyphs)) {
-            while (md_array_size(r.glyph_subsets) < shown) {
-                md_array_push(r.glyph_subsets, md_gl_subset_t{}, heap);
-            }
-            while (md_array_size(r.glyph_subsets) > shown) {
-                md_gl_subset_free(md_array_last(r.glyph_subsets));
-                md_array_pop(r.glyph_subsets);
-            }
-            for (size_t i = 0; i < shown; ++i) {
-                md_gl_subset_set_mapped(&r.glyph_subsets[i], (const uint32_t*)glyphs.point_ref, &r.subsets[i], glyphs.num_points, heap);
-            }
-        } else {
-            release_glyph_subsets(r);
-        }
         if (all) {
             rep.filter.result = {};
             rep.filter.result.success = true;
@@ -410,7 +376,6 @@ struct DensityVolume : viamd::EventHandler {
 
         r.built_version = structures_version;
         r.built_shown = shown;
-        r.built_cartoon = rep.type == RepresentationType::Cartoon;
         r.dirty = false;
         r.colors_dirty = true;
     }
@@ -432,14 +397,6 @@ struct DensityVolume : viamd::EventHandler {
         }
         md_gl_buffer_set(&rep.gl_color, MD_GL_RGBA8, num_atoms, colors);
 
-        // Of a Cartoon, its glyphs in the colours of their atoms
-        const CartoonGlyphs& glyphs = state->mold.cartoon_glyphs;
-        const bool with_glyphs = md_array_size(r.glyph_subsets) > 0;
-        rep.glyphs_shown = false;
-        if (with_glyphs) {
-            rep.glyphs_shown = cartoon_glyphs_colors(&rep.glyph_color, glyphs, colors, num_atoms, rep.two_head_spheres);
-        }
-
         // The other structures of an ensemble, towards the background
         if (shown > 1 && fade > 0.0f) {
             const md_float3_t bg = state->visuals.background.color;
@@ -452,9 +409,6 @@ struct DensityVolume : viamd::EventHandler {
                 colors[i] = convert_color(c);
             }
             md_gl_buffer_set(&r.members, MD_GL_RGBA8, num_atoms, colors);
-            if (rep.glyphs_shown) {
-                cartoon_glyphs_colors(&r.members_glyphs, glyphs, colors, num_atoms, rep.two_head_spheres);
-            }
         }
 
         r.built_fade = fade;
@@ -469,7 +423,6 @@ struct DensityVolume : viamd::EventHandler {
         for (size_t i = 0; i < md_array_size(reps); ++i) {
             DensityVolumeRep& r = reps[i];
             if (r.built_version != structures_version || r.built_shown != shown) r.dirty = true;
-            if (r.built_cartoon != (r.rep.type == RepresentationType::Cartoon)) r.dirty = true;
             if (r.built_fade != fade) r.colors_dirty = true;
             if (frame_changed) {
                 if (r.rep.filter.result.is_dynamic) r.dirty = true;
@@ -1318,8 +1271,7 @@ struct DensityVolume : viamd::EventHandler {
         ImGui::SetItemTooltip("Remove");
 
         if (open) {
-            // Its type only says what is drawn of the subsets, its geometry how: neither is found again, but for the
-            // glyphs of a Cartoon (update_reps)
+            // Its type only says what is drawn of the subsets, its geometry how: neither is found again
             if (draw_representation_type(state, rep, true)) {
                 rep.type_is_valid = representation_particle_type_valid(*state, rep.type);
             }
@@ -1342,11 +1294,7 @@ struct DensityVolume : viamd::EventHandler {
                 prop::section_end();
             }
             if (!one_row && prop::section("Geometry", false)) {
-                // Only what the args of the draws take, but whether the head of a lipid is two spheres, which its glyphs'
-                // colours do
-                const bool two_heads = rep.two_head_spheres;
                 draw_representation_geometry(state, rep);
-                if (rep.two_head_spheres != two_heads) r.colors_dirty = true;
                 prop::section_end();
             }
             ImGui::Spacing();
@@ -1647,24 +1595,16 @@ struct DensityVolume : viamd::EventHandler {
             if (selected_property && show_reference_structures) {
                 // Each representation, once per structure shown: what its filter picks within that structure, where the
                 // structure aligns with the reference (a rigid transform)
-                CartoonGlyphs& glyphs = state->mold.cartoon_glyphs;
                 for (size_t i = 0; i < md_array_size(reps); ++i) {
                     const DensityVolumeRep& r = reps[i];
                     if (!r.rep.enabled || !r.rep.type_is_valid || r.dirty) continue;
-                    // Derived from the positions of the atoms when a cartoon of the main view has not
-                    if (r.rep.glyphs_shown && !glyphs.positions_valid) cartoon_glyphs_update_positions(&glyphs, state->mold.state, nullptr);
-
                     const size_t n = MD_MIN(md_array_size(r.subsets), md_array_size(structure_mats));
                     for (size_t j = 0; j < n; ++j) {
                         Representation rep = r.rep;
-                        if (j > 0 && r.built_fade > 0.0f && r.members.count) {
-                            rep.gl_color    = r.members;
-                            rep.glyph_color = r.members_glyphs;
-                        }
+                        if (j > 0 && r.built_fade > 0.0f && r.members.count) rep.gl_color = r.members;
                         const RepresentationPlace place = {
                             .copies = { .transforms = &structure_mats[j].elem[0][0], .count = 1 },
                             .subset = &r.subsets[j],
-                            .glyph_subset = j < md_array_size(r.glyph_subsets) ? &r.glyph_subsets[j] : nullptr,
                         };
                         representation_batches(&batches, state, rep, place, temp_arena);
                     }
@@ -1820,8 +1760,7 @@ struct DensityVolume : viamd::EventHandler {
             }
             case viamd::EventType_ViamdSystemInit: {
                 // Also when the system is refreshed after its structure was inferred (system_inferred_refresh), when
-                // there is no ViamdSystemFree first: the glyphs of the cartoon are made again then, of a new molecule,
-                // so the glyph subsets and representations made of the previous one name a molecule that is gone
+                // there is no ViamdSystemFree first: what the representations hold is of the previous molecule
                 release_all_rep_resources();
                 dirty_rep = true;
                 break;

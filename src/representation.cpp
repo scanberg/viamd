@@ -262,8 +262,6 @@ bool representation_move(ApplicationState* app, bool group, uint32_t id, bool ta
 static void free_gl(Representation* rep) {
     md_gl_buffer_free(&rep->gl_color);
     md_gl_bonds_free(&rep->gl_bonds);
-    md_gl_buffer_free(&rep->glyph_color);
-    rep->glyphs_shown = false;
 }
 
 static void init_representation(ApplicationState* state, Representation* rep) {
@@ -304,8 +302,6 @@ static void init_representation(ApplicationState* state, Representation* rep) {
 static void clear_owned(Representation* rep) {
     rep->gl_color = {};
     rep->gl_bonds = {};
-    rep->glyph_color = {};
-    rep->glyphs_shown = false;
     rep->atom_mask = {};
     rep->bond_pairs = nullptr;
     rep->bond_flags = nullptr;
@@ -656,22 +652,25 @@ bool representation_particle_type_valid(const ApplicationState& state, Represent
     case RepresentationType::Licorice:      return sys.bond.count > 0;
     case RepresentationType::BallAndStick:  return sys.atom.count > 0;
     case RepresentationType::Ribbons:       return sys.protein_backbone.range.count > 0;
-    // Proteins, and the lipids and nucleic acids of the glyphs
-    case RepresentationType::Cartoon:       return sys.protein_backbone.range.count > 0 || cartoon_glyphs_valid(state.mold.cartoon_glyphs);
+    // Proteins, lipids and nucleic acids
+    case RepresentationType::Cartoon:       return sys.protein_backbone.range.count > 0 || state.mold.gl_mol.cartoon;
     default:                                return false;
     }
 }
 
 void representation_picking(md_gl_rep_t* rep, const ApplicationState& state) {
     MD_ASSERT(rep);
-    // One per reserved range: a base left at 0 would pick as the wrong atoms
+    const auto range = [](const PickingRange& r) { return md_urange_t{r.beg, r.end}; };
     rep->pick = {
-        .atom    = state.picking_range_atom.beg,
-        .bond    = state.picking_range_bond.beg,
-        .ring    = state.picking_range_ring.beg,
-        .segment = state.picking_range_backbone.beg,
-        .gap     = state.picking_range_gap.beg,
-        .extra_bond = UINT32_MAX,
+        .atom       = range(state.picking_range_atom),
+        .bond       = range(state.picking_range_bond),
+        .ring       = range(state.picking_range_ring),
+        .segment    = range(state.picking_range_backbone),
+        .gap        = range(state.picking_range_gap),
+        .head       = range(state.picking_range_lipid_head),
+        .tail       = range(state.picking_range_lipid_tail),
+        .lipid      = range(state.picking_range_lipid),
+        .nucleotide = range(state.picking_range_nucleotide),
     };
 }
 
@@ -736,18 +735,11 @@ void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* 
         r.coil  = rep.scale.x;
         r.sheet = rep.scale.y;
         r.helix = rep.scale.z;
-        if (rep.glyphs_shown) {
-            const float scale = rep.scale.w > 0.0f ? rep.scale.w : 1.0f;
-            CartoonGlyphs* glyphs = &state->mold.cartoon_glyphs;
-            const CartoonGlyphStyle style = {
-                .color       = rep.glyph_color,
-                .scale       = scale,
-                .band_scale  = MD_MAX(rep.nucleic_band_radius, 0.01f) / CARTOON_NUCLEIC_BAND_RADIUS,
-                .slab_radius = MD_MAX(rep.nucleic_ring_radius, 0.01f) * scale,
-                .max_length  = place.max_bond_length,
-            };
-            cartoon_glyphs_batches(batches, glyphs, style, place.copies, place.glyph_subset, state->picking_range_glyph.beg, alloc);
-        }
+        // Of the lipids and nucleic acids
+        r.lipid = r.nucleic = rep.scale.w > 0.0f ? rep.scale.w : 1.0f;
+        r.band  = MD_MAX(rep.nucleic_band_radius, 0.01f) / CARTOON_NUCLEIC_BAND_RADIUS;
+        r.rim   = MD_MAX(rep.nucleic_ring_radius, 0.01f) / CARTOON_NUCLEIC_RING_RADIUS;
+        r.split_heads = rep.two_head_spheres;
         break;
     case RepresentationType::Bonds:
         // As thick as the sticks of a licorice of the same scale, the dashed ones as its dashed bonds are relative to them
@@ -762,12 +754,12 @@ void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* 
     // The bonds of a Bonds representation, or the interactions of the system over the sticks of the others
     const size_t num_bonds = representation_weak_bond_count(*state, rep);
     if (num_bonds > 0) {
-        // The range reserved for them as the frame began: they may have changed since (a filter evaluated in the
-        // frame), and those past its end would pick as what follows it
+        // The range reserved for them as the frame began. They may have changed since (a filter evaluated in the frame):
+        // more than it has room for pick as their atoms
         const PickingSpace* space = picking_handler_find_space(state->picking_handler, state->picking_handler.frame_idx);
         const PickingRange* range = space ? picking_space_find_range(*space, PickingDomain_Bond, rep.node.id) : nullptr;
         r.bonds = &rep.gl_bonds;
-        if (range && range->end - range->beg >= num_bonds) r.pick.extra_bond = range->beg;
+        if (range) r.pick.extra_bond = {range->beg, range->end};
     }
 
     push_batches(batches, &state->mold.gl_mol, r, alloc);
@@ -997,10 +989,6 @@ static void update_representation(ApplicationState* state, Representation* rep) 
         state->representation.atom_visibility_mask_dirty = true;
         md_gl_buffer_set(&rep->gl_color, MD_GL_RGBA8, num_atoms, colors);
         representation_set_weak_bonds(state, rep);
-        rep->glyphs_shown = false;
-        if (rep->type == RepresentationType::Cartoon) {
-            rep->glyphs_shown = cartoon_glyphs_colors(&rep->glyph_color, state->mold.cartoon_glyphs, colors, num_atoms, rep->two_head_spheres);
-        }
         if (rep->type == RepresentationType::VdwSurface) {
             vdw_surface_set_colors(&rep->vdw, colors, num_atoms);
         }
@@ -1383,24 +1371,28 @@ void target_suggest(RepresentationTarget* t, const ApplicationState& app) {
     const md_bitset_t atoms = t->atoms;
     const size_t num_atoms = md_bitset_count(atoms);
 
-    // What the cartoon would draw of it: the residues of a protein backbone, and the points of the glyphs (lipids and
-    // nucleic acids)
+    // What the cartoon would draw of it: the residues of a protein backbone, the lipids and the nucleotides
     size_t num_backbone = 0;
     const md_protein_backbone_data_t& bb = sys.protein_backbone;
     for (size_t i = 0; i < bb.segment.count; ++i) {
         const md_atom_idx_t ca = bb.segment.atoms[i].ca;
         num_backbone += ca >= 0 && md_bitset_test(atoms, (uint32_t)ca);
     }
-    size_t num_glyphs = 0;
-    const CartoonGlyphs& glyphs = app.mold.cartoon_glyphs;
-    if (cartoon_glyphs_valid(glyphs)) {
-        for (uint32_t i = 0; i < glyphs.num_points; ++i) {
-            const int32_t a = glyphs.point_color_atom[i];
-            num_glyphs += a >= 0 && md_bitset_test(atoms, (uint32_t)a);
+    bool lipid_or_nucleic = false;
+    const md_lipid_data_t& lipids = sys.lipid;
+    for (size_t i = 0; i < lipids.count && !lipid_or_nucleic; ++i) {
+        const int32_t* residues = md_lipid_residues(&lipids, i);
+        for (size_t k = 0; k < md_lipid_residue_count(&lipids, i); ++k) {
+            const md_urange_t r = md_system_residue_atom_range(&sys, (size_t)residues[k]);
+            lipid_or_nucleic |= r.beg < r.end && md_bitset_test_any_range(atoms, r.beg, r.end);
         }
     }
+    for (size_t i = 0; i < sys.nucleic_backbone.segment.count && !lipid_or_nucleic; ++i) {
+        const md_atom_idx_t c4 = sys.nucleic_backbone.segment.atoms[i].c4;
+        lipid_or_nucleic = c4 >= 0 && md_bitset_test(atoms, (uint32_t)c4);
+    }
     t->ribbons = num_backbone > 0 && representation_particle_type_valid(app, RepresentationType::Ribbons);
-    t->cartoon = (num_backbone > 0 || num_glyphs > 0) && representation_particle_type_valid(app, RepresentationType::Cartoon);
+    t->cartoon = (num_backbone > 0 || lipid_or_nucleic) && representation_particle_type_valid(app, RepresentationType::Cartoon);
 
     // Mostly of a polymer: the residues of a protein or a nucleic acid
     size_t num_polymer_atoms = 0;
@@ -1414,12 +1406,11 @@ void target_suggest(RepresentationTarget* t, const ApplicationState& app) {
         num_polymer_atoms += (kind == MD_RESIDUE_KIND_AMINO_ACID || kind == MD_RESIDUE_KIND_NUCLEOTIDE) ? n : 0;
     }
 
-    // By preference: a strand (or more) as a cartoon, a lipid as its glyph; the residues of a polymer, which a cartoon
-    // likely shows already, as sticks; a ligand as balls and sticks; something large (solvent, a membrane) as spheres
+    // By preference: a strand (or more) as a cartoon, a lipid or a nucleotide too; the residues of a protein, which a
+    // cartoon likely shows already, as sticks; a ligand as balls and sticks; something large (solvent, a membrane) as spheres
     RepresentationType prefs[4];
     size_t num_prefs = 0;
-    const bool lipids = num_glyphs > 0 && num_backbone == 0 && num_polymer_atoms == 0;
-    if (t->cartoon && (num_backbone >= 8 || lipids || (num_glyphs >= 8))) {
+    if (t->cartoon && (num_backbone >= 8 || lipid_or_nucleic)) {
         prefs[num_prefs++] = RepresentationType::Cartoon;
         prefs[num_prefs++] = RepresentationType::Licorice;
         prefs[num_prefs++] = RepresentationType::SpaceFill;
@@ -1522,15 +1513,10 @@ bool representation_targets_from_hit(RepresentationTarget* target, Representatio
             cartoon = true;
             push(bb.segment.atoms[hit.local_idx].ca);
         }
-    } else if (hit.domain == PickingDomain_CartoonGlyph) {
-        const CartoonGlyphs& glyphs = app.mold.cartoon_glyphs;
-        const uint32_t point = cartoon_glyphs_picked_point(glyphs, hit.local_idx);
-        if (point < glyphs.num_points) {
-            cartoon = true;
-            const int32_t res = cartoon_glyphs_point_residue(glyphs, point);
-            if (res >= 0) push_residue(res);
-            else push(glyphs.point_color_atom[point]);
-        }
+    } else if (int32_t atom, res_idx; picked_cartoon(app, hit, &atom, &res_idx)) {
+        cartoon = true;
+        if (res_idx >= 0) push_residue(res_idx);
+        else push(atom);
     } else if (hit.domain == PickingDomain_ChainGap) {
         cartoon = true;
         push_residue(hit.local_idx);
@@ -1816,7 +1802,7 @@ void create_default_representations(ApplicationState* state) {
         for (size_t i = 0; i < lipids.count; ++i) {
             if (lipids.head_offset[i + 1] > lipids.head_offset[i]) num_known += md_lipid_residue_count(&lipids, i);
         }
-        lipid_cartoon = num_known > 0 && cartoon_glyphs_valid(state->mold.cartoon_glyphs);
+        lipid_cartoon = num_known > 0;
         if (!lipid_cartoon || num_known < num_lipid_residues) ligand_present = true;
     }
     if (lipid_cartoon) {
@@ -1833,7 +1819,7 @@ void create_default_representations(ApplicationState* state) {
         // membrane are most of it. The rest as beads.
         const bool protein_trace = amino_acid_present && state->mold.sys.protein_backbone.segment.count > 0;
         const size_t num_on_backbone = num_nucleotides_on_backbone(state->mold.sys);
-        const bool nucleic_cartoon = nucleic_present && num_on_backbone >= 10 && num_on_backbone == num_nucleotides && cartoon_glyphs_valid(state->mold.cartoon_glyphs);
+        const bool nucleic_cartoon = nucleic_present && num_on_backbone >= 10 && num_on_backbone == num_nucleotides;
         if (protein_trace) {
             Representation* prot = create_representation(state, RepresentationType::Cartoon, ColorMapping::SecondaryStructure, MD_STR_LIT("protein"));
             snprintf(prot->name, sizeof(prot->name), "protein");
@@ -1920,7 +1906,7 @@ void create_default_representations(ApplicationState* state) {
         // A cartoon where every nucleotide is on a backbone (and there are some of them), else atom by atom: the cartoon
         // shows nothing of a nucleotide off a backbone
         const size_t num_on_backbone = num_nucleotides_on_backbone(state->mold.sys);
-        const bool cartoon = num_on_backbone >= 10 && num_on_backbone == num_nucleotides && cartoon_glyphs_valid(state->mold.cartoon_glyphs);
+        const bool cartoon = num_on_backbone >= 10 && num_on_backbone == num_nucleotides;
         Representation* nucl = create_representation(state, cartoon ? RepresentationType::Cartoon : RepresentationType::BallAndStick, cartoon ? ColorMapping::ResType : ColorMapping::Type, MD_STR_LIT("nucleic"));
         snprintf(nucl->name, sizeof(nucl->name), "nucleic");
     }
@@ -2518,7 +2504,7 @@ static void write_representation(viamd::serialization_state_t& s, const Represen
     viamd::write_bool(s, b("Elastic"), rep.elastic_bonds);
     viamd::write_bool(s, b("Interactions"), rep.interaction_bonds);
 
-    // The glyphs of the lipids and nucleic acids
+    // The lipids and nucleic acids of a Cartoon
     viamd::PathPrefix c = p.sub("Cartoon");
     viamd::write_bool(s, c("TwoHeadSpheres"), rep.two_head_spheres);
     viamd::write_flt(s, c("NucleicBandRadius"), rep.nucleic_band_radius);
@@ -3994,18 +3980,16 @@ bool draw_representation_geometry(ApplicationState* state, Representation& rep) 
         update_rep |= ImGui::SliderFloat("##sheet", &rep.scale[1], 0.1f, 3.f, scale_fmt);
         prop::row("helix");
         update_rep |= ImGui::SliderFloat("##helix", &rep.scale[2], 0.1f, 3.f, scale_fmt);
-        if (cartoon_glyphs_valid(state->mold.cartoon_glyphs)) {
+        if (state->mold.gl_mol.cartoon) {
             prop::row("lipid, nucleic", "Thickness of the heads and tails of the lipids and of the backbones and bases of the nucleic acids");
             update_rep |= ImGui::SliderFloat("##lipid_nucleic", &rep.scale[3], 0.1f, 3.f, scale_fmt);
             if (state->mold.sys.nucleic_backbone.range.count > 0) {
                 prop::row("nucleic backbone", "Radius of the band along the backbone of the nucleic acids: half its thickness, its width stays (Å, times the lipid, nucleic scale)");
                 update_rep |= ImGui::SliderFloat("##nucleic_backbone", &rep.nucleic_band_radius, 0.1f, 1.5f, "%.2f Å", ImGuiSliderFlags_AlwaysClamp);
-            }
-            if (state->mold.cartoon_glyphs.num_slabs > 0) {
                 prop::row("nucleic rings", "Radius of the rims of the sugar and base rings, and of the stick from each sugar to its base (Å, times the lipid, nucleic scale)");
                 update_rep |= ImGui::SliderFloat("##nucleic_rings", &rep.nucleic_ring_radius, 0.1f, 1.0f, "%.2f Å", ImGuiSliderFlags_AlwaysClamp);
             }
-            if (state->mold.cartoon_glyphs.num_split_heads > 0) {
+            if (state->mold.sys.lipid.head.count > 0) {
                 prop::row("two head spheres", "The head of a phospholipid as two spheres, split at its phosphate: the head group with the phosphate, and the backbone the tails hang off");
                 update_rep |= ImGui::Checkbox("##two_head_spheres", &rep.two_head_spheres);
             }

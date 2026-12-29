@@ -711,30 +711,27 @@ static void tooltip_ring(TooltipLines* req, const ApplicationState& state, uint3
     tooltip_row_list(req, MD_STR_LIT("index"), index);
 }
 
-// A point of the cartoon of the lipids and nucleic acids stands for its residue: the residue, and what part of it
-// the point is
-static void tooltip_cartoon_glyph(TooltipLines* req, const ApplicationState& state, uint32_t point_idx) {
+// The cartoon of a lipid or a nucleotide stands for its residue (picked_cartoon): the residue, and what part of it is there
+static void tooltip_cartoon(TooltipLines* req, const ApplicationState& state, const PickingHit& hit, int32_t res_idx) {
     const md_system_t& sys = state.mold.sys;
-    const CartoonGlyphs& glyphs = state.mold.cartoon_glyphs;
-    // Indexed by CartoonGlyphKind
-    static const char* parts[] = { "head", "backbone", "tail", "sterol skeleton", "backbone", "sugar", "base" };
-    static_assert(MD_COUNTOF(parts) == CartoonGlyph_Count, "A name for every kind of glyph");
+    const char* part = "";
+    if (hit.domain == PickingDomain_LipidHead) part = "head";
+    if (hit.domain == PickingDomain_LipidTail) part = sys.lipid.tail.kind[hit.local_idx] == MD_LIPID_TAIL_SKELETON ? "sterol skeleton" : "tail";
 
-    const int32_t res_idx = cartoon_glyphs_point_residue(glyphs, point_idx);
     if (res_idx < 0 || (size_t)res_idx >= sys.residue.count) {
-        // No residue (a nucleic backbone found from the bonds alone, as for an XYZ file): only what part it is
-        if (glyphs.point_kind[point_idx] < MD_COUNTOF(parts)) tooltip_title(req, "nucleotide" TOOLTIP_SEP "%s", parts[glyphs.point_kind[point_idx]]);
+        // No residue (a nucleic backbone found from the bonds alone, as for an XYZ file)
+        tooltip_title(req, "nucleotide");
         return;
     }
     const LabelPlace place = label_place_of_residue(sys, res_idx);
 
-    // The title says what part of the residue the point is, which no keyword selects: "residue · DPPC 12 · head"
+    // The title says what part of the residue it is, which no keyword selects: "residue · DPPC 12 · head"
     md_str_writer_t title = md_str_writer_create(req->alloc);
     title += MD_STR_LIT("residue");
     label_append_place(&title.w, sys, place);
-    if (glyphs.point_kind[point_idx] < MD_COUNTOF(parts)) {
+    if (part[0]) {
         title += TOOLTIP_SEP;
-        title += md_str_from_cstr(parts[glyphs.point_kind[point_idx]]);
+        title += md_str_from_cstr(part);
     }
     tooltip_title(req, "%s", md_str_writer_to_cstr(&title));
 
@@ -826,9 +823,8 @@ static void fill_picking_tooltip(TooltipLines* req, const ApplicationState& stat
         if (hit.local_idx < sys.protein_backbone.segment.count && sys.protein_backbone.segment.res_idx) tooltip_backbone_segment(req, state, hit.local_idx);
     } else if (hit.domain == PickingDomain_Ring) {
         tooltip_ring(req, state, hit.local_idx);
-    } else if (hit.domain == PickingDomain_CartoonGlyph) {
-        const uint32_t point_idx = cartoon_glyphs_picked_point(state.mold.cartoon_glyphs, hit.local_idx);
-        if (point_idx < state.mold.cartoon_glyphs.num_points) tooltip_cartoon_glyph(req, state, point_idx);
+    } else if (int32_t atom, res_idx; picked_cartoon(state, hit, &atom, &res_idx)) {
+        tooltip_cartoon(req, state, hit, res_idx);
     } else if (hit.domain == PickingDomain_ChainGap) {
         if ((size_t)hit.local_idx + 1 < sys.residue.count) tooltip_chain_gap(req, state, hit.local_idx);
     } else if (hit.domain == PickingDomain_Dipole) {
@@ -1429,11 +1425,7 @@ void assembly_subsets_free(ApplicationState* app) {
     for (size_t i = 0; i < md_array_size(app->view.assembly_subsets); ++i) {
         md_gl_subset_free(&app->view.assembly_subsets[i]);
     }
-    for (size_t i = 0; i < md_array_size(app->view.assembly_glyph_subsets); ++i) {
-        md_gl_subset_free(&app->view.assembly_glyph_subsets[i]);
-    }
     md_array_shrink(app->view.assembly_subsets, 0);
-    md_array_shrink(app->view.assembly_glyph_subsets, 0);
     app->view.assembly_subsets_of = -1;
 }
 
@@ -1450,14 +1442,11 @@ void assembly_subsets_update(ApplicationState* app) {
     MD_DEFER { md_temp_end(temp); };
     md_allocator_i* alloc = app->allocator.persistent;
     const md_assembly_data_t& a = sys.assembly;
-    const CartoonGlyphs& glyphs = app->mold.cartoon_glyphs;
-    const bool has_glyphs = cartoon_glyphs_valid(glyphs);
     uint32_t* atoms = md_temp_alloc_array(temp, uint32_t, MD_MAX(sys.atom.count, (size_t)1));
     // The groups and their instances from the offsets as they are (assembly_group), not from a range of them
     for (size_t p = a.group_offset[assembly]; p < a.group_offset[assembly + 1]; ++p) {
         const AssemblyGroup group = assembly_group(a, p);
         md_gl_subset_t subset = {};
-        md_gl_subset_t glyph_subset = {};
         // A group of all instances (each once) shows the whole system
         if ((size_t)(group.inst_end - group.inst) < sys.instance.count) {
             uint32_t count = 0;
@@ -1468,14 +1457,8 @@ void assembly_subsets_update(ApplicationState* app) {
             }
             md_gl_subset_set(&subset, atoms, count, sys.atom.count, alloc);
             md_gl_subset_set_box(&subset, app->mold.state.xyz);
-            if (has_glyphs) {
-                // A point is where its reference is
-                static_assert(sizeof(glyphs.point_ref[0]) == sizeof(uint32_t), "The atoms are given as unsigned");
-                md_gl_subset_set_mapped(&glyph_subset, (const uint32_t*)glyphs.point_ref, &subset, glyphs.num_points, alloc);
-            }
         }
         md_array_push(app->view.assembly_subsets, subset, alloc);
-        md_array_push(app->view.assembly_glyph_subsets, glyph_subset, alloc);
     }
 }
 
@@ -1508,9 +1491,6 @@ void init_system_data(ApplicationState* data) {
         data->view.assembly = -1;
         md_array_shrink(data->view.assembly_transforms, 0);
         md_array_shrink(data->view.assembly_copy_offset, 0);
-        // Before the representations, which each make a representation of the glyphs
-        cartoon_glyphs_init(&data->mold.cartoon_glyphs, data->mold.sys, data->allocator.persistent);
-        cartoon_glyphs_upload(&data->mold.cartoon_glyphs);
 
         // The backbone of the loaded coordinates, carried by the state, which stands until a run replaces it frame by
         // frame (interpolate_system_state)
@@ -1587,7 +1567,6 @@ void free_system_data(ApplicationState* data) {
     // The subsets of the parts of an assembly are of the molecule
     assembly_subsets_free(data);
     md_gl_mol_free(&data->mold.gl_mol);
-    cartoon_glyphs_free(&data->mold.cartoon_glyphs);
 
     // The dataset's GPU data goes with the dataset, for the same reason gl_mol does.
     system_gpu_data_free(data);
@@ -1741,15 +1720,13 @@ bool system_inference_pending(const ApplicationState& app) {
 }
 
 // What the system shown is built of, made again of the inferred one: the molecule on the GPU (its bonds, backbones and
-// chain gaps), the glyphs of the cartoon, the secondary structure of the coordinates shown, the representations of
+// chain gaps), the secondary structure of the coordinates shown, the representations of
 // them, and what the components derived from the system (ViamdSystemInit)
 static void system_inferred_refresh(ApplicationState* app) {
     assembly_subsets_free(app);
     // The atoms are the same, so what components have of them (the colors of the QM windows) stays valid
     md_gl_mol_free(&app->mold.gl_mol);
     md_gl_mol_init(&app->mold.gl_mol, &app->mold.sys, app->allocator.persistent);
-    cartoon_glyphs_init(&app->mold.cartoon_glyphs, app->mold.sys, app->allocator.persistent);
-    cartoon_glyphs_upload(&app->mold.cartoon_glyphs);
     if (md_system_state_backbone_compute(&app->mold.state, &app->mold.sys)) {
         upload_secondary_structure_weights(app);
     }
@@ -6170,6 +6147,32 @@ bool picked_ring(const ApplicationState& app, size_t idx, const int32_t** atoms,
     return false;
 }
 
+bool picked_cartoon(const ApplicationState& app, const PickingHit& hit, int32_t* atom, int32_t* res_idx) {
+    const md_system_t& sys = app.mold.sys;
+    *atom = *res_idx = -1;
+    if (hit.domain == PickingDomain_LipidHead) {
+        // The heaviest is of the residue of the head where a lipid is split into residues (AMBER): the head reaches into those of
+        // the tails
+        const int32_t* atoms = md_lipid_head_atoms(&sys.lipid, hit.local_idx);
+        for (size_t i = 0; i < md_lipid_head_atom_count(&sys.lipid, hit.local_idx); ++i) {
+            if (*atom < 0 || md_atom_atomic_number(&sys.atom, (size_t)atoms[i]) > md_atom_atomic_number(&sys.atom, (size_t)*atom)) *atom = atoms[i];
+        }
+    } else if (hit.domain == PickingDomain_LipidTail) {
+        if (md_lipid_tail_spine_size(&sys.lipid, hit.local_idx) > 0) *atom = md_lipid_tail_spine(&sys.lipid, hit.local_idx)[0];
+    } else if (hit.domain == PickingDomain_Lipid) {
+        if (hit.local_idx < sys.lipid.count && md_lipid_residue_count(&sys.lipid, hit.local_idx) > 0) {
+            *atom = (int32_t)md_system_residue_atom_range(&sys, (size_t)md_lipid_residues(&sys.lipid, hit.local_idx)[0]).beg;
+        }
+    } else if (hit.domain == PickingDomain_Nucleotide && hit.local_idx < sys.nucleic_backbone.segment.count) {
+        *atom    = sys.nucleic_backbone.segment.atoms[hit.local_idx].c4;
+        *res_idx = sys.nucleic_backbone.segment.res_idx[hit.local_idx];
+        return *atom >= 0;
+    }
+    if (*atom < 0) return false;
+    *res_idx = md_system_residue_find_by_atom_idx(&sys, (size_t)*atom);
+    return true;
+}
+
 static void bond_tracking_clear(ApplicationState* app) {
     auto& bt = app->operations.bond_tracking;
     if (bt.key != 0) {
@@ -6350,6 +6353,7 @@ bool picked_bond(const ApplicationState& app, const PickingHit& hit, md_atom_pai
 
 bool picking_range_reserve(PickingRange* out_range, PickingSpace* space, PickingDomainID domain, size_t count, uint64_t key) {
     MD_ASSERT(space);
+    if (out_range) *out_range = {};
 
     if (count > 0 && space->num_ranges < MD_COUNTOF(space->ranges)) {
         PickingRange* curr_range = &space->ranges[space->num_ranges++];
@@ -7066,19 +7070,11 @@ void picking_hit_mask_set(md_bitmask_t* mask, const ApplicationState& app, const
             mask_set_residue_by_selection_granularity(mask, res_idx,        granularity, app.mold.sys);
             mask_set_residue_by_selection_granularity(mask, res_idx + 1, granularity, app.mold.sys);
         }
-    } else if (hit.domain == PickingDomain_CartoonGlyph) {
-        // A point of the cartoon of a lipid or a nucleic acid stands for its residue, as a cartoon segment does
-        const uint32_t point_idx = cartoon_glyphs_picked_point(app.mold.cartoon_glyphs, hit.local_idx);
-        const CartoonGlyphs& glyphs = app.mold.cartoon_glyphs;
-        const int32_t res_idx = cartoon_glyphs_point_residue(glyphs, point_idx);
-        if (res_idx >= 0 && (size_t)res_idx < app.mold.sys.residue.count) {
-            mask_set_residue_by_selection_granularity(mask, (size_t)res_idx, granularity, app.mold.sys);
-        } else if (point_idx < glyphs.num_points) {
-            // Without one (a nucleic backbone found from the bonds alone) for the atoms of the point
-            for (uint32_t k = glyphs.point_offset[point_idx]; k < glyphs.point_offset[point_idx + 1]; ++k) {
-                mask_set_atom_by_selection_granularity(mask, (size_t)glyphs.point_atom[k], granularity, app.mold.sys);
-            }
-        }
+    } else if (int32_t atom, res_idx; picked_cartoon(app, hit, &atom, &res_idx)) {
+        // The cartoon of a lipid or a nucleotide stands for its residue, as a segment does. Without one (a nucleic backbone found from
+        // the bonds alone) for its atom
+        if (res_idx >= 0) mask_set_residue_by_selection_granularity(mask, (size_t)res_idx, granularity, app.mold.sys);
+        else mask_set_atom_by_selection_granularity(mask, (size_t)atom, granularity, app.mold.sys);
     }
 }
 
@@ -7104,9 +7100,12 @@ void ViamdEventHandler::process_events(const viamd::Event* events, size_t num_ev
             // the rings of the frame's chemistry where its bonds changed, reserved for as the bonds formed are
             const size_t num_frame_rings = delta ? state->operations.bond_tracking.ring_capacity : 0;
             picking_range_reserve(&state->picking_range_ring, space, PickingDomain_Ring, md_ring_data_count(&state->mold.sys.ring) + num_frame_rings);
-            // One index per point of the cartoon of the lipids and nucleic acids, which its spheres and capsules write, and
-            // one per control point of its tubes after them (cartoon_glyphs_picked_point)
-            picking_range_reserve(&state->picking_range_glyph, space, PickingDomain_CartoonGlyph, cartoon_glyphs_picking_count(state->mold.cartoon_glyphs));
+            // One index per head, tail and lipid and per nucleotide, which their cartoon writes: of the lipids only those whose heads
+            // and tails are not known
+            picking_range_reserve(&state->picking_range_lipid_head, space, PickingDomain_LipidHead,  state->mold.sys.lipid.head.count);
+            picking_range_reserve(&state->picking_range_lipid_tail, space, PickingDomain_LipidTail,  state->mold.sys.lipid.tail.count);
+            picking_range_reserve(&state->picking_range_lipid,      space, PickingDomain_Lipid,      state->mold.sys.lipid.count);
+            picking_range_reserve(&state->picking_range_nucleotide, space, PickingDomain_Nucleotide, state->mold.sys.nucleic_backbone.segment.count);
             // One index per residue, which the gap over a break after it writes: only those are drawn
             picking_range_reserve(&state->picking_range_gap, space, PickingDomain_ChainGap, state->mold.sys.residue.count);
 
