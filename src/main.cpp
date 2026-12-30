@@ -8700,49 +8700,38 @@ static bool isosurfaces_are_raycast(const ApplicationState* state, const Represe
            rep.electronic_structure.display == ElectronicStructureDisplay::Isosurface && !electronic_structure_source_meshable(rep.electronic_structure.shown.source);
 }
 
-// They, or some of them (iso, which has to outlive the desc), without a target
-static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, ElectronicStructureRepresentation* es, const IsoDesc& iso) {
+// Those of one kind, opaque or not, as they are raycast
+static uint32_t isosurfaces_raycast_of(md_gl_volume_isosurface_t out[MD_GL_VOLUME_MAX_ISOSURFACES], const ElectronicStructureRepresentation& es, bool opaque) {
+    static_assert(sizeof(IsoDesc::values) <= sizeof(float) * MD_GL_VOLUME_MAX_ISOSURFACES);
+    const IsoDesc iso = isosurfaces_of(es, opaque);
+    for (size_t i = 0; i < iso.count; ++i) out[i] = {.value = iso.values[i], .color = iso.colors[i], .optical_density = iso.optical_densities[i]};
+    return (uint32_t)iso.count;
+}
+
+// They, or some of them (surfaces, which have to outlive the desc), without a target
+static md_gl_volume_isosurfaces_desc_t isosurfaces_desc(ApplicationState* state, ElectronicStructureRepresentation* es, const md_gl_volume_isosurface_t* surfaces, uint32_t count) {
     const bool use_field = es->coloring == SurfaceColoring::Field && es->field_vol.tex_id;
     return {
-        .render_target = {
-            .depth = state->gbuffer.depth,
-            .width = (uint32_t)state->gbuffer.width,
-            .height = (uint32_t)state->gbuffer.height,
+        .target = {
+            .width  = state->gbuffer.width,
+            .height = state->gbuffer.height,
+            .depth  = state->gbuffer.depth,
         },
-        .texture = {
-            .density_volume = es->density_vol.tex_id,
-            .color_volume = es->color_vol.tex_id,
-            .field_volume = use_field ? es->field_vol.tex_id : 0,
-            .field_colormap = use_field ? surface_field_colormap_texture(&es->field_vol, es->field_map.colormap) : 0,
-        },
-        .matrix = {
-            .model = es->density_vol.texture_to_world,
-            .view = state->view.param.matrix.curr.view,
-            .proj = state->view.param.matrix.curr.proj,
-            .inv_proj = state->view.param.matrix.inv.proj,
-        },
-        .clip_volume = {
-            .min = {0,0,0},
-            .max = {1,1,1},
-        },
-        .iso = {
-            .count = iso.count,
-            .values = iso.values,
-            .colors = iso.colors,
-            .optical_densities = iso.optical_densities,
-            .use_color_volume = es->coloring == SurfaceColoring::AtomColors,
-            .use_field = use_field,
-        },
-        .field = {
-            .range_beg = es->field_map.range_beg,
-            .range_end = es->field_map.range_end,
-        },
-        .isolines = use_field ? color_scale_isoline_desc(es->field_isolines, isoline_px_per_point(state)) : md_gl_isolines_t{},
-        .shading = {
-            .roughness = 0.3f,
-            .ior = 1.5f,
-            .look = visuals_shading(*state, state->view.param.matrix.curr.view),
-        },
+        .camera          = gl_camera(state->view.param),
+        .volume          = es->density_vol.tex_id,
+        .model           = es->density_vol.texture_to_world,
+        .surfaces        = surfaces,
+        .surface_count   = count,
+        .coloring        = use_field ? MD_GL_SURFACE_FIELD : es->coloring == SurfaceColoring::AtomColors ? MD_GL_SURFACE_COLOR_VOLUME : MD_GL_SURFACE_UNIFORM,
+        .color_volume    = es->color_vol.tex_id,
+        .field_volume    = use_field ? es->field_vol.tex_id : 0,
+        .field_colormap  = use_field ? surface_field_colormap_texture(&es->field_vol, es->field_map.colormap) : 0,
+        .field_range_beg = es->field_map.range_beg,
+        .field_range_end = es->field_map.range_end,
+        .isolines        = use_field ? color_scale_isoline_desc(es->field_isolines, isoline_px_per_point(state)) : md_gl_isolines_t{},
+        .roughness       = 0.3f,
+        .ior             = 1.5f,
+        .shading         = visuals_shading(*state, state->view.param.matrix.curr.view),
     };
 }
 
@@ -8753,9 +8742,11 @@ static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfac
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
         if (!isosurfaces_are_raycast(state, rep)) continue;
-        const IsoDesc iso = isosurfaces_of(rep.electronic_structure, true);
-        if (iso.count == 0) continue;
-        volume::draw_isosurfaces_opaque(isosurface_desc(state, &rep.electronic_structure, iso), state->view.param, state->gbuffer);
+        md_gl_volume_isosurface_t surfaces[MD_GL_VOLUME_MAX_ISOSURFACES];
+        const uint32_t count = isosurfaces_raycast_of(surfaces, rep.electronic_structure, true);
+        if (count == 0) continue;
+        const md_gl_volume_isosurfaces_desc_t desc = isosurfaces_desc(state, &rep.electronic_structure, surfaces, count);
+        md_gl_volumes_draw_isosurfaces_opaque(volume::context(), &desc, &state->gbuffer);
     }
 }
 
@@ -8912,34 +8903,35 @@ static bool draw_representations_volumes(ApplicationState* state, bool target_wr
         } else {
             num_planes = es_volume_clip_planes(planes, es);
         }
-        volume::DvrRenderDesc desc = {};
-        desc.render_target.depth = state->gbuffer.depth;
-        desc.render_target.color = md_gl_gbuffer_radiance(&state->gbuffer);
-        desc.render_target.distance = distance;
-        desc.render_target.width = state->gbuffer.width;
-        desc.render_target.height = state->gbuffer.height;
-        desc.render_target.clear_color = !(target_written || written);
-        desc.texture.density_volume = es.density_vol.tex_id;
-        desc.texture.transfer_function = es_volume_transfer_function(&es);
-        desc.matrix.model = es.box_to_world;
-        desc.matrix.view = state->view.param.matrix.curr.view;
-        desc.matrix.proj = state->view.param.matrix.curr.proj;
-        desc.matrix.inv_proj = state->view.param.matrix.inv.proj;
-        desc.tf.min_value = es.volume.tf.range_beg;
-        desc.tf.max_value = es.volume.tf.range_end;
-        desc.planes.count = num_planes;
-        desc.planes.equations = planes;
-        desc.linear_output = true;
-        desc.quickly = quickly;
-        desc.slice = slice;
-        desc.slice_opacity = slice ? slice_opacity : nullptr;
-        desc.slice_images = slice && on_planes ? images : nullptr;
-        desc.slice_rect_from_model = slice ? rect_from_model : nullptr;
-        desc.slice_edge = slice ? edges : nullptr;
-        // the edges' width: a line of 1.5 points (as the outlines drawn over the view), in the target's pixels
-        desc.slice_edge_px = 0.75f * ImGui::GetIO().DisplayFramebufferScale.x * (float)state->gbuffer.width / (float)MD_MAX(view_pixels(state).width, 1u);
-        volume::render_dvr(desc);
-        written = true;
+        md_gl_volume_slice_t slices[ES_MAX_PLANES];
+        for (int k = 0; slice && k < num_planes; ++k) {
+            slices[k] = {.plane = planes[k], .rect = rect_from_model[k], .opacity = slice_opacity[k], .image = images[k], .edge = edges[k]};
+        }
+        const md_gl_volume_desc_t desc = {
+            .target = {
+                .width    = state->gbuffer.width,
+                .height   = state->gbuffer.height,
+                .depth    = state->gbuffer.depth,
+                .color    = md_gl_gbuffer_radiance(&state->gbuffer),
+                .distance = distance,
+                .clear    = !(target_written || written),
+            },
+            .camera            = gl_camera(state->view.param),
+            .volume            = es.density_vol.tex_id,
+            .model             = es.box_to_world,
+            .transfer_function = es_volume_transfer_function(&es),
+            .range_beg         = es.volume.tf.range_beg,
+            .range_end         = es.volume.tf.range_end,
+            .linear            = true,
+            .planes            = slice ? nullptr : planes,
+            .plane_count       = slice ? 0 : (uint32_t)num_planes,
+            .slices            = slice ? slices : nullptr,
+            .slice_count       = slice ? (uint32_t)num_planes : 0,
+            // a line of 1.5 points (as the outlines drawn over the view), in the target's pixels
+            .slice_edge        = 0.75f * ImGui::GetIO().DisplayFramebufferScale.x * (float)state->gbuffer.width / (float)MD_MAX(view_pixels(state).width, 1u),
+            .fast              = quickly,
+        };
+        written |= md_gl_volumes_draw(volume::context(), &desc);
     }
     return written;
 }
@@ -8964,12 +8956,13 @@ static bool draw_representations_transparent(ApplicationState* state, const IsoM
         md_gl_list_box(&state->gfx.world, { 0,0,0 }, { 1,1,1 }, &es.density_vol.texture_to_world, 0xFF000000);
 #endif
 
-        const IsoDesc iso = isosurfaces_of(es, false);
-        if (iso.count == 0) continue;
-        volume::IsoRenderDesc desc = isosurface_desc(state, &es, iso);
-        desc.render_target.color = md_gl_gbuffer_radiance(&state->gbuffer);
-        desc.render_target.clear_color = !written;
-        written |= volume::render_isosurfaces(desc);
+        md_gl_volume_isosurface_t surfaces[MD_GL_VOLUME_MAX_ISOSURFACES];
+        const uint32_t count = isosurfaces_raycast_of(surfaces, es, false);
+        if (count == 0) continue;
+        md_gl_volume_isosurfaces_desc_t desc = isosurfaces_desc(state, &es, surfaces, count);
+        desc.target.color = md_gl_gbuffer_radiance(&state->gbuffer);
+        desc.target.clear = !written;
+        written |= md_gl_volumes_draw_isosurfaces(volume::context(), &desc);
     }
     return draw_representations_volumes(state, written, distance) || written;
 }

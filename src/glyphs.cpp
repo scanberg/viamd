@@ -3,7 +3,7 @@
 #include <qm_placement.h>
 #include <display_units.h>
 
-#include <md_gl.h>
+#include <md_gl_glyph.h>
 #include <md_system.h>
 #include <md_system_state.h>
 #include <core/md_common.h>
@@ -12,11 +12,7 @@
 #include <core/md_vec_math.h>
 
 #include <math.h>
-#include <float.h>
 #include <vector>
-#include <algorithm>
-
-static const double REF_PERCENTILE = 0.99;  // the magnitude a quantity that is not a length or an area maps to its scale at
 
 struct GlyphData {
     md_attribute_id_t points = MD_ATTRIBUTE_INVALID;
@@ -36,9 +32,9 @@ struct GlyphData {
     std::vector<float> color_value;         // per point, the colour's quantity (NAN-free: 0 where it has none)
     uint64_t color_hash = 0;
 
-    // What is drawn: a sphere per point, at it, or a cylinder between the points 2i and 2i + 1
+    // What is drawn
     bool cylinders = false;
-    md_gl_points_t gl = {};
+    md_gl_glyphs_t gl = {.alloc = md_get_heap_allocator()};
     uint32_t highlight = UINT32_MAX;        // the point whose glyph has the flag
     uint32_t version = 0;                   // of what was uploaded but the flags
 };
@@ -141,18 +137,9 @@ static std::vector<double> values(const md_system_t& sys, md_attribute_id_t quan
 }
 
 static ColorScaleSpan span_of(const std::vector<double>& v) {
-    ColorScaleSpan s = {};
-    std::vector<double> w;
-    w.reserve(v.size());
-    for (double x : v) if (isfinite(x)) w.push_back(x);
-    if (w.empty()) return s;
-    std::sort(w.begin(), w.end());
-    s.valid = true;
-    s.min = (float)w.front();
-    s.max = (float)w.back();
-    s.lo  = (float)w[(size_t)(0.01 * (w.size() - 1))];
-    s.hi  = (float)w[(size_t)(0.99 * (w.size() - 1))];
-    return s;
+    const std::vector<float> w(v.begin(), v.end());
+    const md_value_span_t s = md_value_span(w.data(), w.size());
+    return {.valid = s.count > 0, .min = s.min, .max = s.max, .lo = s.lo, .hi = s.hi};
 }
 
 ColorScaleSpan glyphs_quantity_span(const md_system_t& sys, md_attribute_id_t quantity) {
@@ -306,27 +293,29 @@ static void place_point(const GlyphData* d, const QmPlacement& pl, const md_syst
     }
 }
 
-// The glyphs where they are now (world, Angstrom): a sphere's centre, or the ends of a cylinder, from its point along the normal
+// The glyphs where they are now (world, Angstrom): on their point, a cylinder from it along the normal
 static void upload_placed(GlyphData* d, const md_system_state_t& state) {
     const uint32_t n = d->num;
     QmPlacement pl;
     place_frame(&pl, d, state);
-    std::vector<md_float3_t> xyz;
-    xyz.reserve((d->cylinders ? 2 : 1) * (size_t)n);
+    std::vector<md_float3_t> xyz(n), dir(n);
     for (uint32_t j = 0; j < n; ++j) {
         double p[3] = {d->pos[3 * j], d->pos[3 * j + 1], d->pos[3 * j + 2]};
         double q[3] = {0, 0, 0};
         if (!d->nrm.empty()) for (int k = 0; k < 3; ++k) q[k] = d->nrm[3 * j + k];
         place_point(d, pl, state, j, p, q);
-        xyz.push_back({(float)p[0], (float)p[1], (float)p[2]});
-        if (!d->cylinders) continue;
-        // Of no height it still has a length, as a disc
-        const double h = copysign(MD_MAX(fabs(d->height[j]), 1.0e-3), d->height[j]);
-        const double l = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
-        if (l > 0.0) for (int k = 0; k < 3; ++k) q[k] /= l; else q[2] = 1.0;
-        xyz.push_back({(float)(p[0] + h * q[0]), (float)(p[1] + h * q[1]), (float)(p[2] + h * q[2])});
+        xyz[j] = {(float)p[0], (float)p[1], (float)p[2]};
+        dir[j] = {(float)q[0], (float)q[1], (float)q[2]};
     }
-    md_gl_points_set_xyz(&d->gl, xyz.data(), xyz.size(), NULL);
+    const md_gl_glyph_desc_t desc = {
+        .shape  = d->cylinders ? MD_GL_GLYPH_CYLINDER : MD_GL_GLYPH_SPHERE,
+        .count  = n,
+        .xyz    = xyz.data(),
+        .radius = d->radius.data(),
+        .vector = dir.data(),
+        .length = d->height.data(),
+    };
+    md_gl_glyphs_set(&d->gl, &desc, NULL);
 }
 
 std::vector<float> glyphs_place_points(const md_system_t& sys, const md_system_state_t& state, md_attribute_id_t points) {
@@ -360,42 +349,20 @@ uint64_t glyphs_placement_hash(const md_system_t& sys, const md_system_state_t& 
     return h;
 }
 
-// The magnitude of the q-quantile of the values
-static double quantile_magnitude(const std::vector<double>& v, double q) {
-    std::vector<double> w;
-    w.reserve(v.size());
-    for (double x : v) if (isfinite(x)) w.push_back(fabs(x));
-    if (w.empty()) return 0.0;
-    const size_t k = MD_MIN(w.size() - 1, (size_t)(q * (double)w.size()));
-    std::nth_element(w.begin(), w.begin() + k, w.end());
-    return w[k];
-}
-
 // A size (Angstrom) of each point from a mapping, by the quantity's unit (glyphs.h); a height keeps its sign
 static void sizes(std::vector<float>* out, const md_system_t& sys, uint32_t n, const GlyphMapping& m, bool radius) {
     out->assign(n, m.scale);
     const md_attribute_t* a = get(sys, m.quantity);
     if (!is_series(a, 1, n)) return;
-    if (is_length(a->unit) || is_area(a->unit)) {
-        const bool area = is_area(a->unit);
-        const std::vector<double> v = values(sys, m.quantity, n, area ? md_unit_pow(md_unit_angstrom(), 2) : md_unit_angstrom());
-        for (uint32_t j = 0; j < n && j < v.size(); ++j) {
-            const double x = isfinite(v[j]) ? v[j] : 0.0;
-            const double s = area ? copysign(sqrt(fabs(x) / MD_PI), x) : x;
-            (*out)[j] = (float)(m.scale * (radius ? fabs(s) : s));
-        }
-        return;
-    }
-    const std::vector<double> v = values(sys, m.quantity, n, a->unit);
-    const double ref = quantile_magnitude(v, REF_PERCENTILE);
-    for (uint32_t j = 0; j < n && j < v.size(); ++j) {
-        const double x = ref > 0 && isfinite(v[j]) ? v[j] / ref : 0.0;
-        (*out)[j] = (float)(m.scale * (radius ? sqrt(fabs(x)) : x));
-    }
+    const md_gl_glyph_size_t kind = is_length(a->unit) ? MD_GL_GLYPH_SIZE_LENGTH : is_area(a->unit) ? MD_GL_GLYPH_SIZE_AREA : MD_GL_GLYPH_SIZE_OTHER;
+    const md_unit_t unit = kind == MD_GL_GLYPH_SIZE_LENGTH ? md_unit_angstrom() : kind == MD_GL_GLYPH_SIZE_AREA ? md_unit_pow(md_unit_angstrom(), 2) : a->unit;
+    const std::vector<double> v = values(sys, m.quantity, n, unit);
+    const std::vector<float> w(v.begin(), v.end());
+    md_gl_glyph_sizes(out->data(), w.data(), MD_MIN(w.size(), (size_t)n), kind, radius, m.scale);
 }
 
-// The sizes and the values of the colour, as they are mapped, and what does not depend on where the points are uploaded
-static void upload_sizes(GlyphData* d, const md_system_t& sys, const GlyphRepresentation& g) {
+// The sizes and the values of the colour, as they are mapped
+static void read_sizes(GlyphData* d, const md_system_t& sys, const GlyphRepresentation& g) {
     const uint32_t n = d->num;
     sizes(&d->radius, sys, n, g.radius, true);
     sizes(&d->height, sys, n, g.height, false);
@@ -407,34 +374,17 @@ static void upload_sizes(GlyphData* d, const md_system_t& sys, const GlyphRepres
         for (uint32_t j = 0; j < n && j < v.size(); ++j) d->color_value[j] = isfinite(v[j]) ? (float)v[j] : 0.0f;
         d->span = span_of(v);
     }
-
-    // Either end of a cylinder has its radius, and picks as its point
-    const uint32_t ends = d->cylinders ? 2 : 1;
-    std::vector<float>    radius(ends * (size_t)n);
-    std::vector<uint32_t> pick(ends * (size_t)n);
-    for (uint32_t i = 0; i < ends * n; ++i) {
-        radius[i] = d->radius[i / ends];
-        pick[i]   = i / ends;
-    }
-    md_gl_points_set_radius(&d->gl, radius.data(), radius.size());
-    md_gl_buffer_set(&d->gl.pick, MD_GL_U32, pick.size(), pick.data());
-
-    // The flags are of as many points as there were
-    md_gl_buffer_free(&d->gl.flags);
-    md_gl_subset_free(&d->gl.marked);
-    d->highlight = UINT32_MAX;
 }
 
 static void upload_colors(GlyphData* d, const GlyphRepresentation& g) {
     const uint32_t GREY  = 0x00BFBFBF;
     const uint32_t alpha = g.unlit ? 1 : 255;   // 1: the colour as it is (md_gl_gbuffer.h)
-    const uint32_t ends  = d->cylinders ? 2 : 1;
-    std::vector<uint32_t> color(ends * (size_t)d->num);
-    for (uint32_t i = 0; i < ends * d->num; ++i) {
-        const uint32_t c = g.color == MD_ATTRIBUTE_INVALID ? GREY : color_scale_color_u32(g.scale, d->color_value[i / ends]);
+    std::vector<uint32_t> color(d->num);
+    for (uint32_t i = 0; i < d->num; ++i) {
+        const uint32_t c = g.color == MD_ATTRIBUTE_INVALID ? GREY : color_scale_color_u32(g.scale, d->color_value[i]);
         color[i] = (c & 0x00FFFFFF) | (alpha << 24);
     }
-    md_gl_buffer_set(&d->gl.color, MD_GL_RGBA8, color.size(), color.data());
+    md_gl_glyphs_set_color(&d->gl, color.data());
 }
 
 // ---------------------------------------------------------------------------
@@ -468,7 +418,7 @@ bool glyphs_update(GlyphRepresentation* g, const md_system_t& sys, const md_syst
 
     const uint64_t h = source_hash(sys, g->points);
     if (h != d->source_hash) {
-        md_gl_points_free(&d->gl);
+        md_gl_glyphs_free(&d->gl);
         *d = GlyphData{};
         d->source_hash = h;
         if (!read_points(d, sys, g->points)) return false;
@@ -478,11 +428,14 @@ bool glyphs_update(GlyphRepresentation* g, const md_system_t& sys, const md_syst
     // The sizes, and the values of the colours, when their mapping (or what it maps) or the shape changed: then all of it
     const uint64_t sh = size_hash(sys, *g);
     const bool cylinders = g->shape == GlyphShape::Cylinder && !d->nrm.empty();
-    const bool all = sh != d->size_hash || cylinders != d->cylinders || !d->gl.xyz.id;
+    const bool all = sh != d->size_hash || cylinders != d->cylinders || d->gl.count == 0;
     if (all) {
         d->size_hash = sh;
         d->cylinders = cylinders;
-        upload_sizes(d, sys, *g);
+        read_sizes(d, sys, *g);
+        // The flags are of what there was
+        md_gl_glyphs_set_flags(&d->gl, NULL);
+        d->highlight = UINT32_MAX;
     }
     // Placed on the atoms as they are
     uint64_t ph = (uint64_t)d->place + 1;
@@ -513,7 +466,7 @@ void glyphs_invalidate(GlyphRepresentation* g) {
 
 void glyphs_free(GlyphRepresentation* g) {
     if (!g->data) return;
-    md_gl_points_free(&g->data->gl);
+    md_gl_glyphs_free(&g->data->gl);
     delete g->data;
     g->data = nullptr;
 }
@@ -541,31 +494,14 @@ uint32_t glyphs_count(const GlyphRepresentation& g) { return g.data ? g.data->nu
 // ---------------------------------------------------------------------------
 
 bool glyphs_batch(md_gl_batch_t* out, const GlyphRepresentation& g, uint32_t pick) {
-    const GlyphData* d = g.data;
-    if (!d || d->num == 0 || !d->gl.xyz.id) return false;
-    *out = {};
-    out->kind        = d->cylinders ? MD_GL_STICKS : MD_GL_SPHERES;
-    out->count       = d->num;
-    out->points      = d->gl;
-    out->pick_points = pick;
-    out->pick_prims  = UINT32_MAX;
-    if (d->cylinders) {
-        // With flat ends, of the radius of its points
-        out->sticks.styles[0]   = { .shape = MD_GL_STICK_CONE, .radius = 1.0f };
-        out->sticks.style_count = 1;
-        out->sticks.radius      = 1.0f;
-    } else {
-        out->spheres.scale = 1.0f;
-    }
-    return true;
+    return g.data && md_gl_glyphs_batch(out, &g.data->gl, pick);
 }
 
 void glyphs_set_highlight(GlyphRepresentation* g, uint32_t point) {
     GlyphData* d = g->data;
     if (!d || d->gl.count == 0 || point == d->highlight) return;
     d->highlight = point;
-    const uint32_t ends = d->cylinders ? 2 : 1;
-    std::vector<uint8_t> flags(d->gl.count, 0);
-    for (uint32_t e = 0; e < ends && point < d->num; ++e) flags[ends * point + e] = MD_GL_FLAG_HIGHLIGHTED;
-    md_gl_points_set_flags(&d->gl, flags.data(), flags.size(), md_get_heap_allocator());
+    std::vector<uint8_t> flags(d->num, 0);
+    if (point < d->num) flags[point] = MD_GL_FLAG_HIGHLIGHTED;
+    md_gl_glyphs_set_flags(&d->gl, flags.data());
 }

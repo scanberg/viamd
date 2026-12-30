@@ -227,7 +227,7 @@ uint32_t es_volume_transfer_function(ElectronicStructureRepresentation* es) {
     if (es->volume.tf_tex && h == es->volume.tf_hash) return es->volume.tf_tex;
     enum { RES = 256 };
     float px[RES * 4];
-    transfer_function_bake_rgba(es->volume.tf, px, RES);
+    md_transfer_function_write(px, RES, &es->volume.tf);
     if (!es->volume.tf_tex) gl::init_texture_2D(&es->volume.tf_tex, RES, 1, GL_RGBA32F);
     gl::set_texture_2D_data(es->volume.tf_tex, 0, px, GL_RGBA32F);
     es->volume.tf_hash = h;

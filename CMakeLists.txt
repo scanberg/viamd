@@ -186,7 +186,6 @@ set(CORE_FILES
     src/plot_periodic_core.cpp
     src/display_units.cpp
     src/plane.cpp
-    src/transfer_function.cpp
     src/window_menu.cpp
     src/density_cache.cpp
 )
@@ -312,13 +311,6 @@ list(FILTER COMP_CORE_FILES INCLUDE REGEX "_core\\.cpp$")
 list(FILTER COMP_FILES EXCLUDE REGEX "_core\\.cpp$")
 
 set(SHADER_FILES 
-    src/shaders/volume/dvr.frag
-    src/shaders/volume/isosurface.glsl
-    src/shaders/volume/isosurface.frag
-    src/shaders/volume/block_minmax.frag
-    src/shaders/volume/block_proxy.vert
-    src/shaders/volume/block_proxy.frag
-    src/shaders/volume/splat_color.comp
     src/shaders/raytrace/raytrace.frag
     src/shaders/raytrace/raytrace_filter.frag
     src/shaders/lens/lens_mean.frag

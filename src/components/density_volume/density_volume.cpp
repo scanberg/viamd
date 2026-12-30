@@ -1623,67 +1623,45 @@ struct DensityVolume : viamd::EventHandler {
             bool iso_written = false;
             if (show_density_volume) {
                 if (dvr.enabled) {
-                    volume::DvrRenderDesc vol_desc = {
-                        .render_target = {
+                    const md_gl_volume_desc_t vol_desc = {
+                        .target = {
+                            .width  = gbuf.width,
+                            .height = gbuf.height,
                             .depth  = gbuf.depth,
                             .color  = gbuf.overlay,
-                            .width  = (uint32_t)gbuf.width,
-                            .height = (uint32_t)gbuf.height,
                         },
-                        .texture = {
-                            .density_volume = volume_texture.id,
-                            .transfer_function = dvr.tf.id,
-                        },
-                        .matrix = {
-                            .model = model_mat,
-                            .view = world_to_view,
-                            .proj = view_to_clip,
-                            .inv_proj = clip_to_view,
-                        },
-                        .clip_volume = {
-                            .min = clip_volume.min,
-                            .max = clip_volume.max,
-                        },
-                        .tf = {
-                            .min_value = dvr.tf.min_val,
-                            .max_value = dvr.tf.max_val,
-                        },
+                        .camera            = frame.camera,
+                        .volume            = volume_texture.id,
+                        .model             = model_mat,
+                        .box               = { .min = clip_volume.min, .max = clip_volume.max },
+                        .transfer_function = dvr.tf.id,
+                        .range_beg         = dvr.tf.min_val,
+                        .range_end         = dvr.tf.max_val,
                     };
-                    volume::render_dvr(vol_desc);
+                    md_gl_volumes_draw(volume::context(), &vol_desc);
                 } else if (iso.enabled) {
-                    volume::IsoRenderDesc vol_desc = {
-                        .render_target = {
+                    md_gl_volume_isosurface_t surfaces[MD_GL_VOLUME_MAX_ISOSURFACES];
+                    const uint32_t surface_count = (uint32_t)MD_MIN((size_t)iso.count, MD_COUNTOF(surfaces));
+                    for (uint32_t i = 0; i < surface_count; ++i) surfaces[i] = { .value = iso.values[i], .color = iso.colors[i] };
+                    const md_gl_volume_isosurfaces_desc_t vol_desc = {
+                        .target = {
+                            .width  = gbuf.width,
+                            .height = gbuf.height,
                             .depth  = gbuf.depth,
                             .color  = panels.surfaces[0],
-                            .width  = (uint32_t)gbuf.width,
-                            .height = (uint32_t)gbuf.height,
-                            .clear_color = true,
+                            .clear  = true,
                         },
-                        .texture = {
-                            .density_volume = volume_texture.id,
-                        },
-                        .matrix = {
-                            .model = model_mat,
-                            .view = world_to_view,
-                            .proj = view_to_clip,
-                            .inv_proj = clip_to_view,
-                        },
-                        .clip_volume = {
-                            .min = clip_volume.min,
-                            .max = clip_volume.max,
-                        },
-                        .iso = {
-                            .count = iso.count,
-                            .values = iso.values,
-                            .colors = iso.colors,
-                        },
-                        .shading = {
-                            .roughness = 0.3f,
-                            .ior = 1.5f,
-                            .look = visuals_shading(*state, world_to_view),
-                        },
+                        .camera        = frame.camera,
+                        .volume        = volume_texture.id,
+                        .model         = model_mat,
+                        .box           = { .min = clip_volume.min, .max = clip_volume.max },
+                        .surfaces      = surfaces,
+                        .surface_count = surface_count,
+                        .roughness     = 0.3f,
+                        .ior           = 1.5f,
+                        .shading       = visuals_shading(*state, world_to_view),
                     };
-                    iso_written = volume::render_isosurfaces(vol_desc);
+                    iso_written = md_gl_volumes_draw_isosurfaces(volume::context(), &vol_desc);
                 }
             }
 

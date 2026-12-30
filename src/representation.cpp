@@ -2158,7 +2158,8 @@ static void write_transfer_function(viamd::serialization_state_t& s, viamd::Path
 }
 
 static void read_transfer_function(viamd::Entries& e, viamd::PathPrefix p, TransferFunction& tf) {
-    viamd::get_named(e, p("Colormap"), tf.colormap, color_scale_colormap_index);
+    int colormap = tf.colormap;
+    if (viamd::get_named(e, p("Colormap"), colormap, color_scale_colormap_index)) tf.colormap = (md_colormap_t)colormap;
     float range[2];
     if (viamd::get(e, p("Range"), range, 2)) {
         tf.range_beg = range[0];
@@ -3500,10 +3501,10 @@ static bool draw_representations_window_electronic_structure(ApplicationState* s
             // The transfer function's editor over the volume's values: its histogram over what is in view
             const bool colors_only = es.display == ElectronicStructureDisplay::Planes;
             float lo = 0.0f, hi = 0.0f;
-            const bool have_range = es.density_vol.tex_id && volume::value_range(es.density_vol.tex_id, &lo, &hi);
+            const bool have_range = es.density_vol.tex_id && md_gl_volumes_range(volume::context(), es.density_vol.tex_id, &lo, &hi);
             TransferFunctionHistogram hist = {};
             enum { HIST_BINS = 128 };
-            const float* counts = have_range ? volume::histogram(es.density_vol.tex_id, (float)es.volume.view.x_min, (float)es.volume.view.x_max, HIST_BINS) : nullptr;
+            const float* counts = have_range ? md_gl_volumes_histogram(volume::context(), es.density_vol.tex_id, (float)es.volume.view.x_min, (float)es.volume.view.x_max, HIST_BINS) : nullptr;
             if (counts) {
                 hist.counts = counts;
                 hist.bins = HIST_BINS;

@@ -34,6 +34,3 @@ struct TransferFunctionView {
 bool transfer_function_editor(const char* id, TransferFunction* tf, TransferFunctionView* view,
                               const TransferFunctionHistogram* hist, float data_min, float data_max,
                               bool colors_only = false, float width = 0.0f, float height = 150.0f);
-
-// n RGBA float texels from t = 0 to 1: the colour map's colours, and the alpha (transfer_function_bake_alpha)
-void transfer_function_bake_rgba(const TransferFunction& tf, float* rgba, int n);

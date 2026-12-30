@@ -9,18 +9,6 @@
 #include <math.h>
 #include <stdio.h>
 
-void transfer_function_bake_rgba(const TransferFunction& tf, float* rgba, int n) {
-    if (!rgba || n <= 0) return;
-    for (int i = 0; i < n; ++i) {
-        const float t = n > 1 ? (float)i / (float)(n - 1) : 0.0f;
-        const ImVec4 c = ImGui::ColorConvertU32ToFloat4(md_colormap_sample((md_colormap_t)tf.colormap, t));
-        rgba[4 * i + 0] = c.x;
-        rgba[4 * i + 1] = c.y;
-        rgba[4 * i + 2] = c.z;
-    }
-    transfer_function_bake_alpha(tf, rgba + 3, n, 4);
-}
-
 static inline ImU32 with_alpha(ImVec4 c, float a) {
     c.w = a;
     return ImGui::ColorConvertFloat4ToU32(c);
@@ -231,7 +219,7 @@ bool transfer_function_editor(const char* id, TransferFunction* tf, TransferFunc
     if (ImGui::BeginPopup("##colormaps")) {
         for (int i = 0; i < ImPlot::GetColormapCount(); ++i) {
             if (ImPlot::ColormapButton(ImPlot::GetColormapName(i), ImVec2(fminf(cmap_w, 240.0f), 0), i)) {
-                tf->colormap = i;
+                tf->colormap = (md_colormap_t)i;
                 changed = true;
                 ImGui::CloseCurrentPopup();
             }

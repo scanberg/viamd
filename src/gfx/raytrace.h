@@ -69,7 +69,7 @@ struct Mesh {
 };
 void scene_add_mesh(const Mesh& mesh);
 
-// A volume seen through a transfer function (volume::render_dvr): a medium that stops light by its opacity, and scatters it in all
+// A volume seen through a transfer function (md_gl_volumes_draw): a medium that stops light by its opacity, and scatters it in all
 // directions by its color. Its textures are read whenever something is traced, and here
 struct Volume {
     uint32_t values   = 0;                  // 3D

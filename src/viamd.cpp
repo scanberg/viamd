@@ -4302,8 +4302,6 @@ static void electronic_structure_color_volume_update(ApplicationState* state, Re
         rep->electronic_structure.density_vol.voxel_size.z * rep->electronic_structure.density_vol.dim[2] / dim[2]);
     gl::init_texture_3D(&rep->electronic_structure.color_vol.tex_id, dim[0], dim[1], dim[2], GL_RGBA8);
 
-    const md_float3_t& voxel_size     = rep->electronic_structure.color_vol.voxel_size;
-    const md_float4x4_t& world_to_model = rep->electronic_structure.color_vol.world_to_model;
     md_float4x4_t index_to_world = rep->electronic_structure.color_vol.texture_to_world
         * md_float4x4_scale(1.0f / dim[0], 1.0f / dim[1], 1.0f / dim[2])
         * md_float4x4_translate(0.5f, 0.5f, 0.5f); // Center of the corner voxel should be at the origin
@@ -4336,9 +4334,13 @@ static void electronic_structure_color_volume_update(ApplicationState* state, Re
         point_colors[i] = atom_colors[idx];
     }
 
-    volume::compute_point_color_volume(rep->electronic_structure.color_vol.tex_id, dim, voxel_size.elem, world_to_model.elem,
-                                       index_to_world.elem, point_xyzw, point_colors, num_points,
-                                       rep->electronic_structure.gaussian_splatting_power);
+    const md_gl_volume_points_t points = {
+        .xyzs   = point_xyzw,
+        .colors = point_colors,
+        .count  = num_points,
+        .power  = (float)rep->electronic_structure.gaussian_splatting_power,
+    };
+    md_gl_volumes_color_volume(volume::context(), rep->electronic_structure.color_vol.tex_id, dim, &index_to_world, &points);
 }
 
 // The values of a volume texture, read back. A volume the md_gpu path is still filling is waited
@@ -4978,7 +4980,7 @@ static void es_volume_map_update(ElectronicStructureRepresentation& es) {
     }
     // a field of a colour map of its own (surface_field.h) on it, rather than the default of its value kind
     const SurfaceFieldKind fk = electronic_structure_source_field_kind(es.shown.source);
-    if (fk != SurfaceFieldKind::Count) tf.colormap = surface_field_kind_info(fk).colormap;
+    if (fk != SurfaceFieldKind::Count) tf.colormap = (md_colormap_t)surface_field_kind_info(fk).colormap;
     es.volume.view.fit = 1;
     es.volume.map_init = true;
     es.volume.map_kind = (int)kind;
