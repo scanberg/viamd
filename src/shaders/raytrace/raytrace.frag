@@ -12,14 +12,14 @@
 //
 // What light passes through (TRANSLUCENT, VOLUMES):
 //   - the faces of a translucent surface stop a path with a probability of their opacity. What it encloses stops it too, by its
-//     optical density: a path that came in from outside at the face where it did, as the surface is drawn (isosurface.glsl,
+//     optical density: a path that came in from outside at the face where it did, as the surface is drawn (surface_shade.glsl,
 //     medium_radiance), one that began inside where it is, from where it goes on in any direction;
 //   - a volume seen through a transfer function stops it by its opacity, and lets it go on in any direction;
 //   - a ray to the light is not stopped but dimmed, by all of it.
 //
 // LAYERS: the light of the translucent themselves, of those in front of the surface in the G-buffer. A ray of the camera finds all
 // of them, and one is drawn by how much of the pixel it makes. What is kept is its radiance as traced, and beside it that of the
-// same with nothing in the way of the light, which is how it is drawn (isosurface.glsl, dvr.frag): the image of them is scaled by
+// same with nothing in the way of the light, which is how it is drawn (surface_shade.glsl, dvr.frag): the image of them is scaled by
 // the one over the other. So it stays as it was where nothing is in the way, and all of its detail is its own.
 
 // COPIES: solids that are drawn in many places are in the hierarchy once, where they were given, and what is above has a door for each
@@ -86,7 +86,7 @@ uniform int   u_key_everywhere;         // 0: those too only where there are pat
 #if LAYERS
 uniform float u_roughness;
 uniform float u_F0;
-uniform float u_basic;                  // As isosurface.glsl
+uniform float u_basic;                  // As surface_shade.glsl of mdlib
 uniform float u_basic_ambient;
 uniform float u_basic_specular;
 uniform float u_basic_light;
@@ -834,7 +834,7 @@ void main() {
 
 vec3 environment_irradiance(vec3 N) { return mix(u_ground, u_sky, 0.5 + 0.5 * dot(N, u_up)); }
 
-// Of a lobe about R, as isosurface.glsl
+// Of a lobe about R, as surface_shade.glsl
 vec3 environment_radiance(vec3 R, float roughness) {
     float w = 0.1 + roughness;
     return mix(u_ground, u_sky, smoothstep(-w, w, dot(R, u_up)));
@@ -852,7 +852,7 @@ float specular_albedo(float NdotV) {
     return u_F0 * ab.x + ab.y;
 }
 
-// The highlight of the key light and what of it the surface does not reflect so (Fresnel), as isosurface.glsl
+// The highlight of the key light and what of it the surface does not reflect so (Fresnel), as surface_shade.glsl
 void key_light(vec3 N, vec3 V, vec3 L, out float specular, out float rest) {
     vec3  H = normalize(L + V);
     float NdotH = clamp(dot(N, H), 0.0, 1.0), NdotV = clamp(dot(N, V), 0.0, 1.0), NdotL = clamp(dot(N, L), 0.0, 1.0);

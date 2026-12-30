@@ -543,7 +543,7 @@ void iso_meshes_free(IsoMeshes* m, ApplicationState* state) {
     release_extraction_state(m, state);
     build_orphan((IsoBuild*)m->set_build);
     drop_gpu_xyz(m, state);
-    isomesh::mesh_free(&m->mesh);
+    md_gl_surface_mesh_free(&m->mesh);
     free(m->xyz);
     free(m->tri_index);
     const uint64_t version = m->mesh.version;
@@ -675,7 +675,7 @@ static int job_poll(IsoMeshes* m, ApplicationState* state) {
     m->job_slots = 0;
     if (!done) return 0;
     drop_gpu_xyz(m, state);
-    const bool ok = isomesh::mesh_upload(&m->mesh, gm.host_position, gm.host_normal, 4, gm.vertex_count, gm.host_index, gm.index_count);
+    const bool ok = md_gl_surface_mesh_set(&m->mesh, gm.host_position, gm.host_normal, 4, gm.vertex_count, gm.host_index, gm.index_count);
     if (ok) {
         set_ranges(m, n, gm.index_offset, gm.index_count_of);
         keep_xyz(m, gm.host_position, 4, gm.vertex_count);
@@ -786,7 +786,7 @@ static bool extract_cpu(IsoMeshes* m, const IsoMeshSlot* slots, uint32_t n, doub
             v0 += mk.vertex_count;
             i0 += mk.index_count;
         }
-        ok = pos && nrm && idx && isomesh::mesh_upload(&m->mesh, pos, nrm, 3, (uint32_t)nv, idx, (uint32_t)ni);
+        ok = pos && nrm && idx && md_gl_surface_mesh_set(&m->mesh, pos, nrm, 3, (uint32_t)nv, idx, (uint32_t)ni);
         if (ok) {
             set_ranges(m, n, offset, count);
             keep_xyz(m, pos, 3, (uint32_t)nv);
@@ -914,7 +914,7 @@ static bool extract_now(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot
     const md_tick_t t0 = md_tick_now();
     bool ok = false;
     if (n == 0) {
-        ok = isomesh::mesh_upload(&m->mesh, nullptr, nullptr, 3, 0, nullptr, 0);
+        ok = md_gl_surface_mesh_set(&m->mesh, nullptr, nullptr, 3, 0, nullptr, 0);
         set_ranges(m, 0, nullptr, nullptr);
         keep_xyz(m, nullptr, 3, 0);
         keep_index(m, nullptr, 0);
@@ -976,7 +976,9 @@ static double moving_coarser(const EsIsoMesh& em, const ApplicationState* state)
     if (state->render.atoms_moving < MOVING_FRAMES) return 1.0;
     if (em.coarser > 1.0) return em.coarser;    // by the mesh of those at rest
     const auto& m = state->view.param.matrix.curr;
-    const double flat = isomesh::coarser_moving(em.meshes.mesh, iso_meshes_model_matrix(), m.view, m.proj, state->gbuffer.height);
+    const md_float4x4_t  model  = iso_meshes_model_matrix();
+    const md_gl_camera_t camera = {.view = &m.view.elem[0][0], .proj = &m.proj.elem[0][0]};
+    const double flat = md_gl_surface_mesh_coarser(&em.meshes.mesh, &model.elem[0][0], &camera, state->gbuffer.height);
     return MD_CLAMP(MD_MIN(sqrt((double)em.meshes.mesh.vertex_count / (double)VERTICES), flat), 1.0, COARSER_MAX);
 }
 
@@ -1204,7 +1206,7 @@ static void field_build_begin(EsIsoMesh& em, ApplicationState* state, uint64_t f
     }
 }
 
-size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, ApplicationState* state, Representation* rep, const IsoDesc& iso) {
+size_t electronic_structure_mesh_surfaces(md_gl_surface_t* out, size_t cap, ApplicationState* state, Representation* rep, const IsoDesc& iso) {
     MD_ASSERT(state);
     MD_ASSERT(rep);
     ElectronicStructureRepresentation& es = rep->electronic_structure;
@@ -1342,7 +1344,7 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
             points.gpu_stride = sizeof(float) * 4;
             points.count      = em.meshes.xyz_count;
             if (!surface_field_points_begin(&em.field_points, points, desc)) {
-                isomesh::mesh_upload_values(&em.meshes.mesh, nullptr, nullptr, 0);
+                md_gl_surface_mesh_set_values(&em.meshes.mesh, nullptr, nullptr, 0);
             }
             md_temp_end(temp);
         }
@@ -1352,14 +1354,14 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
             // and its gradient along the surface, which the isolines take their width from
             md_temp_scope_t temp = md_temp_begin();
             float* gradients = (float*)md_temp_alloc(temp, sizeof(float) * 3 * MD_MAX(nv, (size_t)1));
-            isomesh::mesh_field_gradient(gradients, em.meshes.xyz, values, (uint32_t)nv, em.meshes.tri_index, em.meshes.tri_index_count);
-            if (isomesh::mesh_upload_values(&em.meshes.mesh, values, gradients, (uint32_t)nv)) {
+            md_gl_surface_field_gradient(gradients, em.meshes.xyz, values, (uint32_t)nv, em.meshes.tri_index, em.meshes.tri_index_count);
+            if (md_gl_surface_mesh_set_values(&em.meshes.mesh, values, gradients, (uint32_t)nv)) {
                 em.span = surface_field_span_of(values, nv);
                 color_scale_update_range(&es.field_map, em.span);
                 MD_LOG_DEBUG("Isosurface meshes: %s at %zu vertices in %.1f ms (%s, over frames)", surface_field_kind_info(es.field_kind).label, nv,
                              em.field_points.seconds * 1.0e3, em.field_points.on_gpu ? "GPU" : "CPU");
             } else {
-                isomesh::mesh_upload_values(&em.meshes.mesh, nullptr, nullptr, 0);
+                md_gl_surface_mesh_set_values(&em.meshes.mesh, nullptr, nullptr, 0);
             }
             md_temp_end(temp);
         }
@@ -1373,7 +1375,7 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
         const int k = entry_slot[i];
         for (int s = 0; s < 2; ++s) {
             if (!(entry_sheets[i] & (1u << s)) || em.meshes.index_count[k][s] == 0 || n >= cap) continue;
-            isomesh::Surface& surf = out[n++];
+            md_gl_surface_t& surf = out[n++];
             surf = {};
             surf.mesh = &em.meshes.mesh;
             surf.index_offset = em.meshes.index_offset[k][s];
@@ -1381,7 +1383,7 @@ size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, App
             surf.model = model;
             surf.color = iso.colors[i];
             surf.optical_density = iso.optical_densities[i];
-            if (vertex_field) surf.coloring = isomesh::Coloring_VertexField;
+            if (vertex_field) surf.coloring = MD_GL_SURFACE_VERTEX_FIELD;
         }
     }
     return n;
@@ -1397,7 +1399,7 @@ void electronic_structure_meshes_update(ApplicationState* state, Representation*
     if (es.display != ElectronicStructureDisplay::Isosurface) return;
     IsoDesc iso;
     electronic_structure_iso_desc_init(&iso, es);
-    isomesh::Surface surfaces[16];      // 8 values, 2 sheets each
+    md_gl_surface_t surfaces[16];      // 8 values, 2 sheets each
     electronic_structure_mesh_surfaces(surfaces, MD_COUNTOF(surfaces), state, rep, iso);
 }
 

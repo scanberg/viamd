@@ -4,7 +4,7 @@
 #include <core/md_str.h>
 
 #include <md_gl_post.h>
-#include <gfx/isolines.h>
+#include <md_gl_surface.h>
 
 struct ViewParam;
 struct md_gl_gbuffer_t;
@@ -113,9 +113,9 @@ struct IsoRenderDesc {
         float range_end = 1.0f;
     } field;
 
-    // Lines where the field takes given values, when iso.use_field (gfx/isolines.h). Their width in pixels comes
-    // from the gradient of the field volume and ray differentials: see isosurface.glsl.
-    IsolineDesc isolines = {};
+    // Lines where the field takes given values, when iso.use_field (md_gl_isolines_t). Their width in pixels comes
+    // from the gradient of the field volume and ray differentials (md_gl_surface_glsl).
+    md_gl_isolines_t isolines = {};
 
     // The model of the G-buffer's surfaces, under the same lights (md_gl_shading_t), of which there is to be a key light.
     // Physically based: a simplified Cook-Torrance model of the colours as albedo, with the roughness in [0,1]

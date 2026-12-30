@@ -2139,7 +2139,7 @@ static void write_isolines(viamd::serialization_state_t& s, viamd::PathPrefix p,
 }
 
 static void read_isolines(viamd::Entries& e, viamd::PathPrefix p, ColorScaleIsolines& lines) {
-    viamd::get_list(e, p("Isolines"), lines.values, lines.count, ISOLINES_MAX);
+    viamd::get_list(e, p("Isolines"), lines.values, lines.count, MD_GL_ISOLINES_MAX);
     viamd::get(e, p("IsolinesShown"), lines.show);
     viamd::get(e, p("IsolineWidth"), lines.width);
 }
@@ -2392,7 +2392,7 @@ static void read_electronic_structure(viamd::Entries& e, viamd::PathPrefix p, El
     // Of older workspaces: the isolines' count before their values were a list
     if (const md_str_t* v = viamd::get_value(e, MD_STR_LIT("ElectronicStructureFieldIsolineCount"))) {
         int n;
-        if (viamd::extract_int(n, *v)) es.field_isolines.count = MD_CLAMP(n, 0, ISOLINES_MAX);
+        if (viamd::extract_int(n, *v)) es.field_isolines.count = MD_CLAMP(n, 0, MD_GL_ISOLINES_MAX);
     }
 
     viamd::get_enum(e, p("Display"), es.display, viamd::enum_names(es_display_names));

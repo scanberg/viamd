@@ -1,7 +1,7 @@
 #pragma once
 
 // Isosurface meshes of the electronic structure, extracted from the fields themselves (md_gto_iso) rather than
-// from a volume (isomesh_utils.h for the drawing).
+// from a volume (md_gl_surface.h for the drawing).
 //
 // A set of meshes is up to ISO_MESHES_MAX_SLOTS slots, each a field at an isovalue (one or both sheets), all in
 // one GL mesh. On the GPU (md_gto_iso_gpu) the slots are extracted together - the corner values are shared,
@@ -20,7 +20,7 @@
 // Positions are in bohr, at the atoms of the current frame: the meshes go to world space by a scale of
 // BOHR_TO_ANGSTROM (iso_meshes_model_matrix).
 
-#include <gfx/isomesh_utils.h>
+#include <md_gl_surface.h>
 #include <color_scale.h>
 #include <core/md_vec.h>
 #include <core/md_str.h>
@@ -64,7 +64,7 @@ struct IsoFieldGeometry {
 
 
 struct IsoMeshes {
-    isomesh::Mesh mesh = {};
+    md_gl_surface_mesh_t mesh = {};
     uint32_t num_slots = 0;
     uint32_t index_offset[ISO_MESHES_MAX_SLOTS][2] = {};   // [slot][0] the positive sheet, [1] the negative
     uint32_t index_count [ISO_MESHES_MAX_SLOTS][2] = {};
@@ -79,7 +79,7 @@ struct IsoMeshes {
     float*   xyz = nullptr;
     uint32_t xyz_count = 0;
     uint32_t* tri_index = nullptr;  // the triangles on the host too, three per triangle, for the field's gradient
-    uint32_t tri_index_count = 0;   // along the surface (isomesh::mesh_field_gradient)
+    uint32_t tri_index_count = 0;   // along the surface (md_gl_surface_field_gradient)
     md_gpu_addr_t gpu_xyz = 0;
 
     // The GPU extraction under way (a step job of an md_gto_iso_gpu_job_t: task_system.h, listed in the overlay while
@@ -162,9 +162,9 @@ md_gto_iso_field_t* iso_field_create_products(const IsoFieldGeometry& g, const d
 //
 // Coloured by a field (SurfaceColoring::Field), the field is evaluated at the vertices of the meshes
 // (surface_field_evaluate_points: on the GPU where it can be) and the surfaces come with
-// Coloring_VertexField; the caller sets the colour map and the range. The colour scale's range follows
+// MD_GL_SURFACE_VERTEX_FIELD; the caller sets the colour map and the range. The colour scale's range follows
 // the values on the vertices when it is automatic.
-size_t electronic_structure_mesh_surfaces(isomesh::Surface* out, size_t cap, ApplicationState* state, Representation* rep, const IsoDesc& iso);
+size_t electronic_structure_mesh_surfaces(md_gl_surface_t* out, size_t cap, ApplicationState* state, Representation* rep, const IsoDesc& iso);
 
 // Brings a representation's meshes up to date, once a frame whether or not the view is drawn: lazy rendering draws
 // the scene only when its key changes, and what electronic_structure_mesh_surfaces takes over frames (the field from

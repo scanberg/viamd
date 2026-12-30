@@ -5,7 +5,7 @@
 
 #include <core/md_str.h>
 #include <core/md_unit.h>
-#include <gfx/isolines.h>
+#include <md_gl_surface.h>
 
 // COLOUR SCALES
 //
@@ -89,7 +89,7 @@ static inline float color_scale_param(const ColorScale& scale, float value) {
     return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
 }
 
-// ISOLINES of a scale: the values at which the surfaces it colours by a field draw lines (gfx/isolines.h). Kept
+// ISOLINES of a scale: the values at which the surfaces it colours by a field draw lines (md_gl_isolines_t). Kept
 // beside a scale by those who colour surfaces, not in it: the atoms a scale colours have no lines.
 //
 // The persistent lines are in the values' own unit and absolute - a threshold is a property of the field, not of
@@ -98,7 +98,7 @@ static inline float color_scale_param(const ColorScale& scale, float value) {
 struct ColorScaleIsolines {
     bool  show  = true;                     // the persistent lines
     int   count = 0;
-    float values[ISOLINES_MAX] = {};
+    float values[MD_GL_ISOLINES_MAX] = {};
     float width = 1.5f;                     // of a line, in points
 
     // Per frame, from the legend
@@ -111,9 +111,9 @@ struct ColorScaleIsolines {
 int  color_scale_isolines_add(ColorScaleIsolines* lines, float value);
 void color_scale_isolines_remove(ColorScaleIsolines* lines, int idx);
 
-// What a renderer takes (gfx/isolines.h): the lines, when shown, and the transient one, at a width in pixels of
+// What a renderer takes (md_gl_isolines_t): the lines, when shown, and the transient one, at a width in pixels of
 // the render target, 'px_per_point' of them to a point
-IsolineDesc color_scale_isoline_desc(const ColorScaleIsolines& lines, float px_per_point);
+md_gl_isolines_t color_scale_isoline_desc(const ColorScaleIsolines& lines, float px_per_point);
 
 // The controls of the lines, as rows of a property grid: shown and their width, and their values in the display
 // unit. Returns true when a line changed.

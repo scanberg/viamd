@@ -11,7 +11,7 @@
 #include <color_utils.h>
 
 #include <gfx/volumerender_utils.h>
-#include <gfx/isomesh_utils.h>
+#include <md_gl_surface.h>
 #include <iso_meshes.h>
 #include <gfx/gl_utils.h>
 #include <view_panels.h>
@@ -494,7 +494,7 @@ struct PanelMeshes {
     std::vector<md_float3_t> xyz;
     int       slot[MAX] = {};       // the panel's slot in 'meshes', -1 for none
     IsoMeshes meshes = {};
-    isomesh::Target target[MAX] = {};
+    md_gl_surfaces_history_t history[MAX] = {};
     bool      converged = true;     // every panel's image is final: the panels need not be redrawn
 };
 
@@ -502,7 +502,7 @@ static void panel_meshes_free(PanelMeshes* pm, ApplicationState* state) {
     iso_meshes_free(&pm->meshes, state);
     for (int i = 0; i < PanelMeshes::MAX; ++i) {
         iso_field_release(pm->field[i]);
-        isomesh::target_free(&pm->target[i]);
+        md_gl_surfaces_history_free(&pm->history[i]);
     }
     *pm = {};
 }
@@ -570,13 +570,13 @@ static void panel_meshes_update(PanelMeshes* pm, ApplicationState* state, double
 }
 
 // Panel i's surfaces: the positive sheet in colors[0], the negative one in colors[1]
-static size_t panel_meshes_surfaces(isomesh::Surface out[2], const PanelMeshes& pm, int i, const md_float4_t colors[2]) {
+static size_t panel_meshes_surfaces(md_gl_surface_t out[2], const PanelMeshes& pm, int i, const md_float4_t colors[2]) {
     const int k = pm.slot[i];
     if (k < 0 || !pm.meshes.ok) return 0;
     size_t n = 0;
     for (int s = 0; s < 2; ++s) {
         if (pm.meshes.index_count[k][s] == 0) continue;
-        isomesh::Surface& surf = out[n++];
+        md_gl_surface_t& surf = out[n++];
         surf = {};
         surf.mesh = &pm.meshes.mesh;
         surf.index_offset = pm.meshes.index_offset[k][s];
@@ -1568,7 +1568,7 @@ struct QuantumChemistry : viamd::EventHandler {
     // (they take room).
     //
     // The surfaces are meshes (md_gto_iso, iso_meshes.h): extracted from the fields themselves, sharp however close
-    // the camera comes, and drawn with the stochastic transparency of isomesh_utils.h.
+    // the camera comes, and drawn with the stochastic transparency of md_gl_surface.h.
     //
     // Nothing here waits. A state's two density fields are made from its NTO pairs on a worker (CtFieldJob), their
     // meshes extracted on the GPU as a job over frames. Fields and meshes are kept per state in a cache of a set
@@ -1619,7 +1619,7 @@ struct QuantumChemistry : viamd::EventHandler {
         } pin;
 
         ViewPanels panels = {};
-        isomesh::Target mesh_target[2] = {};
+        md_gl_surfaces_history_t mesh_history[2] = {};
         bool     converged = true;      // both images final: no redraw until something changes
         uint64_t render_hash = 0;
         PickingSurface picking_surface = {};
@@ -1691,7 +1691,7 @@ struct QuantumChemistry : viamd::EventHandler {
         ctv_cache_clear();
         md_array_free(ctv.cache, md_get_heap_allocator());
         for (int i = 0; i < 2; ++i) {
-            isomesh::target_free(&ctv.mesh_target[i]);
+            md_gl_surfaces_history_free(&ctv.mesh_history[i]);
         }
         view_panels_free(&ctv.panels);
         md_gl_buffer_free(&ctv.gl_color);
@@ -8249,32 +8249,28 @@ struct QuantumChemistry : viamd::EventHandler {
                     // The sheet of each sign in the colour of the isovalue of that sign
                     const bool pos_first = orb.iso.values[0] >= 0.0f;
                     const md_float4_t colors[2] = {orb.iso.colors[pos_first ? 0 : 1], orb.iso.colors[pos_first ? 1 : 0]};
-                    isomesh::Surface surfaces[2];
+                    md_gl_surface_t surfaces[2];
                     const size_t num_surfaces = panel_meshes_surfaces(surfaces, orb.mesh, i, colors);
-                    const isomesh::RenderDesc mesh_desc = {
-                        .render_target = {
-                            .depth  = gbuf.depth,
-                            .color  = orb.panels.surfaces[i],
-                            .width  = (uint32_t)width,
-                            .height = (uint32_t)height,
-                            .clear_color = true,
+                    const md_gl_surfaces_desc_t mesh_desc = {
+                        .target = {
+                            .width    = width,
+                            .height   = height,
+                            .depth    = gbuf.depth,
+                            .radiance = orb.panels.surfaces[i],
+                            .clear    = true,
                         },
-                        .matrix = {
-                            .view = view_mat,
-                            .proj = proj_mat,
-                            .proj_no_jitter = proj_mat,
+                        .camera = {
+                            .view = &view_mat.elem[0][0],
+                            .proj = &proj_mat.elem[0][0],
                         },
                         .surfaces = surfaces,
-                        .num_surfaces = num_surfaces,
-                        .shading = {
-                            .roughness = 0.3f,
-                            .ior = 1.5f,
-                            .look = settings.shading,
-                        },
-                        .scene_hash = render_hash,
+                        .surface_count = num_surfaces,
+                        .roughness = 0.3f,
+                        .shading = settings.shading,
+                        .scene_key = render_hash,
                     };
                     bool panel_converged = true;
-                    const bool iso_written = isomesh::render(&orb.mesh.target[i], mesh_desc, &panel_converged);
+                    const bool iso_written = md_gl_surfaces_draw(state.gl.surfaces, &orb.mesh.history[i], &mesh_desc, &panel_converged);
                     converged &= panel_converged;
                     view_panels_finish(&orb.panels, state, i, iso_written, settings, view_mat, proj_mat);
                 }
@@ -9418,32 +9414,28 @@ struct QuantumChemistry : viamd::EventHandler {
                     for (int i : nto_target_idx) {
                         const md_float4_t color = nto.link_attachment_detachment_density ? nto.col_den : i == NTO_Attachment ? nto.col_att : nto.col_det;
                         const md_float4_t sheet_colors[2] = {color, color};
-                        isomesh::Surface surfaces[2];
+                        md_gl_surface_t surfaces[2];
                         const size_t num_surfaces = panel_meshes_surfaces(surfaces, nto.mesh, i, sheet_colors);
-                        const isomesh::RenderDesc mesh_desc = {
-                            .render_target = {
-                                .depth  = gbuf.depth,
-                                .color  = nto.panels.surfaces[i],
-                                .width  = (uint32_t)width,
-                                .height = (uint32_t)height,
-                                .clear_color = true,
+                        const md_gl_surfaces_desc_t mesh_desc = {
+                            .target = {
+                                .width    = width,
+                                .height   = height,
+                                .depth    = gbuf.depth,
+                                .radiance = nto.panels.surfaces[i],
+                                .clear    = true,
                             },
-                            .matrix = {
-                                .view = view_mat,
-                                .proj = proj_mat,
-                                .proj_no_jitter = proj_mat,
+                            .camera = {
+                                .view = &view_mat.elem[0][0],
+                                .proj = &proj_mat.elem[0][0],
                             },
                             .surfaces = surfaces,
-                            .num_surfaces = num_surfaces,
-                            .shading = {
-                                .roughness = 0.3f,
-                                .ior = 1.5f,
-                                .look = settings.shading,
-                            },
-                            .scene_hash = render_hash,
+                            .surface_count = num_surfaces,
+                            .roughness = 0.3f,
+                            .shading = settings.shading,
+                            .scene_key = render_hash,
                         };
                         bool panel_converged = true;
-                        const bool iso_written = isomesh::render(&nto.mesh.target[i], mesh_desc, &panel_converged);
+                        const bool iso_written = md_gl_surfaces_draw(state.gl.surfaces, &nto.mesh.history[i], &mesh_desc, &panel_converged);
                         converged &= panel_converged;
                         view_panels_finish(&nto.panels, state, i, iso_written, settings, view_mat, proj_mat);
                     }
@@ -11480,11 +11472,11 @@ struct QuantumChemistry : viamd::EventHandler {
                 if (shown) {
                     // view i shows slot i: a density's positive sheet in the side's colour, an orbital's two
                     const IsoMeshes& m = *shown->meshes;
-                    isomesh::Surface surfaces[2];
+                    md_gl_surface_t surfaces[2];
                     size_t num_surfaces = 0;
                     for (int sheet = 0; sheet < 2; ++sheet) {
                         if (m.index_count[i][sheet] == 0) continue;
-                        isomesh::Surface& surf = surfaces[num_surfaces++];
+                        md_gl_surface_t& surf = surfaces[num_surfaces++];
                         surf = {};
                         surf.mesh = &m.mesh;
                         surf.index_offset = m.index_offset[i][sheet];
@@ -11492,30 +11484,26 @@ struct QuantumChemistry : viamd::EventHandler {
                         surf.model = iso_meshes_model_matrix();
                         surf.color = orbital ? orb_colors[sheet] : colors[i];
                     }
-                    const isomesh::RenderDesc desc = {
-                        .render_target = {
-                            .depth  = gbuf.depth,
-                            .color  = ctv.panels.surfaces[i],
-                            .width  = (uint32_t)width,
-                            .height = (uint32_t)height,
-                            .clear_color = true,
+                    const md_gl_surfaces_desc_t desc = {
+                        .target = {
+                            .width    = width,
+                            .height   = height,
+                            .depth    = gbuf.depth,
+                            .radiance = ctv.panels.surfaces[i],
+                            .clear    = true,
                         },
-                        .matrix = {
-                            .view = view_mat,
-                            .proj = proj_mat,
-                            .proj_no_jitter = proj_mat,
+                        .camera = {
+                            .view = &view_mat.elem[0][0],
+                            .proj = &proj_mat.elem[0][0],
                         },
                         .surfaces = surfaces,
-                        .num_surfaces = num_surfaces,
-                        .shading = {
-                            .roughness = 0.3f,
-                            .ior = 1.5f,
-                            .look = settings.shading,
-                        },
-                        .scene_hash = render_hash,
+                        .surface_count = num_surfaces,
+                        .roughness = 0.3f,
+                        .shading = settings.shading,
+                        .scene_key = render_hash,
                     };
                     bool view_converged = true;
-                    iso_written = isomesh::render(&ctv.mesh_target[i], desc, &view_converged);
+                    iso_written = md_gl_surfaces_draw(state.gl.surfaces, &ctv.mesh_history[i], &desc, &view_converged);
                     converged &= view_converged;
                 }
                 view_panels_finish(&ctv.panels, state, i, iso_written, settings, view_mat, proj_mat);

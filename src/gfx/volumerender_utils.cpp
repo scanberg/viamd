@@ -6,6 +6,7 @@
 #include <color_utils.h>
 
 #include <md_gl_gbuffer.h>
+#include <md_gl_surface.h>
 
 #include <core/md_common.h>
 #include <core/md_allocator.h>
@@ -108,7 +109,7 @@ static_assert(sizeof(DvrUniformData) == 64 + 3 * 16 + 8 * 16 + 16 + 2 * 16 + 2 *
 static constexpr int   ISO_MAX_COUNT = 8;
 // Optical densities are given per 1/150 world unit: the extinction per world unit inside a surface is
 // tau * ISO_OPTICAL_SCALE. Kept from the previous raycaster so existing settings look the same.
-static constexpr float ISO_OPTICAL_SCALE = 150.0f;
+static constexpr float ISO_OPTICAL_SCALE = MD_GL_SURFACE_EXTINCTION;
 
 enum IsoVariant {
     IsoVariant_Uniform,
@@ -282,10 +283,11 @@ static void iso_program_compile(int index, GLuint v_shader) {
     md_temp_scope_t temp = md_temp_begin();
     md_allocator_i* alloc = md_temp_allocator(temp);
     const char*    variant = iso_variant_defines[index % IsoVariant_Count];
-    const md_str_t output  = opaque ? md_gl_gbuffer_glsl() : MD_STR_LIT("");
-    const md_str_t shared  = {(const char*)isosurface_glsl, isosurface_glsl_size - 1};      // without its terminating zero
-    const md_str_t defines = md_alloc_printf(alloc, "%s\n%s\n" MD_STR_FMT "\n" MD_STR_FMT, variant, opaque ? "#define OPAQUE" : "", MD_STR_ARG(output),
-                                             MD_STR_ARG(shared));
+    const md_str_t output   = opaque ? md_gl_gbuffer_glsl() : MD_STR_LIT("");
+    const md_str_t uniforms = {(const char*)isosurface_glsl, isosurface_glsl_size - 1};      // without its terminating zero
+    const md_str_t shading  = md_gl_surface_glsl();
+    const md_str_t defines = md_alloc_printf(alloc, "%s\n%s\n" MD_STR_FMT "\n" MD_STR_FMT "\n" MD_STR_FMT, variant, opaque ? "#define OPAQUE" : "",
+                                             MD_STR_ARG(output), MD_STR_ARG(uniforms), MD_STR_ARG(shading));
     if (!iso_program_setup(&iso.prog[index], v_shader, source, defines)) {
         MD_LOG_ERROR("Isosurface shader compilation failed (\"%s\"%s), keeping the previous program", variant, opaque ? ", opaque" : "");
     }
@@ -836,8 +838,8 @@ static bool isosurfaces(const IsoRenderDesc& desc, const ViewParam* view, const 
         glUniform1i (p.loc_iso_count,  count);
         if (p.loc_isoline_count != -1) {
             // Only the field variant has them; the field's gradient is taken over the normals' offsets, h apart
-            const bool lines = use_field && isolines_active(desc.isolines);
-            const GLint line_count = lines ? (GLint)MD_MIN(desc.isolines.count, (uint32_t)ISOLINES_MAX) : 0;
+            const bool lines = use_field && md_gl_isolines_active(&desc.isolines);
+            const GLint line_count = lines ? (GLint)MD_MIN(desc.isolines.count, (uint32_t)MD_GL_ISOLINES_MAX) : 0;
             glUniform1i(p.loc_isoline_count, line_count);
             if (line_count > 0) glUniform1fv(p.loc_isoline_values, line_count, desc.isolines.values);
             glUniform1i(p.loc_isoline_hover, lines && desc.isolines.hover ? 1 : 0);

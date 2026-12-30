@@ -527,7 +527,7 @@ uint64_t vdw_surface_hash(const VdwSurfaceRepresentation& v) {
     const ColorScaleIsolines& l = v.isolines;
     h = md_hash64(&l.show, sizeof(l.show), h);
     h = md_hash64(&l.count, sizeof(l.count), h);
-    h = md_hash64(l.values, sizeof(l.values[0]) * (size_t)MD_CLAMP(l.count, 0, ISOLINES_MAX), h);
+    h = md_hash64(l.values, sizeof(l.values[0]) * (size_t)MD_CLAMP(l.count, 0, MD_GL_ISOLINES_MAX), h);
     h = md_hash64(&l.width, sizeof(l.width), h);
     h = md_hash64(&l.hover, sizeof(l.hover), h);
     if (l.hover) h = md_hash64(&l.hover_value, sizeof(l.hover_value), h);
@@ -641,11 +641,11 @@ static void bind_buffer(GLuint prog, int unit, const char* name, GLenum target, 
     glUniform1i(glGetUniformLocation(prog, name), unit);
 }
 
-void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, const md_gl_gbuffer_t& gbuffer, uint32_t atom_base, const IsolineDesc& isolines) {
+void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, const md_gl_gbuffer_t& gbuffer, uint32_t atom_base, const md_gl_isolines_t& isolines) {
     VdwSurfaceData* d = v.data;
     if (!d || d->num_spheres == 0 || !d->tex[BUF_SPHERE] || !ensure_programs()) return;
     const bool by_points = v.quantity != MD_ATTRIBUTE_INVALID && d->num_points > 0 && d->tex[BUF_POINT] && ensure_targets(gbuffer);
-    const bool lines = by_points && isolines_active(isolines);
+    const bool lines = by_points && md_gl_isolines_active(&isolines);
 
     const md_float4x4_t& P = view.matrix.curr.proj;
     const bool ortho = P.elem[2][3] == 0.0f;
@@ -696,7 +696,7 @@ void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, 
         glUniform3i(glGetUniformLocation(prog, "u_grid_dim"), d->grid_dim[0], d->grid_dim[1], d->grid_dim[2]);
         if (lines) {
             glUniform1i(glGetUniformLocation(prog, "u_isoline_count"), (GLint)isolines.count);
-            glUniform1fv(glGetUniformLocation(prog, "u_isoline_values"), ISOLINES_MAX, isolines.values);
+            glUniform1fv(glGetUniformLocation(prog, "u_isoline_values"), MD_GL_ISOLINES_MAX, isolines.values);
             glUniform1i(glGetUniformLocation(prog, "u_isoline_hover"), isolines.hover ? 1 : 0);
             glUniform1f(glGetUniformLocation(prog, "u_isoline_hover_value"), isolines.hover_value);
             glUniform1f(glGetUniformLocation(prog, "u_isoline_width"), isolines.width);

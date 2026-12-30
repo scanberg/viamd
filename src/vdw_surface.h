@@ -5,7 +5,7 @@
 
 #include <system/md_attributes.h>
 #include <color_scale.h>
-#include <gfx/isolines.h>
+#include <md_gl_surface.h>
 #include <md_gl.h>
 
 struct md_system_t;
@@ -40,7 +40,7 @@ struct VdwSurfaceData;
 // pattern would be that of the areas. Nor is what is of the discretization (MD_ATTRIBUTE_FLAG_SAMPLING: a quadrature
 // weight, a switching, an exponent from the area), whose pattern would be that of the tessellation.
 //
-// ISOLINES: of the colour's quantity, where it takes given values (gfx/isolines.h), painted per pixel from its exact
+// ISOLINES: of the colour's quantity, where it takes given values (md_gl_isolines_t), painted per pixel from its exact
 // gradient along the surface. Only while there are lines to show does the shader compute the gradient (a variant
 // of its own): a few more sums beside the value, from the same Gaussians.
 //
@@ -96,4 +96,4 @@ void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn,
 // passes: the spheres, each pixel they win marked with the sphere; then the colour of the
 // marked pixels, once each, as the spheres' pass writes its depth and so runs for every sphere along a pixel's ray.
 // The G-buffer is bound after.
-void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, const md_gl_gbuffer_t& gbuffer, uint32_t atom_base, const IsolineDesc& isolines);
+void vdw_surface_draw(const VdwSurfaceRepresentation& v, const ViewParam& view, const md_gl_gbuffer_t& gbuffer, uint32_t atom_base, const md_gl_isolines_t& isolines);

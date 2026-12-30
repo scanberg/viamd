@@ -569,7 +569,7 @@ void main() {
     vec4  light = texelFetch(u_light, pixel, 0), reference = texelFetch(u_reference, pixel, 0);
     ivec2 last = textureSize(u_light, 0) - 1;
     if (light.w < 0.0) {
-        // Nothing was met, but something may be drawn: the edge of a surface, curved as it is drawn (isomesh.tese) and flat between
+        // Nothing was met, but something may be drawn: the edge of a surface, curved as it is drawn (surface_mesh.tese) and flat between
         // its vertices for the rays. As beside it then
         vec4 sum = vec4(0.0, 0.0, 0.0, -1.0);
         for (int y = -2; y <= 2 && u_output != 0; ++y) for (int x = -2; x <= 2; ++x) {
@@ -646,7 +646,7 @@ void main() { out_ratio = texelFetch(u_light, ivec2(gl_FragCoord.xy), 0); }
 
 // That of the grid for all pixels, from those with what is drawn here: alike in the image to be scaled, or one surface would have the
 // light of another along its outline, and as opaque there as the rays found it. Along an outline these may pass by what is drawn, as a
-// surface is curved as it is drawn (isomesh.tese) and flat between its vertices for them
+// surface is curved as it is drawn (surface_mesh.tese) and flat between its vertices for them
 layout(location = 0) out vec4 out_ratio;
 
 uniform sampler2D u_radiance;       // What is to be scaled, of all pixels

@@ -35,6 +35,7 @@
 #include <md_gl_list.h>
 #include <md_gl_mol.h>
 #include <md_gl_post.h>
+#include <md_gl_surface.h>
 #include <gfx/view_param.h>
 #include <gfx/raytrace.h>
 
@@ -1494,6 +1495,7 @@ struct ApplicationState {
 
     struct {
         md_gl_post_t* post = nullptr;              // Of the main view and of the components'
+        md_gl_surfaces_t* surfaces = nullptr;      // Likewise, for the isosurface meshes
         md_gl_post_history_t* history = nullptr;   // Of the main view alone: the images of the components' are each on their own
     } gl;
 
@@ -2086,7 +2088,7 @@ struct ApplicationState {
     bool show_script_reference_window = false;
     bool show_debug_window = false;
     bool show_profiler_window = false;
-    bool profiler_keep_isomeshes = false;   // Windows > Profiler: the isosurface meshes drawn every frame (isomesh::RenderDesc::keep_drawing)
+    bool profiler_keep_isomeshes = false;   // Windows > Profiler: the isosurface meshes drawn every frame (md_gl_surfaces_desc_t::keep_drawing)
     bool show_property_export_window = false;
 
     // --- LAZY RENDERING ---

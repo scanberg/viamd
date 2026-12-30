@@ -44,7 +44,7 @@
 #include <gfx/camera.h>
 #include <gfx/camera_utils.h>
 #include <gfx/volumerender_utils.h>
-#include <gfx/isomesh_utils.h>
+#include <gfx/raytrace_surfaces.h>
 #include <gfx/lens_mean.h>
 #include <iso_meshes.h>
 #include <density_cache.h>
@@ -144,15 +144,17 @@ static md_allocator_i* persistent_alloc = 0;
 
 // The main view's isosurface meshes: the running mean of their frames, and whether it has
 // converged (the view is made until it has)
-static isomesh::Target iso_mesh_target;
+static md_gl_surfaces_history_t iso_mesh_history;
 static bool iso_mesh_converged = true;
 
 // Made, or made again
 static void init_shaders(ApplicationState* state) {
     md_gl_post_destroy(state->gl.post);
     md_gl_post_history_destroy(state->gl.history);
-    state->gl.post    = md_gl_post_create();
-    state->gl.history = md_gl_post_history_create();
+    md_gl_surfaces_destroy(state->gl.surfaces);
+    state->gl.post     = md_gl_post_create();
+    state->gl.surfaces = md_gl_surfaces_create();
+    state->gl.history  = md_gl_post_history_create();
 }
 
 // The image the scene is made into and kept in, of the size of the view
@@ -343,13 +345,13 @@ static void render_size(const ApplicationState* state, uint32_t out_w, uint32_t 
 }
 
 // The lengths of the jitter offered (Visuals > Anti-Aliasing): powers of two, so that each divides the isosurface
-// meshes' mean of isomesh::MAX_FRAMES frames (every position weighs the same in it) and the sequence's x (Halton, base
+// meshes' mean of MD_GL_SURFACES_MAX_FRAMES frames (every position weighs the same in it) and the sequence's x (Halton, base
 // 2) is stratified. The TAA's history of a still view (feedback_max 0.95) weighs about the last 30 frames: of the
 // positions of a cycle it averages about 8 at 8, 15 at 16, 26 at 32, 36 at 64, and 39 at most. The meshes' mean gains
 // up to 128.
 static const int jitter_samples_options[] = {8, 16, 32, 64, 128};
 static const char* jitter_samples_names[] = {"8 samples", "16 samples", "32 samples", "64 samples", "128 samples"};
-static_assert(isomesh::MAX_FRAMES % JITTER_SEQUENCE_MAX == 0, "Each length divides the meshes' mean");
+static_assert(MD_GL_SURFACES_MAX_FRAMES % JITTER_SEQUENCE_MAX == 0, "Each length divides the meshes' mean");
 
 // The option nearest to n (a file can hold anything), by its index
 static int jitter_samples_index(int n) {
@@ -459,8 +461,8 @@ static void draw_representations_marks(ApplicationState* state);
 static uint64_t opaque_scene_hash(const ApplicationState* state);
 // The isosurfaces drawn as meshes, of every representation whose field they are made of, for the frame
 struct IsoMeshSurfaces {
-    md_array(isomesh::Surface) opaque = 0;
-    md_array(isomesh::Surface) translucent = 0;
+    md_array(md_gl_surface_t) opaque = 0;
+    md_array(md_gl_surface_t) translucent = 0;
     uint64_t colors_hash = 0;   // of what they are coloured by, which they do not show themselves
 };
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
@@ -905,7 +907,6 @@ int main(int argc, char** argv) {
 
     VIAMD_LOG_DEBUG("Initializing volume...");
     volume::initialize();
-    isomesh::initialize();
     VIAMD_LOG_DEBUG("Initializing task system...");
     md_os_sys_info_t sys_info = {0};
 	md_os_sys_info_query(&sys_info);
@@ -1193,7 +1194,6 @@ int main(int argc, char** argv) {
                 VIAMD_LOG_INFO("Recompiling shaders and re-initializing volume");
                 init_shaders(&state);
                 volume::initialize();
-                isomesh::initialize();
                 render_invalidate(&state);
             }
 
@@ -1765,6 +1765,7 @@ int main(int argc, char** argv) {
     md_gl_list_free(&state.gfx.world);
     md_gl_list_free(&state.gfx.overlay);
     md_gl_post_destroy(state.gl.post);
+    md_gl_surfaces_destroy(state.gl.surfaces);
     md_gl_post_history_destroy(state.gl.history);
     md_gl_shutdown();
     state.gl = {};
@@ -1772,7 +1773,7 @@ int main(int argc, char** argv) {
     profiler::shutdown();
     VIAMD_LOG_DEBUG("Shutting down volume...");
     volume::shutdown();
-    isomesh::target_free(&iso_mesh_target);
+    md_gl_surfaces_history_free(&iso_mesh_history);
     for (size_t i = 0; i < md_array_size(state.representation.reps); ++i) {
         electronic_structure_mesh_free(&state, &state.representation.reps[i].electronic_structure);
         // what its field has under way holds the GPU stream and pool tasks: both still here
@@ -1780,7 +1781,6 @@ int main(int argc, char** argv) {
         surface_field_free(&state.representation.reps[i].electronic_structure.source_vol);
     }
     iso_meshes_shutdown(&state);    // what the isosurface meshes' pool tasks made, on the GPU stream
-    isomesh::shutdown();
     raytrace::shutdown();
     // Its preload is a pool job: before the pool goes. Whatever else reads it was waited for above (the fields' builds)
     density_cache_destroy(state.mold.density_cache);
@@ -1833,7 +1833,7 @@ static void update_layers_proj(ApplicationState* data) {
 
     const auto& rt = ray_tracing;
     auto& points = ray_tracing.points;
-    if (!ray_tracing_on(data) || rt.scene != rt.last_scene || iso_mesh_target.frame == 0) {
+    if (!ray_tracing_on(data) || rt.scene != rt.last_scene || iso_mesh_history.frame == 0) {
         points = {};
         return;
     }
@@ -1844,10 +1844,10 @@ static void update_layers_proj(ApplicationState* data) {
     if (!still) {
         points = {.at = jittered ? param.jitter.curr : sequence[0] - 0.5f};
     } else {
-        if (iso_mesh_target.frame == 1) points.count = 0;       // The mean of the meshes began anew, with this one
+        if (iso_mesh_history.frame == 1) points.count = 0;       // The mean of the meshes began anew, with this one
         // The one of them, or the other, may be done first: then the points are those that both have
         const bool traced = data->render.traced && rt.traced.samples > 0;
-        const bool all    = traced || iso_mesh_target.frame >= isomesh::MAX_FRAMES;
+        const bool all    = traced || iso_mesh_history.frame >= MD_GL_SURFACES_MAX_FRAMES;
         const bool wait   = !traced && (rt.still < RAY_TRACING_STILL_FRAMES || raytrace::between_parts());
         if (!wait && (!all || points.count > 0)) {
             points.next = all ? (points.next + 1) % points.count : points.count++;
@@ -5783,13 +5783,13 @@ static void profiler_export_info(md_str_writer_t* sw, const ApplicationState* st
     md_str_writer_fmt(sw, "viewport: %u x %u shown, render scale %.3f, %u x %u rendered\n",
                       (unsigned)state->image.width, (unsigned)state->image.height, state->settings.render_scale,
                       (unsigned)state->gbuffer.width, (unsigned)state->gbuffer.height);
-    if (iso_mesh_target.width) {
-        md_str_writer_fmt(sw, "isosurface meshes: %u x %u, %llu triangles, ", iso_mesh_target.width,
-                          iso_mesh_target.height, (unsigned long long)iso_mesh_target.triangles);
+    if (iso_mesh_history.width) {
+        md_str_writer_fmt(sw, "isosurface meshes: %d x %d, %llu triangles, ", iso_mesh_history.width,
+                          iso_mesh_history.height, (unsigned long long)iso_mesh_history.triangle_count);
         if (state->profiler_keep_isomeshes) {
-            md_str_writer_fmt(sw, "drawn every frame, %u frames since the view or the scene changed\n", iso_mesh_target.frame);
+            md_str_writer_fmt(sw, "drawn every frame, %u frames since the view or the scene changed\n", iso_mesh_history.frame);
         } else {
-            md_str_writer_fmt(sw, "%u of %u frames in the mean\n", iso_mesh_target.frame, isomesh::MAX_FRAMES);
+            md_str_writer_fmt(sw, "%u of %d frames in the mean\n", iso_mesh_history.frame, MD_GL_SURFACES_MAX_FRAMES);
         }
     }
 }
@@ -7725,11 +7725,11 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
     }
     // First, as OpenGL on macOS waits for the GPU where a capture begins: they are grouped meanwhile
     if (const uint64_t key = iso_meshes_hash(meshes); key != rt.meshes || !rt.follows) {
-        isomesh::Surface* all = nullptr;
-        for (const isomesh::Surface* some : {meshes.opaque, meshes.translucent}) {
+        md_gl_surface_t* all = nullptr;
+        for (const md_gl_surface_t* some : {meshes.opaque, meshes.translucent}) {
             for (size_t i = 0; i < md_array_size(some); ++i) md_array_push(all, some[i], frame_alloc);
         }
-        raytrace::meshes_follow(isomesh::capture(all, md_array_size(all)));
+        raytrace::meshes_follow(raytrace::surfaces_read(all, md_array_size(all)));
         rt.meshes = key;
     }
     raytrace::scene_begin();
@@ -8099,7 +8099,7 @@ static void render(ApplicationState* state) {
         if (lazy.settle_frames > 0) lazy.settle_frames -= 1;
     }
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
-    const bool meshes_settled = iso_mesh_converged || iso_mesh_target.frame >= isomesh::MAX_FRAMES || measure_quick();
+    const bool meshes_settled = iso_mesh_converged || iso_mesh_history.frame >= MD_GL_SURFACES_MAX_FRAMES || measure_quick();
     const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced && lens_settled(state);
     // Not back where only input makes the views through the lens once more
     convergence.fraction = settled ? 1.0f : MD_MAX(convergence.fraction, converged(state));
@@ -8177,7 +8177,7 @@ static void render(ApplicationState* state) {
     } else {
         const uint32_t total = MD_MAX(settle_frames(state), 1u);
         float fraction = screenshot_pending(state) ? MD_MIN(convergence.fraction, 1.0f - (float)lazy.settle_frames / (float)total) : 1.0f;
-        if (!meshes_settled) fraction = MD_MIN(fraction, (float)iso_mesh_target.frame / (float)isomesh::MAX_FRAMES);
+        if (!meshes_settled) fraction = MD_MIN(fraction, (float)iso_mesh_history.frame / (float)MD_GL_SURFACES_MAX_FRAMES);
         if (screenshot_pending(state)) ImGui::OpenPopup("Capturing Frame");
         ImVec2 size = ImGui::CalcTextSize("Capturing Frame");
         ImGui::SetNextWindowSize(size * ImVec2(2, 5), ImGuiCond_Always);
@@ -8620,7 +8620,7 @@ static float isoline_px_per_point(const ApplicationState* state) {
 // Once a frame: it is also what has the meshes made that are not there yet (electronic_structure_mesh_surfaces)
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state) {
     static constexpr size_t MAX_SURFACES = 256;     // of a representation
-    isomesh::Surface surfaces[MAX_SURFACES];
+    md_gl_surface_t surfaces[MAX_SURFACES];
 
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
@@ -8632,23 +8632,23 @@ static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* sta
         electronic_structure_iso_desc_init(&iso, es);
         const size_t n = electronic_structure_mesh_surfaces(surfaces, MAX_SURFACES, state, &rep, iso);
 
-        // A field is evaluated at the vertices (Coloring_VertexField, set by electronic_structure_mesh_surfaces);
+        // A field is evaluated at the vertices (MD_GL_SURFACE_VERTEX_FIELD, set by electronic_structure_mesh_surfaces);
         // the colour volume spans the box of the density volume
         const md_float4x4_t world_to_volume = md_float4x4_inverse(es.density_vol.texture_to_world);
         const bool use_field  = es.coloring == SurfaceColoring::Field;
         const bool use_colors = es.coloring == SurfaceColoring::AtomColors && es.color_vol.tex_id;
         const uint32_t colormap = use_field ? surface_field_colormap_texture(&es.field_vol, es.field_map.colormap) : 0;
-        const IsolineDesc isolines = color_scale_isoline_desc(es.field_isolines, isoline_px_per_point(state));
+        const md_gl_isolines_t isolines = color_scale_isoline_desc(es.field_isolines, isoline_px_per_point(state));
         for (size_t j = 0; j < n; ++j) {
-            isomesh::Surface& s = surfaces[j];
+            md_gl_surface_t& s = surfaces[j];
             s.world_to_volume = world_to_volume;
-            if (s.coloring == isomesh::Coloring_VertexField) {
+            if (s.coloring == MD_GL_SURFACE_VERTEX_FIELD) {
                 s.field_colormap = colormap;
                 s.field_range_beg = es.field_map.range_beg;
                 s.field_range_end = es.field_map.range_end;
                 s.isolines = isolines;
             } else if (use_colors) {
-                s.coloring = isomesh::Coloring_ColorVolume;
+                s.coloring = MD_GL_SURFACE_COLOR_VOLUME;
                 s.color_volume = es.color_vol.tex_id;
             }
             if (surface_is_opaque(s.color)) {
@@ -8666,34 +8666,32 @@ static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* sta
 // The translucent ones, in one composite
 static bool draw_iso_meshes_transparent(ApplicationState* state, const IsoMeshSurfaces& meshes, uint32_t distance) {
     if (md_array_size(meshes.translucent) == 0) {
-        isomesh::target_free(&iso_mesh_target);
+        md_gl_surfaces_history_free(&iso_mesh_history);
         return false;
     }
-    const isomesh::RenderDesc desc = {
-        .render_target = {
+    const auto& matrix = state->view.param.matrix;
+    const md_gl_surfaces_desc_t desc = {
+        .target = {
+            .width = state->gbuffer.width,
+            .height = state->gbuffer.height,
             .depth = state->gbuffer.depth,
-            .color = md_gl_gbuffer_radiance(&state->gbuffer),
-            .distance = distance,
-            .width = (uint32_t)state->gbuffer.width,
-            .height = (uint32_t)state->gbuffer.height,
-            .clear_color = true,
+            .radiance = md_gl_gbuffer_radiance(&state->gbuffer),
+            .radiance_depth = distance,
+            .clear = true,
         },
-        .matrix = {
-            .view = state->view.param.matrix.curr.view,
-            .proj = state->view.param.matrix.layers_proj,
-            .proj_no_jitter = state->view.param.matrix.curr.proj_no_jitter,
+        .camera = {
+            .view = &matrix.curr.view.elem[0][0],
+            .proj = &matrix.layers_proj.elem[0][0],
         },
+        .proj_no_jitter = &matrix.curr.proj_no_jitter.elem[0][0],
         .surfaces = meshes.translucent,
-        .num_surfaces = md_array_size(meshes.translucent),
-        .shading = {
-            .roughness = 0.3f,
-            .ior = 1.5f,
-            .look = visuals_shading(*state, state->view.param.matrix.curr.view),
-        },
-        .scene_hash = md_hash64_combine(opaque_scene_hash(state), meshes.colors_hash),
+        .surface_count = md_array_size(meshes.translucent),
+        .roughness = 0.3f,
+        .shading = visuals_shading(*state, matrix.curr.view),
+        .scene_key = md_hash64_combine(opaque_scene_hash(state), meshes.colors_hash),
         .keep_drawing = state->profiler_keep_isomeshes,
     };
-    return isomesh::render(&iso_mesh_target, desc, &iso_mesh_converged);
+    return md_gl_surfaces_draw(state->gl.surfaces, &iso_mesh_history, &desc, &iso_mesh_converged);
 }
 
 // Whether the isosurfaces of a representation are raycast through its volume: those of the fields meshes are not made of
@@ -8739,7 +8737,7 @@ static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, Electronic
             .range_beg = es->field_map.range_beg,
             .range_end = es->field_map.range_end,
         },
-        .isolines = use_field ? color_scale_isoline_desc(es->field_isolines, isoline_px_per_point(state)) : IsolineDesc{},
+        .isolines = use_field ? color_scale_isoline_desc(es->field_isolines, isoline_px_per_point(state)) : md_gl_isolines_t{},
         .shading = {
             .roughness = 0.3f,
             .ior = 1.5f,
@@ -8750,7 +8748,8 @@ static volume::IsoRenderDesc isosurface_desc(ApplicationState* state, Electronic
 
 // The opaque isosurfaces, into the G-buffer with the other opaque geometry
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes) {
-    isomesh::draw_opaque(meshes.opaque, md_array_size(meshes.opaque), state->view.param, state->gbuffer);
+    const md_gl_camera_t camera = gl_camera(state->view.param);
+    md_gl_surfaces_draw_opaque(state->gl.surfaces, meshes.opaque, md_array_size(meshes.opaque), &camera, &state->gbuffer);
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
         if (!isosurfaces_are_raycast(state, rep)) continue;
@@ -8769,9 +8768,9 @@ static bool drawn_as_volume(const ApplicationState* state, const Representation&
 
 static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes) {
     uint64_t h = meshes.colors_hash;
-    for (const isomesh::Surface* surfaces : {meshes.opaque, meshes.translucent}) {
+    for (const md_gl_surface_t* surfaces : {meshes.opaque, meshes.translucent}) {
         for (size_t i = 0; i < md_array_size(surfaces); ++i) {
-            const isomesh::Surface& s = surfaces[i];
+            const md_gl_surface_t& s = surfaces[i];
             const uint64_t mesh[4] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0, s.index_offset, s.index_count};
             const float    look[4] = {s.optical_density, s.field_range_beg, s.field_range_end, (float)s.coloring};
             h = md_hash64(mesh, sizeof(mesh), h);
@@ -8856,8 +8855,8 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
         }
     }
     if (later) return;
-    isomesh::capture(meshes.opaque,      md_array_size(meshes.opaque))(raytrace::scene_add_mesh);
-    isomesh::capture(meshes.translucent, md_array_size(meshes.translucent))(raytrace::scene_add_mesh);
+    raytrace::surfaces_read(meshes.opaque,      md_array_size(meshes.opaque))(raytrace::scene_add_mesh);
+    raytrace::surfaces_read(meshes.translucent, md_array_size(meshes.translucent))(raytrace::scene_add_mesh);
 }
 
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same

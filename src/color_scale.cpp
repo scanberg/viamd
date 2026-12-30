@@ -46,7 +46,7 @@ static void escape_unit_for_format(char* dst, size_t cap, const char* unit_str) 
 
 int color_scale_isolines_add(ColorScaleIsolines* lines, float value) {
     MD_ASSERT(lines);
-    if (lines->count < 0 || lines->count >= ISOLINES_MAX) return -1;
+    if (lines->count < 0 || lines->count >= MD_GL_ISOLINES_MAX) return -1;
     int i = lines->count;
     while (i > 0 && lines->values[i - 1] > value) {
         lines->values[i] = lines->values[i - 1];
@@ -85,10 +85,10 @@ static int isolines_sort(ColorScaleIsolines* lines, int idx) {
     return idx;
 }
 
-IsolineDesc color_scale_isoline_desc(const ColorScaleIsolines& lines, float px_per_point) {
-    IsolineDesc desc;
+md_gl_isolines_t color_scale_isoline_desc(const ColorScaleIsolines& lines, float px_per_point) {
+    md_gl_isolines_t desc = {};
     if (lines.show) {
-        desc.count = (uint32_t)MD_CLAMP(lines.count, 0, ISOLINES_MAX);
+        desc.count = (uint32_t)MD_CLAMP(lines.count, 0, MD_GL_ISOLINES_MAX);
         for (uint32_t i = 0; i < desc.count; ++i) desc.values[i] = lines.values[i];
     }
     desc.hover       = lines.hover;
@@ -152,7 +152,7 @@ bool color_scale_draw_isoline_controls(ColorScaleIsolines* lines, const ColorSca
     }
 
     prop::row(lines->count == 0 ? "values" : "");
-    ImGui::BeginDisabled(lines->count >= ISOLINES_MAX);
+    ImGui::BeginDisabled(lines->count >= MD_GL_ISOLINES_MAX);
     if (ImGui::Button(ICON_FA_PLUS, ImVec2(btn_w, 0))) {
         // Zero where the range holds it (the neutral contour of a potential), else the middle of the range
         const float lo = MD_MIN(scale.range_beg, scale.range_end), hi = MD_MAX(scale.range_beg, scale.range_end);
@@ -160,8 +160,8 @@ bool color_scale_draw_isoline_controls(ColorScaleIsolines* lines, const ColorSca
         changed |= color_scale_isolines_add(lines, v) >= 0;
     }
     ImGui::EndDisabled();
-    if (lines->count >= ISOLINES_MAX) {
-        ImGui::SetItemTooltip("%d lines at most", ISOLINES_MAX);
+    if (lines->count >= MD_GL_ISOLINES_MAX) {
+        ImGui::SetItemTooltip("%d lines at most", MD_GL_ISOLINES_MAX);
     } else {
         ImGui::SetItemTooltip("Add a line (or click the legend's colour bar where it should be)");
     }
@@ -422,7 +422,7 @@ static bool legend_isolines(ColorScaleIsolines* lines, const ColorScale& scale, 
         // there is no room for another
         if (lines->drag >= 0 || (hovered && nearest >= 0)) {
             ImGui::SetMouseCursor(horizontal ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_ResizeNS);
-        } else if (hovered && lines->count >= ISOLINES_MAX) {
+        } else if (hovered && lines->count >= MD_GL_ISOLINES_MAX) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
         }
 
@@ -447,8 +447,8 @@ static bool legend_isolines(ColorScaleIsolines* lines, const ColorScale& scale, 
             if (lines->drag < 0) {
                 if (nearest >= 0) {
                     ImGui::TextDisabled("drag to move, right click to edit");
-                } else if (lines->count >= ISOLINES_MAX) {
-                    ImGui::TextDisabled("%d lines at most", ISOLINES_MAX);
+                } else if (lines->count >= MD_GL_ISOLINES_MAX) {
+                    ImGui::TextDisabled("%d lines at most", MD_GL_ISOLINES_MAX);
                 } else {
                     ImGui::TextDisabled("click to add a line, right click for more");
                 }
@@ -481,7 +481,7 @@ static bool legend_isolines(ColorScaleIsolines* lines, const ColorScale& scale, 
         } else {
             char item[128];
             snprintf(item, sizeof(item), ICON_FA_PLUS " Add line at %.4g %s", legend_popup_value * scl, unit_str);
-            if (ImGui::MenuItem(item, nullptr, false, lines->count < ISOLINES_MAX)) {
+            if (ImGui::MenuItem(item, nullptr, false, lines->count < MD_GL_ISOLINES_MAX)) {
                 legend_popup_line = color_scale_isolines_add(lines, legend_popup_value);
                 lines->show = true;
             }

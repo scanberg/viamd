@@ -7,11 +7,11 @@
 // pixel is evaluated once, whatever the spheres behind it: the sphere's pass writes its depth, which keeps the
 // depth test from discarding before the fragment shader runs. Only the colour is written.
 //
-// ISOLINES (gfx/isolines.h; the variant built with it defined, drawn while there are lines to show): painted into the
+// ISOLINES (md_gl_isolines_t; the variant built with it defined, drawn while there are lines to show): painted into the
 // colour where the value takes given ones, |f - v| / (its change per pixel) within the width. The change per pixel is
 // exact: the gradient of f, summed beside it (sum a g (v - f) (-2 w) (x - c) / sum a g), times how far the surface's
 // point moves from this pixel's ray to the next one's, along the tangent plane of the sphere (ray differentials, as
-// isomesh.frag's). No screen space derivatives, which are wrong where a quad straddles two spheres or the silhouette.
+// surface_mesh.frag's of mdlib). No screen space derivatives, which are wrong where a quad straddles two spheres or the silhouette.
 
 uniform usampler2D     u_index;         // the sphere + 1 of each pixel, 0 none
 uniform samplerBuffer  u_sphere;        // xyz: the centre (world, Angstrom), w: the radius
@@ -108,7 +108,7 @@ float coverage(float d, float w) {
     return clamp(0.5 * w + 0.5 - d, 0.0, 1.0);
 }
 
-// As isomesh.frag's apply_isolines: the persistent lines dark with a light rim, the transient one the other way around
+// As apply_isolines of mdlib's surface_shade.glsl: the persistent lines dark with a light rim, the transient one the other way around
 vec3 apply_isolines(vec3 c, float f, float g) {
     const vec3  DARK  = vec3(0.02);
     const vec3  LIGHT = vec3(0.95);
