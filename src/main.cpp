@@ -459,7 +459,7 @@ static float isoline_px_per_point(const ApplicationState* state);
 // The marks of the selected and highlighted atoms into the marks target (md_gl_marks_begin), unjittered
 static void draw_representations_marks(ApplicationState* state);
 static uint64_t opaque_scene_hash(const ApplicationState* state);
-// The isosurfaces drawn as meshes, of every representation whose field they are made of, for the frame
+// The isosurfaces drawn as meshes, of every representation whose field they are made of, and the VdW surfaces, for the frame
 struct IsoMeshSurfaces {
     md_array(md_gl_surface_t) opaque = 0;
     md_array(md_gl_surface_t) translucent = 0;
@@ -8488,15 +8488,6 @@ static void draw_representations_opaque(ApplicationState* state) {
     }
 
     draw_batches(state, batches);
-
-    if (md_gl_capturing()) return;      // (capture_drawn)
-
-    // The VdW surfaces, ray cast sphere by sphere, picking as the atoms (updated where the picking is reserved)
-    for (size_t i = 0; i < num_representations; ++i) {
-        const Representation& rep = state->representation.reps[i];
-        if (rep.type != RepresentationType::VdwSurface || !representation_shown(*state, rep) || !rep.type_is_valid) continue;
-        vdw_surface_draw(rep.vdw, state->view.param, state->gbuffer, state->picking_range_atom.beg, color_scale_isoline_desc(rep.vdw.isolines, isoline_px_per_point(state)));
-    }
 }
 
 // A surface which hides all that is behind it is drawn with the opaque geometry, into the G-buffer: lit, shadowed and
@@ -8624,7 +8615,20 @@ static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* sta
 
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
-        if (rep.type != RepresentationType::ElectronicStructure || !representation_shown(*state, rep) || !rep.type_is_valid) continue;
+        if (!representation_shown(*state, rep) || !rep.type_is_valid) continue;
+        if (rep.type == RepresentationType::VdwSurface) {
+            // Updated where the picking is reserved. All that it depends on is in opaque_scene_hash (vdw_surface_hash)
+            md_gl_surface_t s;
+            if (vdw_surface_describe(&s, rep.vdw, state->picking_range_atom.beg, color_scale_isoline_desc(rep.vdw.isolines, isoline_px_per_point(state)))) {
+                if (surface_is_opaque(s.color)) {
+                    md_array_push(out->opaque, s, frame_alloc);
+                } else {
+                    md_array_push(out->translucent, s, frame_alloc);
+                }
+            }
+            continue;
+        }
+        if (rep.type != RepresentationType::ElectronicStructure) continue;
         ElectronicStructureRepresentation& es = rep.electronic_structure;
         if (es.display != ElectronicStructureDisplay::Isosurface || !electronic_structure_source_meshable(es.shown.source)) continue;
 
@@ -8762,6 +8766,7 @@ static uint64_t iso_meshes_hash(const IsoMeshSurfaces& meshes) {
     for (const md_gl_surface_t* surfaces : {meshes.opaque, meshes.translucent}) {
         for (size_t i = 0; i < md_array_size(surfaces); ++i) {
             const md_gl_surface_t& s = surfaces[i];
+            if (!s.mesh) continue;      // A VdW surface, whose own is in opaque_scene_hash
             const uint64_t mesh[4] = {(uint64_t)(uintptr_t)s.mesh, s.mesh ? s.mesh->version : 0, s.index_offset, s.index_count};
             const float    look[4] = {s.optical_density, s.field_range_beg, s.field_range_end, (float)s.coloring};
             h = md_hash64(mesh, sizeof(mesh), h);

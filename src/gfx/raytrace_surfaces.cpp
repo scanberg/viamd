@@ -85,7 +85,7 @@ void Captured::give(const MeshFn& fn) {
                                                                                              (p[0][2] + p[1][2] + p[2][2]) / 3.0f, 1.0f));
                 c = volume->sample(q.x, q.y, q.z);
                 if (opaque) {
-                    if (c.w < 0.5f) continue;       // Cut out (surface_mesh.frag)
+                    if (c.w < 0.5f) continue;       // Cut out (surface_pass.frag)
                     c.w = 1.0f;
                 }
             } else {

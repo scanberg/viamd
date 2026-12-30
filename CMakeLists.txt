@@ -314,9 +314,6 @@ set(SHADER_FILES
     src/shaders/raytrace/raytrace.frag
     src/shaders/raytrace/raytrace_filter.frag
     src/shaders/lens/lens_mean.frag
-    src/shaders/vdw/vdw_surface.vert
-    src/shaders/vdw/vdw_surface.frag
-    src/shaders/vdw/vdw_shade.frag
 )
 
 # Bake shaders into a single header file

@@ -2563,6 +2563,7 @@ static void write_representation(viamd::serialization_state_t& s, const Represen
         write_attribute_path(s, q("Quantity"), attributes, v.quantity);
         write_color_scale(s, q, v.color_scale);
         viamd::write_flt(s, q("Smoothing"), v.smoothing);
+        viamd::write_flt(s, q("Opacity"), v.opacity);
         write_isolines(s, q, v.isolines);
     }
 }
@@ -2765,6 +2766,7 @@ static void read_representation(viamd::Entries& e, Representation& rep) {
     read_attribute_path(e, w("Quantity"), v.quantity);
     read_color_scale(e, w, v.color_scale, true);
     viamd::get(e, w("Smoothing"), v.smoothing);
+    viamd::get(e, w("Opacity"), v.opacity);
     read_isolines(e, w, v.isolines);
 }
 
@@ -4230,6 +4232,10 @@ static bool draw_representation_vdw_surface(ApplicationState* state, Representat
             prop::row("scale", "Of the van der Waals radii");
             update_rep |= ImGui::SliderFloat("##vdw_scale", &v.scale, 0.5f, 2.5f, "%.2f x", ImGuiSliderFlags_AlwaysClamp);
         }
+        // Drawn with it, like the isolines: nothing to update
+        prop::row("opacity", "Of the surface as a whole: what is inside is seen through it, and nothing of the spheres it is made of.\n"
+                             "It picks as the atoms only when it is opaque.");
+        ImGui::SliderFloat("##vdw_opacity", &v.opacity, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         prop::section_end();
     }
     if (prop::section("Color")) {

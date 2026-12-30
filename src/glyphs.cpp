@@ -136,8 +136,14 @@ static std::vector<double> values(const md_system_t& sys, md_attribute_id_t quan
     return is_series(a, 1, count) ? attribute_values(sys, a, unit) : std::vector<double>{};
 }
 
+static std::vector<float> to_float(const std::vector<double>& v) {
+    std::vector<float> w(v.size());
+    for (size_t i = 0; i < v.size(); ++i) w[i] = (float)v[i];
+    return w;
+}
+
 static ColorScaleSpan span_of(const std::vector<double>& v) {
-    const std::vector<float> w(v.begin(), v.end());
+    const std::vector<float> w = to_float(v);
     const md_value_span_t s = md_value_span(w.data(), w.size());
     return {.valid = s.count > 0, .min = s.min, .max = s.max, .lo = s.lo, .hi = s.hi};
 }
@@ -357,7 +363,7 @@ static void sizes(std::vector<float>* out, const md_system_t& sys, uint32_t n, c
     const md_gl_glyph_size_t kind = is_length(a->unit) ? MD_GL_GLYPH_SIZE_LENGTH : is_area(a->unit) ? MD_GL_GLYPH_SIZE_AREA : MD_GL_GLYPH_SIZE_OTHER;
     const md_unit_t unit = kind == MD_GL_GLYPH_SIZE_LENGTH ? md_unit_angstrom() : kind == MD_GL_GLYPH_SIZE_AREA ? md_unit_pow(md_unit_angstrom(), 2) : a->unit;
     const std::vector<double> v = values(sys, m.quantity, n, unit);
-    const std::vector<float> w(v.begin(), v.end());
+    const std::vector<float> w = to_float(v);
     md_gl_glyph_sizes(out->data(), w.data(), MD_MIN(w.size(), (size_t)n), kind, radius, m.scale);
 }
 
