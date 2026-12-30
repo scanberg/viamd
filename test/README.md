@@ -22,6 +22,7 @@ if it links without an application: no ImGui, no OpenGL, no `ApplicationState`. 
 | `src/serialization_utils.cpp` | `test_serialization.cpp` — the workspace text format; `test_serialization_paths.cpp` — paths, the entries of a section read by path, arrays and lists, the aliases of older keys |
 | `src/event.cpp` | `test_event.cpp` — delivery, ordering, delays |
 | `src/task_system.cpp` | `test_task_system.cpp` — range partitioning, dependencies |
+| `src/task_system.cpp`, for `src/iso_meshes.cpp` | `test_iso_threads.cpp` — the isosurfaces made without a GPU are the same over the pool as on one thread, and a cancelled job has none |
 | `src/color_utils.h` | `test_color_utils.cpp` — the colour space conversions, which are header only |
 | `src/loader.cpp` | `test_loader.cpp` — the format dispatch tables and what `init` makes of a path |
 | `src/file_list.cpp` | `test_file_list.cpp` — the files of a system and its runs: the role a file takes from its place, and the workspace's `[System]`, `[Run]` and `[Input]` |

@@ -732,16 +732,9 @@ static md_gto_iso_cache_t* cpu_cache(IsoMeshes* m, const md_gto_iso_field_t* fie
     desc.cell_size = cell_size;
     desc.iso_min = iso * 0.5;
     desc.iso_max = iso * 4.0;
-    desc.defer_corners = true;
+    desc.executor = task_system::executor();
     md_gto_iso_cache_t* cache = md_gto_iso_cache_create(field, &desc, md_get_heap_allocator());
     if (!cache) return nullptr;
-
-    // The corner values are the expensive part, and the bricks are independent
-    md_gto_iso_cache_info_t info = {};
-    md_gto_iso_cache_info(&info, cache);
-    if (info.num_bricks > 0) {
-        task_system::parallel_for(info.num_bricks, 16, [cache](uint32_t beg, uint32_t end) { md_gto_iso_cache_evaluate(cache, beg, end - beg); });
-    }
 
     slot->field = field;
     slot->cache = cache;
@@ -763,6 +756,7 @@ static bool extract_cpu(IsoMeshes* m, const IsoMeshSlot* slots, uint32_t n, doub
         desc.project_iterations = PROJECT_ITERATIONS;
         desc.relax_iterations = RELAX_ITERATIONS;
         desc.split_tol = SPLIT_CELLS * cell_size;
+        desc.executor = task_system::executor();
         ok = cache && md_gto_iso_mesh_extract(&meshes[k], cache, &desc, md_get_heap_allocator());
         if (ok) {
             for (int s = 0; s < 2; ++s) {
