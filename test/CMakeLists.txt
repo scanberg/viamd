@@ -59,6 +59,7 @@ target_include_directories(viamd_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../ext/enkiTS/src
 )
 
-target_link_libraries(viamd_test PRIVATE viamd_core mdlib enkiTS)
+# implot, for its color maps only (test_color_scale.cpp)
+target_link_libraries(viamd_test PRIVATE viamd_core mdlib enkiTS implot imgui)
 
 add_test(NAME viamd_test COMMAND viamd_test)

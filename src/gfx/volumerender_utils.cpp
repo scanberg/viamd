@@ -8,13 +8,14 @@
 #include <md_gl_gbuffer.h>
 #include <md_gl_surface.h>
 
+#include <core/md_colormap.h>
 #include <core/md_common.h>
 #include <core/md_allocator.h>
 #include <core/md_arena_allocator.h>
 #include <core/md_log.h>
 #include <core/md_vec_math.h>
 
-#include <implot.h>
+#include <imgui.h>
 
 #include <float.h>
 
@@ -1057,7 +1058,7 @@ void compute_transfer_function_texture_simple(uint32_t* tex, int colormap, float
     // Update colormap texture
     for (int i = 0; i < res; ++i) {
         float t = MD_CLAMP((float)i / (float)(res - 1), 0.0f, 1.0f);
-        ImVec4 col = ImPlot::SampleColormap(t, colormap);
+        ImVec4 col = ImGui::ColorConvertU32ToFloat4(md_colormap_sample((md_colormap_t)colormap, t));
 
         col.w = MD_MIN(160 * t*t, 0.341176f) * alpha_scale;
         col.w = MD_CLAMP(col.w, 0.0f, 1.0f);
@@ -1088,7 +1089,7 @@ void compute_transfer_function_texture(uint32_t* tex, int colormap, ramp_type_t 
     // Update colormap texture
     for (int i = 0; i < res; ++i) {
         float t = (float)i / (float)(res - 1);
-        ImVec4 col = ImPlot::SampleColormap(t, colormap);
+        ImVec4 col = ImGui::ColorConvertU32ToFloat4(md_colormap_sample((md_colormap_t)colormap, t));
 
         // Remap linear t which has a profile of '/' to '\/' to put the alpha ramp in the center (0.5)
         // y(x) = abs((1.0 - c) * (c - x)) Paste this into a grapher and you will see!alpha_origin;

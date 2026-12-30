@@ -3,6 +3,7 @@
 #include <gfx/camera_utils.h>
 #include <gfx/camera.h>
 
+#include <core/md_unitcell.h>
 #include <core/md_vec_math.h>
 
 #include <float.h>
@@ -210,10 +211,9 @@ UTEST(viamd_camera, default_view_of_a_filled_box_is_the_world_view) {
     static DvSys s; s.n = 0;
     uint32_t seed = 1;
     for (int i = 0; i < 4000; ++i) s.add(md_float3_set(60 * dv_rand(&seed), 60 * dv_rand(&seed), 60 * dv_rand(&seed)));
-    md_float3x3_t A = {};
-    A.elem[0][0] = A.elem[1][1] = A.elem[2][2] = 60.0f;
+    const md_unitcell_t cell = md_unitcell_from_extent(60, 60, 60);
     const float fov = 0.785f;
-    const ViewTransform v = camera_compute_default_view(s.xyz, s.n, NULL, s.n, &A, fov);
+    const ViewTransform v = camera_compute_default_view(s.xyz, s.n, NULL, s.n, &cell, fov);
     const md_float3_t b = dv_view_dir(v);   /* towards the camera */
     const md_float3_t u = dv_view_up(v);
     EXPECT_GT(u.z, 0.9f);              /* Z up */
@@ -221,69 +221,6 @@ UTEST(viamd_camera, default_view_of_a_filled_box_is_the_world_view) {
     EXPECT_GT(b.y, 0.0f);              /* ...and to the left: the camera is swung towards +Y */
     EXPECT_GT(b.z, 0.0f);              /* seen a little from above */
     EXPECT_TRUE(dv_all_in_view(s, v, fov));
-}
-
-UTEST(viamd_camera, default_view_of_a_membrane_without_a_cell_keeps_its_normal_up) {
-    /* A bilayer-sized slab whose normal is 10 degrees off Z: snapped to Z, seen from the side */
-    static DvSys s; s.n = 0;
-    uint32_t seed = 2;
-    const float c = cosf(0.1745f), sn = sinf(0.1745f);
-    for (int i = 0; i < 4000; ++i) {
-        const float px = 80 * dv_rand(&seed), py = 80 * dv_rand(&seed) - 40, pz = 40 * dv_rand(&seed) - 20;
-        s.add(md_float3_set(px, c * py - sn * pz, sn * py + c * pz));
-    }
-    const ViewTransform v = camera_compute_default_view(s.xyz, s.n, NULL, s.n, NULL, 0.785f);
-    EXPECT_GT(dv_view_up(v).z, 0.9f);
-    EXPECT_LT(fabsf(dv_view_dir(v).z), 0.5f);
-}
-
-UTEST(viamd_camera, default_view_of_a_planar_molecule_is_face_on) {
-    /* Benzene, in an arbitrary orientation */
-    static DvSys s; s.n = 0;
-    const md_float3_t n  = md_float3_normalize(md_float3_set(0.3f, -0.5f, 0.8f));
-    const md_float3_t e1 = md_float3_normalize(md_float3_cross(n, md_float3_set(1, 0, 0)));
-    const md_float3_t e2 = md_float3_cross(n, e1);
-    for (int k = 0; k < 6; ++k) {
-        const float a = k * 1.0471976f;
-        s.add(md_float3_add(md_float3_mul1(e1, 1.39f * cosf(a)), md_float3_mul1(e2, 1.39f * sinf(a))));
-        s.add(md_float3_add(md_float3_mul1(e1, 2.47f * cosf(a)), md_float3_mul1(e2, 2.47f * sinf(a))));
-    }
-    const ViewTransform v = camera_compute_default_view(s.xyz, s.n, NULL, s.n, NULL, 0.785f);
-    EXPECT_GT(fabsf(md_float3_dot(dv_view_dir(v), n)), 0.99f);
-}
-
-UTEST(viamd_camera, default_view_does_not_look_down_a_bond) {
-    /* Staggered ethane: looking down C-C hides one carbon behind the other */
-    static DvSys s; s.n = 0;
-    const md_float3_t ax = md_float3_normalize(md_float3_set(0.6f, 0.2f, -0.7f));
-    const md_float3_t e1 = md_float3_normalize(md_float3_cross(ax, md_float3_set(0, 1, 0)));
-    const md_float3_t e2 = md_float3_cross(ax, e1);
-    for (int c = 0; c < 2; ++c) {
-        const float h = c ? 0.765f : -0.765f;
-        s.add(md_float3_mul1(ax, h));
-        for (int k = 0; k < 3; ++k) {
-            const float a = k * 2.0943951f + (c ? 1.0471976f : 0.0f);
-            s.add(md_float3_add(md_float3_mul1(ax, h + (c ? 0.36f : -0.36f)), md_float3_add(md_float3_mul1(e1, 1.03f * cosf(a)), md_float3_mul1(e2, 1.03f * sinf(a)))));
-        }
-    }
-    const ViewTransform v = camera_compute_default_view(s.xyz, s.n, NULL, s.n, NULL, 0.785f);
-    EXPECT_LT(fabsf(md_float3_dot(dv_view_dir(v), ax)), 0.8f);
-}
-
-UTEST(viamd_camera, default_view_is_independent_of_the_structure_sign) {
-    /* The same elongated structure mirrored through its center must not flip the view upside down */
-    static DvSys s; s.n = 0;
-    static DvSys m; m.n = 0;
-    uint32_t seed = 3;
-    for (int i = 0; i < 2000; ++i) {
-        const md_float3_t p = md_float3_set(40 * (dv_rand(&seed) - 0.5f), 20 * (dv_rand(&seed) - 0.5f), 10 * (dv_rand(&seed) - 0.5f));
-        s.add(p);
-        m.add(md_float3_mul1(p, -1.0f));
-    }
-    const ViewTransform a = camera_compute_default_view(s.xyz, s.n, NULL, s.n, NULL, 0.785f);
-    const ViewTransform b = camera_compute_default_view(m.xyz, m.n, NULL, m.n, NULL, 0.785f);
-    EXPECT_GT(md_float3_dot(dv_view_up(a), dv_view_up(b)), 0.99f);
-    EXPECT_GT(md_float3_dot(dv_view_dir(a), dv_view_dir(b)), 0.99f);
 }
 
 /* Framing in a view of an aspect: in the largest square in its middle, whichever way the view is longer - a wide

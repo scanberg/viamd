@@ -2,6 +2,10 @@
 
 #include <color_scale.h>
 
+#include <imgui.h>
+#include <implot.h>
+#include <implot_internal.h>
+
 // The colour scale's arithmetic: what an automatic range takes from a span, and where a value
 // lands on the scale. The controls and the legend are ImGui and are not tested here.
 
@@ -80,4 +84,28 @@ UTEST(color_scale, signed_spans) {
     EXPECT_FALSE(color_scale_span_signed(color_scale_span( 0.0f, 0.4f)));
     EXPECT_FALSE(color_scale_span_signed(color_scale_span( 1.0f, 16.0f)));
     EXPECT_FALSE(color_scale_span_signed(ColorScaleSpan{}));
+}
+
+// What is drawn takes its colours from mdlib's maps, the buttons and plots which show a map from ImPlot's: by the same
+// index, and that is the same map
+UTEST(color_scale, maps_are_those_of_the_controls) {
+    ImGuiContext*  imgui  = ImGui::CreateContext();
+    ImPlotContext* implot = ImPlot::CreateContext();
+    ASSERT_EQ((int)MD_COLORMAP_COUNT, ImPlot::GetColormapCount());
+    for (int i = 0; i < MD_COLORMAP_COUNT; ++i) {
+        const md_colormap_t map = (md_colormap_t)i;
+        EXPECT_STREQ(ImPlot::GetColormapName(i), color_scale_colormap_name(i));
+        EXPECT_EQ(i, color_scale_colormap_index(md_str_from_cstr(ImPlot::GetColormapName(i))));
+        EXPECT_EQ(ImPlot::GetCurrentContext()->ColormapData.IsQual(i), md_colormap_is_qualitative(map));
+        int num_different = 0;
+        for (int k = 0; k <= 4096; ++k) {
+            const float t = (float)k / 4096.0f;
+            num_different += ImPlot::SampleColormapU32(t, i) != md_colormap_sample(map, t) ? 1 : 0;
+        }
+        EXPECT_EQ(0, num_different);
+    }
+    EXPECT_TRUE(color_scale_colormap_name(-1) == nullptr);
+    EXPECT_TRUE(color_scale_colormap_name(MD_COLORMAP_COUNT) == nullptr);
+    ImPlot::DestroyContext(implot);
+    ImGui::DestroyContext(imgui);
 }

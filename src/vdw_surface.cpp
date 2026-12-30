@@ -15,7 +15,6 @@
 #include <core/md_vec_math.h>
 
 #include <imgui.h>
-#include <implot.h>
 
 #include <shaders.inl>
 
@@ -171,11 +170,7 @@ static void free_gpu(VdwSurfaceData* d) {
 static GLuint colormap_texture(VdwSurfaceData* d, int colormap) {
     if (d->colormap_tex && d->colormap == colormap) return d->colormap_tex;
     uint32_t pixels[256];
-    for (int i = 0; i < 256; ++i) {
-        ImVec4 col = ImPlot::SampleColormap((float)i / 255.0f, colormap);
-        col.w = 1.0f;
-        pixels[i] = ImGui::ColorConvertFloat4ToU32(col);
-    }
+    md_colormap_write(pixels, 256, (md_colormap_t)colormap);
     if (!d->colormap_tex) {
         gl::init_texture_2D(&d->colormap_tex, 256, 1, GL_RGBA8);
         glBindTexture(GL_TEXTURE_2D, d->colormap_tex);
@@ -258,7 +253,6 @@ static uint32_t mean_color(const VdwSurfaceRepresentation& v, const float sphere
         lo[k] = MD_CLAMP((int)floorf((sphere[k] - reach - d->grid_origin[k]) / d->grid_cell), 0, d->grid_dim[k] - 1);
         hi[k] = MD_CLAMP((int)floorf((sphere[k] + reach - d->grid_origin[k]) / d->grid_cell), 0, d->grid_dim[k] - 1);
     }
-    const float beg = v.color_scale.range_beg, ext = v.color_scale.range_end - beg;
     float sum[3] = {}, weight = 0.0f;
     for (int z = lo[2]; z <= hi[2]; ++z) for (int y = lo[1]; y <= hi[1]; ++y) for (int x = lo[0]; x <= hi[0]; ++x) {
         const uint32_t* cell = &d->cells[2 * (size_t)((z * d->grid_dim[1] + y) * d->grid_dim[0] + x)];
@@ -269,7 +263,7 @@ static uint32_t mean_color(const VdwSurfaceRepresentation& v, const float sphere
             const float off = sqrtf(dx * dx + dy * dy + dz * dz) - sphere[3];
             const float g = w[0] * expf(-w[1] * off * off);
             if (!(g > 0.0f)) continue;
-            const ImVec4 c = ImPlot::SampleColormap(ext != 0.0f ? MD_CLAMP((p[3] - beg) / ext, 0.0f, 1.0f) : 0.5f, v.color_scale.colormap);
+            const ImVec4 c = ImGui::ColorConvertU32ToFloat4(color_scale_color_u32(v.color_scale, p[3]));
             sum[0] += g * c.x;  sum[1] += g * c.y;  sum[2] += g * c.z;
             weight += g;
         }

@@ -20,8 +20,6 @@
 #include <core/md_log.h>
 #include <core/md_os.h>
 
-#include <imgui.h>
-#include <implot.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2196,11 +2194,7 @@ uint32_t surface_field_colormap_texture(SurfaceFieldVolume* vol, int colormap) {
     }
     const int res = 256;
     uint32_t pixels[256];
-    for (int i = 0; i < res; ++i) {
-        ImVec4 col = ImPlot::SampleColormap((float)i / (float)(res - 1), colormap);
-        col.w = 1.0f;
-        pixels[i] = ImGui::ColorConvertFloat4ToU32(col);
-    }
+    md_colormap_write(pixels, res, (md_colormap_t)colormap);
     if (!vol->colormap_tex) {
         gl::init_texture_2D(&vol->colormap_tex, res, 1, GL_RGBA8);
     }

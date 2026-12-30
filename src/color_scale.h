@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <core/md_colormap.h>
 #include <core/md_str.h>
 #include <core/md_unit.h>
 #include <md_gl_surface.h>
@@ -21,11 +22,12 @@
 // UNITS: the range is in the values' own unit, the unit the caller passes along with them. The
 // controls and the legend show it in the display unit (display_units.h); nothing stored is converted.
 
-// ImPlotColormap_* indices, so that a header need not include implot.h for a default
-#define COLOR_SCALE_COLORMAP_VIRIDIS          4
-#define COLOR_SCALE_COLORMAP_PLASMA           5
-#define COLOR_SCALE_COLORMAP_RDBU             11    // red below zero, blue above, white between
-#define COLOR_SCALE_FIRST_CONTINUOUS_COLORMAP 4     // 0-3 are qualitative (Deep, Dark, Pastel, Paired)
+// The maps are mdlib's (md_colormap.h), which colour what is drawn. They have the indices, the names and the colours of
+// ImPlot's, which the controls and the plots draw (test_color_scale.cpp holds the two together).
+#define COLOR_SCALE_COLORMAP_VIRIDIS          MD_COLORMAP_VIRIDIS
+#define COLOR_SCALE_COLORMAP_PLASMA           MD_COLORMAP_PLASMA
+#define COLOR_SCALE_COLORMAP_RDBU             MD_COLORMAP_RDBU      // red below zero, blue above, white between
+#define COLOR_SCALE_FIRST_CONTINUOUS_COLORMAP MD_COLORMAP_VIRIDIS   // those before it are qualitative
 
 struct ColorScale {
     int   colormap    = COLOR_SCALE_COLORMAP_PLASMA;
@@ -37,11 +39,18 @@ struct ColorScale {
     bool  legend_horizontal = false;    // the legend's bar across the view rather than up it
 };
 
-// A colour map as a workspace keeps it, by ImPlot's name for it: an index changes when a map is added before it. NULL
-// for an index that is no map.
-const char* color_scale_colormap_name(int colormap);
+// What mdlib takes: the map and the range
+static inline md_color_scale_t color_scale_desc(const ColorScale& scale) {
+    return {(md_colormap_t)scale.colormap, scale.range_beg, scale.range_end};
+}
+
+// A colour map as a workspace keeps it, by its name: an index changes when a map is added before it. NULL for an index
+// that is no map.
+static inline const char* color_scale_colormap_name(int colormap) {
+    return (0 <= colormap && colormap < MD_COLORMAP_COUNT) ? md_colormap_name((md_colormap_t)colormap) : nullptr;
+}
 // The map of a name, -1 for none
-int color_scale_colormap_index(md_str_t name);
+static inline int color_scale_colormap_index(md_str_t name) { return (int)md_colormap_from_name(name); }
 
 // What the values span. lo / hi are what an automatic range takes: the extremes, or a robust part of
 // the spread where the extremes are not representative of it. min / max are the extremes.
@@ -70,23 +79,23 @@ static inline bool color_scale_span_signed(const ColorScaleSpan& span) {
 // The range an automatic scale takes from the span. Leaves a manual scale, or an empty span, alone.
 static inline void color_scale_update_range(ColorScale* scale, const ColorScaleSpan& span) {
     if (!scale || !scale->auto_range || !span.valid) return;
-    if (scale->symmetric) {
-        const float r = fmaxf(fabsf(span.lo), fabsf(span.hi));
-        scale->range_beg = -r;
-        scale->range_end =  r;
-    } else {
-        scale->range_beg = span.lo;
-        scale->range_end = span.hi;
-    }
+    md_color_scale_t desc = color_scale_desc(*scale);
+    md_color_scale_set_range(&desc, span.lo, span.hi, scale->symmetric);
+    scale->range_beg = desc.beg;
+    scale->range_end = desc.end;
 }
 
 // Where a value falls on the scale: 0 at range_beg, 1 at range_end, clamped to [0, 1]. A range may
 // run backwards, which reverses the colour map; a range of no extent puts every value at its middle.
 static inline float color_scale_param(const ColorScale& scale, float value) {
-    const float ext = scale.range_end - scale.range_beg;
-    if (!(fabsf(ext) > 0.0f)) return 0.5f;
-    const float t = (value - scale.range_beg) / ext;
-    return t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+    const md_color_scale_t desc = color_scale_desc(scale);
+    return md_color_scale_param(&desc, value);
+}
+
+// The colour of a value, as packed RGBA (ImU32). NAN, which is no value, is grey.
+static inline uint32_t color_scale_color_u32(const ColorScale& scale, float value) {
+    const md_color_scale_t desc = color_scale_desc(scale);
+    return md_color_scale_color(&desc, value);
 }
 
 // ISOLINES of a scale: the values at which the surfaces it colours by a field draw lines (md_gl_isolines_t). Kept
@@ -118,9 +127,6 @@ md_gl_isolines_t color_scale_isoline_desc(const ColorScaleIsolines& lines, float
 // The controls of the lines, as rows of a property grid: shown and their width, and their values in the display
 // unit. Returns true when a line changed.
 bool color_scale_draw_isoline_controls(ColorScaleIsolines* lines, const ColorScale& scale, md_unit_t unit);
-
-// The colour of a value, as packed RGBA (ImU32)
-uint32_t color_scale_color_u32(const ColorScale& scale, float value);
 
 // The controls, as rows of a property grid (property_grid.h): colour map, legend, the range and whether it follows
 // the values, symmetric, and what the values span. 'unit' is the values' own. 'span_label' says what the span is

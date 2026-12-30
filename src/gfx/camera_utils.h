@@ -115,17 +115,8 @@ bool camera_controller_trackball(ViewTransform* transform, const TrackballContro
 
 ViewTransform compute_optimal_view(const md_float3_t& center, const md_float3_t& half_ext, const md_float3x3_t& basis = md_float3x3_ident(), float distance_scale = 3.0f);
 
-// A good default view of a set of atoms: the whole system, or a structure within it. x, y, z hold all
-// num_atoms atoms, as drawn (no periodic treatment); the view frames those listed in indices, or all of them
-// when indices is null. cell_A is the unit cell basis (columns a, b, c), or null for none - it is only used
-// to judge whether the world axes mean anything. The atoms are framed to fit in a view of aspect_ratio (its width over
-// its height). See the implementation for the choices this makes.
-ViewTransform camera_compute_default_view(const md_float3_t* xyz, size_t num_atoms, const int32_t* indices, size_t count, const md_float3x3_t* cell_A, float fov_y, float aspect_ratio = 1.0f);
-
-// The camera distance at which all atoms (those in indices, or all count of them) fit in a view from
-// orientation, looking at look_at: in the largest square in the middle of a view of aspect_ratio (its width over its
-// height).
-float camera_fit_distance(const md_float3_t* xyz, const int32_t* indices, size_t count, md_float3_t look_at, md_quat_t orientation, float fov_y, float aspect_ratio = 1.0f);
+// A good default view of a set of atoms: the whole system, or a structure within it (md_camera_default_view)
+ViewTransform camera_compute_default_view(const md_float3_t* xyz, size_t num_atoms, const int32_t* indices, size_t count, const struct md_unitcell_t* cell, float fov_y, float aspect_ratio = 1.0f);
 
 // The rate (per second) at which an animated view closes on its target: what is left of the way shrinks by e each
 // 1 / rate seconds. At 30, a tenth is left after 77 ms, and the view is at its target (snapped, within a fraction of

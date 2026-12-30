@@ -41,6 +41,7 @@
 #include <plot_periodic.h>
 
 #include <gfx/gl_utils.h>
+#include <md_camera.h>
 #include <gfx/volumerender_utils.h>
 
 #include <imgui.h>
@@ -7002,7 +7003,6 @@ void reset_view(ViewTransform* transform, const md_system_state_t& state, const 
     // The world is drawn translated so that the center of the unit cell is at the origin
     md_float3x3_t A = {};
     md_unitcell_A_extract(A.elem, &state.unitcell);
-    const bool   has_cell    = (md_unitcell_flags(&state.unitcell) & (MD_UNITCELL_ORTHO | MD_UNITCELL_TRICLINIC)) != 0;
     const md_float3_t cell_offset = -md_float3x3_mul_float3(A, md_float3_set1(0.5f));
 
     if (indices && count <= 4) {
@@ -7010,13 +7010,13 @@ void reset_view(ViewTransform* transform, const md_system_state_t& state, const 
         md_float3_t aabb_min = {}, aabb_max = {};
         md_geom_aabb(aabb_min.elem, aabb_max.elem, (const float*)state.xyz, 0, indices, count);
         const md_float3_t center = (aabb_min + aabb_max) * 0.5f;
-        transform->distance = camera_fit_distance(state.xyz, indices, count, center, transform->orientation, fov_y, aspect_ratio);
+        transform->distance = md_camera_fit_distance(state.xyz, indices, count, center, transform->orientation, fov_y, aspect_ratio);
         transform->position = center + cell_offset + transform->orientation * md_float3_set(0, 0, transform->distance);
         return;
     }
 
-    // See camera_compute_default_view for what it considers a good view of what
-    *transform = camera_compute_default_view(state.xyz, state.num_atoms, indices, count, has_cell ? &A : nullptr, fov_y, aspect_ratio);
+    // See md_camera_default_view for what it considers a good view of what
+    *transform = camera_compute_default_view(state.xyz, state.num_atoms, indices, count, &state.unitcell, fov_y, aspect_ratio);
     transform->position = transform->position + cell_offset;
 }
 

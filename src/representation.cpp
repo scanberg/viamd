@@ -844,9 +844,7 @@ void representation_atom_colors(uint32_t* colors, size_t num_atoms, ApplicationS
             color_scale_update_range(&coloring.scale, coloring.span);
 
             for (size_t i = 0; i < num_atoms; ++i) {
-                // An atom without a value is not a point on the ramp: NAN would reach the
-                // colormap lookup as an index, so it gets a neutral grey of its own instead
-                colors[i] = atom_attribute_value_absent(values[i]) ? IM_COL32(128, 128, 128, 255) : color_scale_color_u32(coloring.scale, values[i]);
+                colors[i] = color_scale_color_u32(coloring.scale, values[i]);   // Grey for an atom without a value
             }
         } else {
             if (attr) {

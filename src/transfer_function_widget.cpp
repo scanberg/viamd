@@ -1,5 +1,7 @@
 #include <transfer_function_widget.h>
 
+#include <core/md_colormap.h>
+
 #include <imgui.h>
 #include <implot.h>
 #include <plot_input.h>
@@ -11,7 +13,7 @@ void transfer_function_bake_rgba(const TransferFunction& tf, float* rgba, int n)
     if (!rgba || n <= 0) return;
     for (int i = 0; i < n; ++i) {
         const float t = n > 1 ? (float)i / (float)(n - 1) : 0.0f;
-        const ImVec4 c = ImPlot::SampleColormap(t, tf.colormap);
+        const ImVec4 c = ImGui::ColorConvertU32ToFloat4(md_colormap_sample((md_colormap_t)tf.colormap, t));
         rgba[4 * i + 0] = c.x;
         rgba[4 * i + 1] = c.y;
         rgba[4 * i + 2] = c.z;
@@ -105,7 +107,7 @@ bool transfer_function_editor(const char* id, TransferFunction* tf, TransferFunc
                 const double x0 = lim.X.Min + (lim.X.Max - lim.X.Min) * i / slices;
                 const double x1 = lim.X.Min + (lim.X.Max - lim.X.Min) * (i + 1) / slices;
                 const float t = transfer_function_param(*tf, (float)(0.5 * (x0 + x1)));
-                const ImVec4 c = ImPlot::SampleColormap(t, tf->colormap);
+                const ImVec4 c = ImGui::ColorConvertU32ToFloat4(md_colormap_sample((md_colormap_t)tf->colormap, t));
                 const float a = colors_only ? 1.0f : transfer_function_curve(*tf, t);
                 const ImVec2 p0 = ImPlot::PlotToPixels(x0, 0.0);
                 const ImVec2 p1 = ImPlot::PlotToPixels(x1, (double)a);
