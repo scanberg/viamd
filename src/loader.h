@@ -100,16 +100,10 @@ namespace loader {
     // a format that does not publish runs yet, and for a file with a single frame.
     bool publish_run(md_system_t* sys, md_str_t filepath, md_str_t run, uint32_t flags);
 
-    // A topology without coordinates is loaded (load above) with the coordinates its LoaderState names. These are the
-    // pieces of that, for the application which puts the two together in whatever order they come.
-    //
     // The atom count of a topology, a coordinate file or a trajectory (DCD, XTC, TRR, Amber NetCDF), as its header says;
-    // 0 when the format does not say up front.
+    // 0 when the format does not say up front. A topology without coordinates is loaded (load above) with the coordinates
+    // its LoaderState names: this tells which files belong together, in whatever order they come.
     size_t atom_count(md_str_t filepath, const LoaderState& state);
-
-    // The coordinates for the atoms of sys from filepath: a restart, NAMD binary coordinates, a structure file of as
-    // many atoms, or the first frame of a trajectory. The file must hold as many atoms as sys. out_state->alloc set.
-    bool load_coordinates(md_system_state_t* out_state, md_system_t* sys, md_str_t filepath);
 
     // To help enlist supported loader type. type_from_ext gives Undefined for a format which is not built in (those of
     // HDF5 without it), and type_available says so of a type.
