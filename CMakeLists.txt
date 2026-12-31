@@ -275,7 +275,6 @@ set(GFX_FILES
     src/gfx/gl_utils.cpp
     src/gfx/volumerender_utils.cpp
     src/gfx/raytrace.cpp
-    src/gfx/raytrace_surfaces.cpp
     src/gfx/lens_mean.cpp
     src/gfx/profiler.cpp
 
@@ -286,9 +285,7 @@ set(GFX_FILES
     src/gfx/view_param.h
     src/gfx/volumerender_utils.h
     src/gfx/raytrace.h
-    src/gfx/raytrace_surfaces.h
     src/gfx/lens_mean.h
-    src/gfx/in_parts.h
     src/gfx/profiler.h
 )
 
@@ -311,8 +308,6 @@ list(FILTER COMP_CORE_FILES INCLUDE REGEX "_core\\.cpp$")
 list(FILTER COMP_FILES EXCLUDE REGEX "_core\\.cpp$")
 
 set(SHADER_FILES 
-    src/shaders/raytrace/raytrace.frag
-    src/shaders/raytrace/raytrace_filter.frag
     src/shaders/lens/lens_mean.frag
 )
 

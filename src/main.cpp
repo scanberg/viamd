@@ -44,7 +44,6 @@
 #include <gfx/camera.h>
 #include <gfx/camera_utils.h>
 #include <gfx/volumerender_utils.h>
-#include <gfx/raytrace_surfaces.h>
 #include <gfx/lens_mean.h>
 #include <iso_meshes.h>
 #include <density_cache.h>
@@ -501,7 +500,7 @@ static void draw_convergence_bar(const ApplicationState* state);
 
 // How coarse the splines may be which are traced (capture_scene): by the view it was found for
 struct SceneDetail {
-    raytrace::Tolerance asked, used;    // coarser than asked for where there are too many triangles
+    raytrace::Tolerance asked = {}, used = {};  // coarser than asked for where there are too many triangles
     uint64_t key = 0;                   // of the levels of detail it comes to, 0: there are no splines
     size_t   solids = 0;
     size_t   solids_max = 0;            // no more than so many, if that can be
@@ -511,7 +510,7 @@ static constexpr int RAY_TRACING_STILL_FRAMES = 2;     // that the view has to b
 
 // The main view's (trace_light)
 static struct {
-    raytrace::Light traced;             // of the frame
+    raytrace::Light traced = {};        // of the frame
     uint64_t scene = 0;                 // what is traced
     SceneDetail detail;                 // and how coarse its splines are
     bool  follows = false;              // it goes with the atoms, which move (ray_tracing_follow)
@@ -2282,10 +2281,11 @@ static void draw_main_menu(ApplicationState* data) {
                 machine_dirty |= ImGui::SliderFloat("##frame_ms", &rt.frame_ms, RAY_TRACING_FRAME_MS_MIN, RAY_TRACING_FRAME_MS_MAX, "%.0f ms", ImGuiSliderFlags_AlwaysClamp);
                 prop::row("progress");
                 if (ray_tracing.traced.samples > 0) ImGui::TextDisabled("%d / %d", ray_tracing.traced.samples, data->visuals.ray_tracing.samples);
-                else ImGui::TextDisabled(ray_tracing.traced.light ? "goes along with the view" : ray_tracing.traced.done ? "too much in the scene" : "waits for the view to stand still");
-                const raytrace::SceneInfo& info = raytrace::scene_info();
+                else ImGui::TextDisabled(ray_tracing.traced.traced.light ? "goes along with the view" : ray_tracing.traced.done ? "too much in the scene" : "waits for the view to stand still");
+                const md_gl_rt_info_t& all = raytrace::scene_info();
+                const md_gl_rt_scene_info_t& info = all.scene;
                 ImGui::SetItemTooltip("%zu spheres, %zu capsules, %zu triangles, %zu copies\n%.1f MB, made in %.0f ms", info.spheres, info.capsules, info.triangles,
-                                      info.copies, (double)info.bytes / (1024.0 * 1024.0), info.build_ms);
+                                      info.copies, (double)all.bytes / (1024.0 * 1024.0), raytrace::scene_build_ms());
                 prop::section_end();
             }
             machine_dirty |= rt_toggled;
@@ -7595,7 +7595,7 @@ static constexpr int    RAY_TRACING_PACE_FIRST = 2;         // of a view: what t
 
 // Between the slices of a view that stands still (raytrace::Desc::more): one at a time on the GPU, so that a frame ends when its time
 // is up, or as soon as someone wants another view. What was asked of the GPU can not be taken back
-static bool ray_tracing_more() {
+static bool ray_tracing_more(void*) {
     auto& v = ray_tracing.still_view;
     glFinish();
     const md_tick_t now = md_tick_now();
@@ -7651,7 +7651,7 @@ static bool ray_tracing_detail_off(const raytrace::Tolerance& now) {
     const float ratio = (now.error + now.error_distance) / (detail.asked.error + detail.asked.error_distance);
     if (ratio > 1.5f || ratio < 1.0f / 1.5f) return true;
     if (now.error_distance == 0.0f) return false;
-    const md_float3_t* box = raytrace::scene_info().box;
+    const md_float3_t* box = raytrace::scene_info().scene.box;
     const float nearest = md_float3_distance(now.eye, md_float3_max(box[0], md_float3_min(box[1], now.eye)));
     return md_float3_distance(now.eye, detail.asked.eye) > MD_MAX(nearest, 0.5f * FINEST / now.error_distance);
 }
@@ -7729,7 +7729,7 @@ static bool ray_tracing_follow(ApplicationState* state, const IsoMeshSurfaces& m
         for (const md_gl_surface_t* some : {meshes.opaque, meshes.translucent}) {
             for (size_t i = 0; i < md_array_size(some); ++i) md_array_push(all, some[i], frame_alloc);
         }
-        raytrace::meshes_follow(raytrace::surfaces_read(all, md_array_size(all)));
+        raytrace::surfaces_follow(all, md_array_size(all));
         rt.meshes = key;
     }
     raytrace::scene_begin();
@@ -7775,9 +7775,10 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     const uint64_t scene = ray_tracing_scene(state, meshes);
     raytrace::Desc desc = {
         .gbuffer = &state->gbuffer,
-        .view = &view,
+        .camera = gl_camera(view),
+        .proj_still = &view.matrix.curr.proj_no_jitter.elem[0][0],
+        .proj_layers = &view.matrix.layers_proj.elem[0][0],
         .shading = visuals_shading(*state, state->view.param.matrix.curr.view),
-        .light_radius = (float)MD_DEG_TO_RAD(state->visuals.shadows.softness),
         .shadows = state->visuals.shadows.enabled,
         .scene_key = scene,
         .bounces = settings.bounces,
@@ -7837,7 +7838,7 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
     }
     if (scene != rt.scene) return {};
     // While the view moves the light goes along, once there is some
-    const bool goes_on = rt.traced.light || follows;
+    const bool goes_on = rt.traced.traced.light || follows;
     const bool moving  = goes_on && rt.still < STILL_FRAMES;
     if (rt.still < STILL_FRAMES && !goes_on) return {};
 
@@ -7854,11 +7855,11 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
         // as much: fewer would not make the frames shorter, only more of them
         glFinish();
         const md_tick_t now = md_tick_now();
-        const float drawn_ms = rt.moved || !rt.traced.light || !v.asked ? 0.0f : (float)md_tick_to_milliseconds(now - v.asked);
+        const float drawn_ms = rt.moved || !rt.traced.traced.light || !v.asked ? 0.0f : (float)md_tick_to_milliseconds(now - v.asked);
         v.patient   = ImGui::GetTime() - rt.touched > RAY_TRACING_PATIENT_AFTER;
         v.budget_ms = settings.frame_ms * (v.patient ? RAY_TRACING_PATIENCE : 1.0f);
         v.budget_ms = MD_MAX(v.budget_ms - drawn_ms, 0.5f * v.budget_ms);
-        if (rt.moved || !rt.traced.light) {
+        if (rt.moved || !rt.traced.traced.light) {
             v.pace = RAY_TRACING_PACE_FIRST;
             v.slices = 0;
             v.slices_ms = 0.0f;
@@ -7950,7 +7951,7 @@ static void render_scene(ApplicationState* state) {
         .history  = accumulates(state) && !lens.on ? state->gl.history : nullptr,
         .radiance = radiance_written ? state->gbuffer.radiance : 0,
         .radiance_depth = radiance_depth,
-        .traced   = {.light = ray_tracing.traced.light, .visibility = ray_tracing.traced.visibility},
+        .traced   = ray_tracing.traced.traced,
     };
     const md_gl_post_settings_t settings = main_view_settings(state);
 
@@ -8828,16 +8829,16 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
                 .transfer  = es_volume_transfer_function(&es),
                 .range_beg = es.volume.tf.range_beg,
                 .range_end = es.volume.tf.range_end,
-                .texture_to_world = es.box_to_world,
+                .model     = es.box_to_world,
             };
             static_assert(ES_MAX_PLANES <= MD_COUNTOF(volume.planes));
-            volume.plane_count = es_volume_clip_planes(volume.planes, es);
+            volume.plane_count = (uint32_t)es_volume_clip_planes(volume.planes, es);
             raytrace::scene_add_volume(volume);
         }
     }
     if (later) return;
-    raytrace::surfaces_read(meshes.opaque,      md_array_size(meshes.opaque))(raytrace::scene_add_mesh);
-    raytrace::surfaces_read(meshes.translucent, md_array_size(meshes.translucent))(raytrace::scene_add_mesh);
+    raytrace::scene_add_surfaces(meshes.opaque,      md_array_size(meshes.opaque));
+    raytrace::scene_add_surfaces(meshes.translucent, md_array_size(meshes.translucent));
 }
 
 // The electronic structure representations drawn from their volumes, over what the isosurfaces drew into the same
