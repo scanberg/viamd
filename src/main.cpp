@@ -8204,38 +8204,17 @@ static void render(ApplicationState* state) {
     }
 }
 
-// The longest bond md_gl draws, covalent or weak (md_gl_draw_args_t max_bond_length): a longer one is taken to be across
-// a periodic boundary, from an atom to the far side of the cell, and is left out.
-//   In a cell: half its smallest width (the minimum image), at least 3 Å.
-//   Without a cell the boundary is not known, but the coordinates may still be wrapped (a periodic trajectory without
-//   its cell). Then: BOND_LENGTH_MARGIN times the longest bond of the system in the frame where its topology last
-//   changed (where its bonds were made, read or edited), at least BOND_LENGTH_MIN for the weak bonds, which are not of
-//   the topology. A bond stays near the length it had, one wrapped across a cell since is about as long as the cell.
-//   A bond already wrapped in that frame cannot be told from a long one, and lifts the limit with it.
-static constexpr float BOND_LENGTH_MARGIN = 1.5f;
-static constexpr float BOND_LENGTH_MIN    = 5.0f;
-
+// The longest bond drawn, covalent or weak: a longer one is taken to be across a periodic boundary, from an atom to the
+// far side of the cell, and is left out (md_gl_max_bond_length). Without a cell it goes by the bonds of the system in
+// the frame where its topology last changed (where they were made, read or edited).
 static float bond_length_limit(ApplicationState* state) {
-    const md_unitcell_t& cell = state->mold.state.unitcell;
-    if (md_unitcell_flags(&cell) != 0) {
-        md_float3_t ext = {0};
-        md_unitcell_diag_extract_float(ext.elem, &cell);
-        return MD_MAX(3.0f, md_float3_reduce_min(ext) * 0.5f);
-    }
-
     const md_system_t& sys = state->mold.sys;
+    const md_system_state_t& frame = state->mold.state;
+    if (md_unitcell_flags(&frame.unitcell) != 0) {
+        return md_gl_max_bond_length(nullptr, nullptr, &frame.unitcell);
+    }
     if (state->mold.bond_length_limit_version != sys.topology_version || !(state->mold.bond_length_limit > 0.0f)) {
-        const md_system_state_t& frame = state->mold.state;
-        float max_d2 = 0.0f;
-        if (frame.xyz && frame.num_atoms == sys.atom.count) {
-            md_atom_pair_t pair;
-            for (md_bond_walk_t w = md_bond_walk(&sys.bond, 0, sys.bond.count); md_bond_walk_next(&w, &pair, nullptr);) {
-                if ((size_t)pair.idx[0] < frame.num_atoms && (size_t)pair.idx[1] < frame.num_atoms) {
-                    max_d2 = MD_MAX(max_d2, md_float3_distance_squared(frame.xyz[pair.idx[0]], frame.xyz[pair.idx[1]]));
-                }
-            }
-        }
-        state->mold.bond_length_limit = MD_MAX(BOND_LENGTH_MIN, BOND_LENGTH_MARGIN * sqrtf(max_d2));
+        state->mold.bond_length_limit = md_gl_max_bond_length(&sys, frame.num_atoms == sys.atom.count ? frame.xyz : nullptr, nullptr);
         state->mold.bond_length_limit_version = sys.topology_version;
     }
     return state->mold.bond_length_limit;

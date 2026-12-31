@@ -974,24 +974,6 @@ static md_secondary_structure_t secondary_structure_from_render_class(SecondaryS
     }
 }
 
-// Fills an isolated coil between two segments of the same structure in with that structure, within each chain, to
-// keep the cartoon from flickering at the noise of the assignment. Presentation only.
-static void secondary_structure_weights_fill_isolated_coils(md_gl_secondary_structure_t* weights, const md_protein_backbone_data_t* backbone) {
-    auto is_eq = [](md_gl_secondary_structure_t a, md_gl_secondary_structure_t b) {
-        return a.helix == b.helix && a.sheet == b.sheet;
-    };
-    const md_gl_secondary_structure_t ss_coil  = { 0, 0 };
-    const md_gl_secondary_structure_t ss_helix = { .helix = 1.0f };
-    const md_gl_secondary_structure_t ss_sheet = { .sheet = 1.0f };
-    for (size_t r = 0; r < backbone->range.count; ++r) {
-        for (size_t j = backbone->range.offset[r] + 1; j + 1 < backbone->range.offset[r + 1]; ++j) {
-            if (!is_eq(weights[j], ss_coil)) continue;
-            if (is_eq(weights[j - 1], ss_helix) && is_eq(weights[j + 1], ss_helix)) weights[j] = ss_helix;
-            if (is_eq(weights[j - 1], ss_sheet) && is_eq(weights[j + 1], ss_sheet)) weights[j] = ss_sheet;
-        }
-    }
-}
-
 // The cartoon's secondary structure for the displayed state's own labels, uploaded directly: the weights are renderer
 // input and are kept nowhere but on the GPU. Without a run there is nothing to blend between; interpolate_system_state
 // uploads its own blend of the frames around the displayed one.
@@ -1004,10 +986,7 @@ static void upload_secondary_structure_weights(ApplicationState* data) {
     md_temp_scope_t temp = md_temp_begin();
     MD_DEFER { md_temp_end(temp); };
     md_gl_secondary_structure_t* weights = md_temp_alloc_array(temp, md_gl_secondary_structure_t, num_segments);
-    for (size_t i = 0; i < num_segments; ++i) {
-        weights[i] = md_gl_secondary_structure_convert(ss[i]);
-    }
-    secondary_structure_weights_fill_isolated_coils(weights, &sys.protein_backbone);
+    md_gl_secondary_structure_weights(weights, &ss, 1, 0.0f, &sys.protein_backbone, task_system::executor());
     if (data->mold.gl_mol.backbone.count == num_segments) md_gl_spline_set_cartoon(&data->mold.gl_mol.backbone, weights);
 }
 
@@ -5365,9 +5344,6 @@ void interpolate_system_state(ApplicationState* app) {
         app->mold.last_interpolated_frame = time;
     }
 
-    // The number of atoms to be processed per thread when divided into chunks
-    const uint32_t grain_size = 1024;
-
     md_allocator_i* temp_arena = app->allocator.frame;
     md_temp_scope_t temp = md_temp_begin_in(temp_arena);
     MD_DEFER { md_temp_end(temp); };
@@ -5515,64 +5491,33 @@ void interpolate_system_state(ApplicationState* app) {
     );
 
 
-    switch (mode) {
-        case InterpolationMode::Nearest: {
-            {
-                data->dst_state->unitcell = data->src_states[0]->unitcell;
-                md_memcpy(data->dst_state->xyz, data->src_states[0]->xyz, sizeof(md_float3_t) * data->dst_state->num_atoms);
-            }
-            break;
+    // The coordinates and the cell. One that could not be read leaves them as they were
+    {
+        const md_system_state_t* in[4] = {};
+        float w[4] = {};
+        switch (mode) {
+            case InterpolationMode::Nearest:
+                in[1] = data->src_states[0];
+                w[1]  = 1.0f;
+                break;
+            case InterpolationMode::Linear:
+                in[1] = data->src_states[0];
+                in[2] = data->src_states[1];
+                w[1]  = 1.0f - data->t;
+                w[2]  = data->t;
+                break;
+            case InterpolationMode::CubicSpline:
+            case InterpolationMode::BSpline:
+                for (int i = 0; i < 4; ++i) {
+                    in[i] = data->src_states[i];
+                    w[i]  = data->w[i];
+                }
+                break;
+            default:
+                MD_ASSERT(false);
+                break;
         }
-        case InterpolationMode::Linear: {
-            {
-                double x  = lerp(data->src_states[0]->unitcell.x,  data->src_states[1]->unitcell.x,  data->t);
-                double y  = lerp(data->src_states[0]->unitcell.y,  data->src_states[1]->unitcell.y,  data->t);
-                double z  = lerp(data->src_states[0]->unitcell.z,  data->src_states[1]->unitcell.z,  data->t);
-                double xy = lerp(data->src_states[0]->unitcell.xy, data->src_states[1]->unitcell.xy, data->t);
-                double xz = lerp(data->src_states[0]->unitcell.xz, data->src_states[1]->unitcell.xz, data->t);
-                double yz = lerp(data->src_states[0]->unitcell.yz, data->src_states[1]->unitcell.yz, data->t);
-                data->dst_state->unitcell = md_unitcell_from_basis_parameters(x, y, z, xy, xz, yz);
-			}
-
-            task_system::parallel_for((uint32_t)num_atoms, grain_size, [data = &payload](uint32_t range_beg, uint32_t range_end) {
-                size_t count = range_end - range_beg;
-                md_float3_t* dst = data->dst_state->xyz + range_beg;
-                const md_float3_t* src[2] = { data->src_states[0]->xyz + range_beg, data->src_states[1]->xyz + range_beg };
-
-                md_geom_interpolate_linear(dst, src, count, &data->dst_state->unitcell, data->t);
-            });
-
-
-            break;
-        }
-        case InterpolationMode::CubicSpline:
-        case InterpolationMode::BSpline: {
-            {
-                const md_unitcell_t* c[4] = { &data->src_states[0]->unitcell, &data->src_states[1]->unitcell, &data->src_states[2]->unitcell, &data->src_states[3]->unitcell };
-                const float* w = data->w;
-                double x  = w[0] * c[0]->x  + w[1] * c[1]->x  + w[2] * c[2]->x  + w[3] * c[3]->x;
-                double y  = w[0] * c[0]->y  + w[1] * c[1]->y  + w[2] * c[2]->y  + w[3] * c[3]->y;
-                double z  = w[0] * c[0]->z  + w[1] * c[1]->z  + w[2] * c[2]->z  + w[3] * c[3]->z;
-                double xy = w[0] * c[0]->xy + w[1] * c[1]->xy + w[2] * c[2]->xy + w[3] * c[3]->xy;
-                double xz = w[0] * c[0]->xz + w[1] * c[1]->xz + w[2] * c[2]->xz + w[3] * c[3]->xz;
-                double yz = w[0] * c[0]->yz + w[1] * c[1]->yz + w[2] * c[2]->yz + w[3] * c[3]->yz;
-                data->dst_state->unitcell = md_unitcell_from_basis_parameters(x, y, z, xy, xz, yz);
-            }
-
-            task_system::parallel_for((uint32_t)num_atoms, grain_size, [data = &payload](uint32_t range_beg, uint32_t range_end) {
-                size_t count = range_end - range_beg;
-                md_float3_t* dst = data->dst_state->xyz + range_beg;
-                const md_float3_t* src[4] = { data->src_states[0]->xyz + range_beg, data->src_states[1]->xyz + range_beg, data->src_states[2]->xyz + range_beg, data->src_states[3]->xyz + range_beg };
-
-                md_geom_interpolate_cubic_weighted(dst, src, count, &data->dst_state->unitcell, data->w);
-            });
-
-            
-            break;
-        }
-        default:
-            MD_ASSERT(false);
-            break;
+        md_system_state_interpolate(data->dst_state, in, w, task_system::executor());
     }
 
     if (payload.dst_angle) {
@@ -5647,102 +5592,32 @@ void interpolate_system_state(ApplicationState* app) {
     }
 
     if (payload.dst_ss) {
-        task_system::parallel_for((uint32_t)num_segments, 1, [data = &payload, mode](uint32_t range_beg, uint32_t range_end) {
-            // The state carries the secondary structure of the nearest frame as it was assigned. The cartoon blends the
-            // denoised copy (a presentation smoothing, see secondary_structure_render) where it exists.
-            const md_secondary_structure_t* label_nearest = data->app->trajectory_data.secondary_structure.data +
-                data->app->trajectory_data.secondary_structure.stride * (data->t < 0.5f ? data->frames[1] : data->frames[2]);
-            const md_secondary_structure_t* ss_data = data->app->trajectory_data.secondary_structure_render.data ?
-                data->app->trajectory_data.secondary_structure_render.data :
-                data->app->trajectory_data.secondary_structure.data;
-            const size_t ss_stride = data->app->trajectory_data.secondary_structure_render.data ?
-                data->app->trajectory_data.secondary_structure_render.stride :
-                data->app->trajectory_data.secondary_structure.stride;
-            const md_secondary_structure_t* src_ss[4] = {
-                ss_data + ss_stride * data->frames[0],
-                ss_data + ss_stride * data->frames[1],
-                ss_data + ss_stride * data->frames[2],
-                ss_data + ss_stride * data->frames[3],
-            };
-            const md_secondary_structure_t* src_ss_nearest = data->t < 0.5f ? src_ss[1] : src_ss[2];
-            auto normalize_ss = [](md_gl_secondary_structure_t ss) {
-                ss.helix = MD_CLAMP(ss.helix, 0.0f, 1.0f);
-                ss.sheet = MD_CLAMP(ss.sheet, 0.0f, 1.0f);
-                float sum = ss.helix + ss.sheet;
-                if (sum > 1.0f) {
-                    ss.helix /= sum;
-                    ss.sheet /= sum;
-                }
-                return ss;
-            };
-            auto blend_ss = [normalize_ss](md_gl_secondary_structure_t a, md_gl_secondary_structure_t b, float t) {
-                md_gl_secondary_structure_t ss = {
-                    .helix = lerp(a.helix, b.helix, t),
-                    .sheet = lerp(a.sheet, b.sheet, t),
-                };
-                return normalize_ss(ss);
-            };
-            auto smoothstep5 = [](float t) {
-                t = MD_CLAMP(t, 0.0f, 1.0f);
-                return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-            };
-            auto is_eq = [](md_gl_secondary_structure_t a, md_gl_secondary_structure_t b) {
-                return a.helix == b.helix && a.sheet == b.sheet;
-            };
-            switch (mode) {
-            default:
-                MD_LOG_DEBUG("Unsupported interpolation mode for secondary structure interpolation");
-                [[fallthrough]];
-            case InterpolationMode::Nearest: {
-                for (size_t i = range_beg; i < range_end; ++i) {
-                    data->dst_ss[i] = label_nearest[i];
-                    data->ss_weights[i] = md_gl_secondary_structure_convert(src_ss_nearest[i]);
-                }
+        // The state carries the secondary structure of the nearest frame as it was assigned. The cartoon blends the
+        // denoised copy (a presentation smoothing, see secondary_structure_render) where it exists.
+        const auto& labels = app->trajectory_data.secondary_structure;
+        const auto& render = app->trajectory_data.secondary_structure_render;
+        const int64_t nearest = data->t < 0.5f ? frames[1] : frames[2];
+        md_memcpy(data->dst_ss, labels.data + labels.stride * nearest, num_segments * sizeof(md_secondary_structure_t));
+
+        const auto src_frame = [&](int64_t frame) {
+            return render.data ? render.data + render.stride * frame : labels.data + labels.stride * frame;
+        };
+        const md_secondary_structure_t* src_ss[4];
+        size_t count = 0;
+        switch (mode) {
+            case InterpolationMode::Linear:
+                src_ss[count++] = src_frame(frames[1]);
+                src_ss[count++] = src_frame(frames[2]);
                 break;
-            }
-            case InterpolationMode::Linear: {
-                for (size_t i = range_beg; i < range_end; ++i) {
-                    md_secondary_structure_t ss[2] = { src_ss[1][i], src_ss[2][i] };
-                    md_gl_secondary_structure_t ss_gl[2] = { md_gl_secondary_structure_convert(ss[0]), md_gl_secondary_structure_convert(ss[1]) };
-                    data->dst_ss[i] = label_nearest[i];
-                    data->ss_weights[i] = blend_ss(ss_gl[0], ss_gl[1], data->t);
-                }
-                break;
-            }
             case InterpolationMode::CubicSpline:
-            case InterpolationMode::BSpline: {
-                
-                for (size_t i = range_beg; i < range_end; ++i) {
-                    md_secondary_structure_t ss[4] = { src_ss[0][i], src_ss[1][i], src_ss[2][i], src_ss[3][i] };
-                    
-                    md_gl_secondary_structure_t ss_gl[4] = {
-                        md_gl_secondary_structure_convert(ss[0]),
-                        md_gl_secondary_structure_convert(ss[1]),
-                        md_gl_secondary_structure_convert(ss[2]),
-                        md_gl_secondary_structure_convert(ss[3]),
-                    };
-
-                    // Cleanup isolated temporal assignments to reduce noise during transitions.
-                    if (is_eq(ss_gl[0], ss_gl[2]) && !is_eq(ss_gl[1], ss_gl[0])) {
-                        ss_gl[1] = ss_gl[0];
-                    }
-                    if (is_eq(ss_gl[1], ss_gl[3]) && !is_eq(ss_gl[2], ss_gl[1])) {
-                        ss_gl[2] = ss_gl[1];
-                    }
-
-                    data->dst_ss[i] = label_nearest[i];
-                    data->ss_weights[i] = blend_ss(ss_gl[1], ss_gl[2], smoothstep5(data->t));
-                }
+            case InterpolationMode::BSpline:
+                for (int64_t frame : frames) src_ss[count++] = src_frame(frame);
                 break;
-            }
-            }
-        });
-
-        // Isolated coils between matching structured segments are filled in, to reduce the noise during transitions.
-        // A non temporal filtering step, after the blend above.
-        {
-            secondary_structure_weights_fill_isolated_coils(data->ss_weights, &data->app->mold.sys.protein_backbone);
+            default:
+                src_ss[count++] = src_frame(nearest);
+                break;
         }
+        md_gl_secondary_structure_weights(data->ss_weights, src_ss, count, data->t, &sys.protein_backbone, task_system::executor());
     }
 
     // The weights are the renderer's input and nothing else's: straight to the GPU, from the temporary memory above
