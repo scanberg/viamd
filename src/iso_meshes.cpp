@@ -20,12 +20,6 @@
 #include <mutex>
 #include <vector>
 
-// Newton steps onto the surface, tangential relaxation passes, and how far the surface may be from an edge's middle, in
-// cells, before the edge is split: display quality (md_gto_iso_mesh_desc_t)
-static constexpr uint32_t PROJECT_ITERATIONS = 8;
-static constexpr uint32_t RELAX_ITERATIONS   = 3;
-static constexpr double   SPLIT_CELLS        = 0.05;
-
 md_float4x4_t iso_meshes_model_matrix() {
     const float s = (float)BOHR_TO_ANGSTROM;
     return md_float4x4_scale(s, s, s);
@@ -242,16 +236,12 @@ struct IsoBuild {
     const md_gto_iso_field_t* fields[ISO_MESHES_MAX_SLOTS] = {};
     uint32_t  num_fields = 0;
     // Mesh: the slots (of fields) extracted on the CPU, all in one mesh
-    IsoMeshSlot slots[ISO_MESHES_MAX_SLOTS];
+    IsoMeshSlot slots[ISO_MESHES_MAX_SLOTS] = {};
     double    cell_size = 0.0;
     uint64_t  key_any_iso = 0;      // the key without the isovalues
     bool      again = false;        // stopped by a load, not from the overlay (iso_meshes_interrupt)
     IsoMeshes::Caches caches;
-    float*    position = nullptr;   // bohr, packed float3
-    float*    normal = nullptr;
-    uint32_t* index = nullptr;
-    uint32_t  vertex_count = 0, index_count = 0;
-    uint32_t  index_offset[ISO_MESHES_MAX_SLOTS][2] = {}, index_count_of[ISO_MESHES_MAX_SLOTS][2] = {};
+    md_gto_iso_surfaces_t mesh = {};
     double    seconds = 0.0;
     bool      ok = false;
 #if MD_ENABLE_GPU
@@ -462,9 +452,7 @@ static void build_destroy(IsoBuild* b) {
     if (b->stream) md_gpu_stream_destroy(b->stream);   // of a task cancelled before it ran: nothing on it
 #endif
     free(b->xyz);
-    free(b->position);
-    free(b->normal);
-    free(b->index);
+    md_gto_iso_surfaces_free(&b->mesh);
     delete b;
 }
 
@@ -552,24 +540,6 @@ static void release_extraction_state(IsoMeshes* m, ApplicationState* state) {
     m->fields_key = 0;
 }
 
-// The vertices on the host, for what is evaluated at them
-static void keep_xyz(IsoMeshes* m, const float* pos, size_t stride, uint32_t count) {
-    free(m->xyz);
-    m->xyz = count ? (float*)malloc(sizeof(float) * 3 * count) : nullptr;
-    m->xyz_count = m->xyz ? count : 0;
-    for (uint32_t i = 0; i < m->xyz_count; ++i) {
-        for (int k = 0; k < 3; ++k) m->xyz[3 * i + k] = pos[stride * i + k];
-    }
-}
-
-// The triangles on the host, for the gradient of what is evaluated at the vertices
-static void keep_index(IsoMeshes* m, const uint32_t* idx, uint32_t count) {
-    free(m->tri_index);
-    m->tri_index = count ? (uint32_t*)malloc(sizeof(uint32_t) * count) : nullptr;
-    m->tri_index_count = m->tri_index ? count : 0;
-    if (m->tri_index) md_memcpy(m->tri_index, idx, sizeof(uint32_t) * count);
-}
-
 // The device copy of the vertices, which goes with the mesh it is of
 static void drop_gpu_xyz(IsoMeshes* m, ApplicationState* state) {
 #if MD_ENABLE_GPU
@@ -586,21 +556,32 @@ void iso_meshes_free(IsoMeshes* m, ApplicationState* state) {
     build_orphan((IsoBuild*)m->set_build);
     drop_gpu_xyz(m, state);
     md_gl_surface_mesh_free(&m->mesh);
-    free(m->xyz);
-    free(m->tri_index);
+    md_gto_iso_surfaces_free(&m->host);
     const uint64_t version = m->mesh.version;
     *m = {};
     m->mesh.version = version;
 }
 
-static void set_ranges(IsoMeshes* m, uint32_t num_slots, const uint32_t offset[][2], const uint32_t count[][2]) {
-    m->num_slots = num_slots;
+// The mesh shown is this one from now on: taken from s, which is empty then. False, and both as they were, when it cannot be
+// drawn
+static bool mesh_take(IsoMeshes* m, ApplicationState* state, md_gto_iso_surfaces_t* s) {
+    MD_ASSERT(s->count <= ISO_MESHES_MAX_SLOTS);
+    if (!md_gl_surface_mesh_set(&m->mesh, s->position, s->normal, 3, s->vertex_count, s->index, s->index_count)) return false;
+    drop_gpu_xyz(m, state);
+    md_gto_iso_surfaces_free(&m->host);
+    m->host = *s;
+    *s = {};
+    // GL has the normals, and nothing here asks for them again
+    if (m->host.normal) md_free(m->host.alloc, m->host.normal, sizeof(float) * 3 * (size_t)m->host.vertex_count);
+    m->host.normal = nullptr;
+    m->num_slots = m->host.count;
     for (uint32_t k = 0; k < ISO_MESHES_MAX_SLOTS; ++k) {
-        for (int s = 0; s < 2; ++s) {
-            m->index_offset[k][s] = k < num_slots ? offset[k][s] : 0;
-            m->index_count[k][s]  = k < num_slots ? count[k][s]  : 0;
+        for (int i = 0; i < 2; ++i) {
+            m->index_offset[k][i] = k < m->num_slots ? m->host.range[k][i].index_offset : 0;
+            m->index_count[k][i]  = k < m->num_slots ? m->host.range[k][i].index_count  : 0;
         }
     }
+    return true;
 }
 
 #if MD_ENABLE_GPU
@@ -665,16 +646,8 @@ static int set_ensure(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* 
 
 static bool job_start(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t key) {
     if (!state->gpu_device || !state->gpu_stream || !m->gpu_set) return false;
-    md_gto_iso_gpu_desc_t desc = {};
-    desc.cell_size = cell_size;
-    desc.project_iterations = PROJECT_ITERATIONS;
-    desc.relax_iterations = RELAX_ITERATIONS;
-    desc.split_tol = SPLIT_CELLS * cell_size;
-    desc.read_back = true;      // the mesh comes to the host with the job, for GL
-    for (uint32_t k = 0; k < n; ++k) {
-        desc.iso[k] = slots[k].iso;
-        desc.sheets[k] = slots[k].sheets;
-    }
+    md_gto_iso_gpu_desc_t desc;
+    md_gto_iso_gpu_desc_init(&desc, slots, n, cell_size);   // the mesh comes to the host with the job, for GL
     md_gto_iso_gpu_job_t* job = md_gto_iso_gpu_job_begin(state->gpu_stream, (const md_gto_iso_gpu_set_t*)m->gpu_set, &desc);
     if (!job) return false;
     IsoMeshJob* j = new IsoMeshJob();
@@ -717,16 +690,14 @@ static int job_poll(IsoMeshes* m, ApplicationState* state) {
     m->job_key = 0;
     m->job_slots = 0;
     if (!done) return st == task_system::Status::Cancelled ? 3 : 0;
-    drop_gpu_xyz(m, state);
-    const bool ok = md_gl_surface_mesh_set(&m->mesh, gm.host_position, gm.host_normal, 4, gm.vertex_count, gm.host_index, gm.index_count);
+    md_gto_iso_surfaces_t host = {};
+    const bool ok = md_gto_iso_surfaces_add_gpu_mesh(&host, &gm, md_get_heap_allocator()) && mesh_take(m, state, &host);
     if (ok) {
-        set_ranges(m, n, gm.index_offset, gm.index_count_of);
-        keep_xyz(m, gm.host_position, 4, gm.vertex_count);
-        keep_index(m, gm.host_index, gm.index_count);
         // the positions stay on the device for what is evaluated at them
         m->gpu_xyz = gm.position;
         gm.position = 0;
     }
+    md_gto_iso_surfaces_free(&host);
     m->seconds = gm.seconds_total;
     md_gto_iso_gpu_mesh_free(state->gpu_stream, &gm);
     m->key = key;
@@ -784,70 +755,28 @@ static const md_gto_iso_cache_t* cpu_cache(IsoMeshes::Caches* caches, const md_g
 
 // The build's slots in one mesh. On a worker thread, its loops on the others too: false once it is stopped
 static bool extract_cpu(IsoBuild* b) {
-    md_gto_iso_mesh_t meshes[ISO_MESHES_MAX_SLOTS] = {};
-    const uint32_t n = b->num_fields;
-    size_t nv = 0, ni = 0;
-    bool ok = true;
-    for (uint32_t k = 0; k < n && ok; ++k) {
-        if (n > 1) task_system::set_progress((float)k / (float)n);
-        const IsoMeshSlot& slot = b->slots[k];
-        const md_gto_iso_cache_t* cache = cpu_cache(&b->caches, slot.field, slot.iso, b->cell_size);
-        md_gto_iso_mesh_desc_t desc = {};
-        desc.iso = slot.iso;
-        desc.sheets = slot.sheets;
-        desc.project_iterations = PROJECT_ITERATIONS;
-        desc.relax_iterations = RELAX_ITERATIONS;
-        desc.split_tol = SPLIT_CELLS * b->cell_size;
-        desc.executor = task_system::executor();
-        ok = cache && md_gto_iso_mesh_extract(&meshes[k], cache, &desc, md_get_heap_allocator());
-        if (ok) {
-            for (int s = 0; s < 2; ++s) {
-                b->index_offset[k][s]   = (uint32_t)ni + meshes[k].sheet_index_offset[s];
-                b->index_count_of[k][s] = meshes[k].sheet_index_count[s];
-            }
-            nv += meshes[k].vertex_count;
-            ni += meshes[k].index_count;
-        }
+    md_gto_iso_surfaces_desc_t desc = {};
+    desc.cell_size = b->cell_size;
+    desc.executor = task_system::executor();
+    for (uint32_t k = 0; k < b->num_fields; ++k) {
+        if (b->num_fields > 1) task_system::set_progress((float)k / (float)b->num_fields);
+        IsoMeshSlot slot = b->slots[k];
+        slot.cache = cpu_cache(&b->caches, slot.field, slot.iso, b->cell_size);
+        if (!slot.cache || !md_gto_iso_surfaces_extract(&b->mesh, &slot, 1, &desc, md_get_heap_allocator())) return false;
     }
-    if (ok) {
-        float*    pos = (float*)calloc(3 * (nv + 1), sizeof(float));
-        float*    nrm = (float*)calloc(3 * (nv + 1), sizeof(float));
-        uint32_t* idx = (uint32_t*)calloc(ni + 1, sizeof(uint32_t));
-        size_t v0 = 0, i0 = 0;
-        for (uint32_t k = 0; k < n && pos && nrm && idx; ++k) {
-            const md_gto_iso_mesh_t& mk = meshes[k];
-            md_memcpy(pos + 3 * v0, mk.position, sizeof(float) * 3 * mk.vertex_count);
-            md_memcpy(nrm + 3 * v0, mk.normal,   sizeof(float) * 3 * mk.vertex_count);
-            for (uint32_t i = 0; i < mk.index_count; ++i) idx[i0 + i] = mk.index[i] + (uint32_t)v0;
-            v0 += mk.vertex_count;
-            i0 += mk.index_count;
-        }
-        ok = pos && nrm && idx;
-        b->position = pos;      // the build's, whatever comes of it
-        b->normal = nrm;
-        b->index = idx;
-        b->vertex_count = (uint32_t)nv;
-        b->index_count = (uint32_t)ni;
-    }
-    for (uint32_t k = 0; k < n; ++k) {
-        if (meshes[k].alloc) md_gto_iso_mesh_free(&meshes[k]);
-    }
-    return ok;
+    return true;
 }
 
 // Begins the extraction of the slots on the CPU, on worker threads: without a device, or for fields the GPU path does not
 // take. The mesh shown stays until it is taken (mesh_build_take). Of no slots, the empty mesh is there at once.
 static bool extract_begin(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t key, uint64_t key_any_iso) {
     if (n == 0) {
-        drop_gpu_xyz(m, state);
+        md_gto_iso_surfaces_t none = {};
         m->key = key;
-        m->ok = md_gl_surface_mesh_set(&m->mesh, nullptr, nullptr, 3, 0, nullptr, 0);
+        m->ok = mesh_take(m, state, &none);
         m->on_gpu = false;
         m->interim = false;
         m->seconds = 0.0;
-        set_ranges(m, 0, nullptr, nullptr);
-        keep_xyz(m, nullptr, 3, 0);
-        keep_index(m, nullptr, 0);
         return m->ok;
     }
     IsoBuild* b = build_new(IsoBuild::Mesh, key, nullptr, nullptr, 0);
@@ -882,14 +811,10 @@ static bool mesh_build_take(IsoMeshes* m, ApplicationState* state, bool wanted) 
         }
     } else {
         m->caches = std::move(b->caches);
-        taken = b->ok && md_gl_surface_mesh_set(&m->mesh, b->position, b->normal, 3, b->vertex_count, b->index, b->index_count);
+        taken = b->ok && mesh_take(m, state, &b->mesh);
         if (taken) {
-            drop_gpu_xyz(m, state);
-            set_ranges(m, b->num_fields, b->index_offset, b->index_count_of);
-            keep_xyz(m, b->position, 3, b->vertex_count);
-            keep_index(m, b->index, b->index_count);
-            MD_LOG_DEBUG("Isosurface meshes: %u slots, %u vertices, %u triangles in %.1f ms (CPU, on worker threads)", b->num_fields, b->vertex_count,
-                         b->index_count / 3, b->seconds * 1.0e3);
+            MD_LOG_DEBUG("Isosurface meshes: %u slots, %u vertices, %u triangles in %.1f ms (CPU, on worker threads)", m->num_slots, m->mesh.vertex_count,
+                         m->mesh.index_count / 3, b->seconds * 1.0e3);
         } else {
             MD_LOG_ERROR("Isosurface meshes: the extraction failed");
         }
@@ -1426,10 +1351,10 @@ size_t electronic_structure_mesh_surfaces(md_gl_surface_t* out, size_t cap, Appl
             if (surface_field_is_orbital_ratio(desc.kind)) density_gpu_tiles_prepare(state, es_path::total_density, nullptr, &desc.gpu_density_tiles);
 #endif
             SurfaceFieldPointSet points = {};
-            points.xyz        = em.meshes.xyz;
+            points.xyz        = em.meshes.host.position;
             points.gpu_xyz    = em.meshes.gpu_xyz;
             points.gpu_stride = sizeof(float) * 4;
-            points.count      = em.meshes.xyz_count;
+            points.count      = em.meshes.host.vertex_count;
             if (!surface_field_points_begin(&em.field_points, points, desc)) {
                 md_gl_surface_mesh_set_values(&em.meshes.mesh, nullptr, nullptr, 0);
             }
@@ -1437,11 +1362,11 @@ size_t electronic_structure_mesh_surfaces(md_gl_surface_t* out, size_t cap, Appl
         }
         const float* values = nullptr;
         size_t nv = 0;
-        if (surface_field_points_poll(&em.field_points, &values, &nv) == SurfaceFieldPointsStatus::Done && values && nv == em.meshes.xyz_count) {
+        if (surface_field_points_poll(&em.field_points, &values, &nv) == SurfaceFieldPointsStatus::Done && values && nv == em.meshes.host.vertex_count) {
             // and its gradient along the surface, which the isolines take their width from
             md_temp_scope_t temp = md_temp_begin();
             float* gradients = (float*)md_temp_alloc(temp, sizeof(float) * 3 * MD_MAX(nv, (size_t)1));
-            md_gl_surface_field_gradient(gradients, em.meshes.xyz, values, (uint32_t)nv, em.meshes.tri_index, em.meshes.tri_index_count);
+            md_gl_surface_field_gradient(gradients, em.meshes.host.position, values, (uint32_t)nv, em.meshes.host.index, em.meshes.host.index_count);
             if (md_gl_surface_mesh_set_values(&em.meshes.mesh, values, gradients, (uint32_t)nv)) {
                 em.span = surface_field_span_of(values, nv);
                 color_scale_update_range(&es.field_map, em.span);

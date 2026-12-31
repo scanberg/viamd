@@ -22,6 +22,7 @@
 // BOHR_TO_ANGSTROM (iso_meshes_model_matrix).
 
 #include <md_gl_surface.h>
+#include <md_gto_iso.h>
 #include <color_scale.h>
 #include <core/md_vec.h>
 #include <core/md_str.h>
@@ -36,8 +37,6 @@ struct ApplicationState;
 struct ElectronicStructureRepresentation;
 struct Representation;
 struct IsoDesc;
-struct md_gto_iso_field_t;
-struct md_gto_iso_cache_t;
 struct md_attribute_slice_t;
 struct md_system_t;
 struct DensityCache;
@@ -45,11 +44,8 @@ enum class VolumeResolution;
 
 static constexpr uint32_t ISO_MESHES_MAX_SLOTS = 16;
 
-struct IsoMeshSlot {
-    const md_gto_iso_field_t* field = nullptr;
-    double   iso    = 0.0;      // > 0
-    uint32_t sheets = 0;        // MD_GTO_ISO_SHEET_*
-};
+// A field, its isovalue and which sheets of it. The cache is not the caller's to give: the meshes keep their own
+using IsoMeshSlot = md_gto_iso_surface_t;
 
 // Where a field's atoms are: the system whose attributes it is made of, and the positions (bohr) of its basis atoms.
 // density_tiles: a density of more products than DENSITY_FIELD_PRODUCTS_MAX (density_cache.h) is made a field of its
@@ -74,13 +70,11 @@ struct IsoMeshes {
     bool     on_gpu = false;    // which path made it
     bool     interim = false;   // of an earlier isovalue than the one wanted, shown on the way to it
     double   seconds = 0.0;     // what the last extraction took
-    // The vertices, bohr, where a field is evaluated (surface_field_evaluate_points): on the host, packed
-    // float3, and after a GPU extraction also where the extraction left them on the device (float4 per
-    // vertex), so the evaluation reads them there instead of uploading them again
-    float*   xyz = nullptr;
-    uint32_t xyz_count = 0;
-    uint32_t* tri_index = nullptr;  // the triangles on the host too, three per triangle, for the field's gradient
-    uint32_t tri_index_count = 0;   // along the surface (md_gl_surface_field_gradient)
+    // The mesh on the host, without its normals: the vertices, bohr, where a field is evaluated
+    // (surface_field_evaluate_points), and the triangles for its gradient along the surface
+    // (md_gl_surface_field_gradient). After a GPU extraction the vertices are also where that left them on the
+    // device (float4 per vertex), so the evaluation reads them there instead of uploading them again
+    md_gto_iso_surfaces_t host = {};
     md_gpu_addr_t gpu_xyz = 0;
 
     // The GPU extraction under way (a step job of an md_gto_iso_gpu_job_t: task_system.h, listed in the overlay while
