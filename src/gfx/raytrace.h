@@ -39,6 +39,7 @@ void scene_begin();
 // md_gl_capture_fn. What is in copies is kept once, with where these are (md_gl_capture_desc_t copies)
 void scene_add(void* unused, const md_gl_solid_t* solids, size_t count, const md_gl_copies_t* copies);
 void scene_add_surfaces(const md_gl_surface_t* surfaces, size_t count);
+void scene_add_spheres(const md_gl_rt_spheres_t& spheres);
 // Its textures are read whenever something is traced, and when the scene is taken
 void scene_add_volume(const Volume& volume);
 void scene_end(const Tolerance& tolerance = {});

@@ -26,6 +26,7 @@ struct VdwSurfaceData {
     uint64_t sphere_hash = 0;
     md_sphere_union_t       spheres = {};
     md_gl_surface_spheres_t gl_spheres = {};
+    std::vector<uint32_t>   traced_colors;
 
     // The points colouring it
     uint64_t point_hash = 0;
@@ -218,18 +219,18 @@ static bool colored_by_points(const VdwSurfaceRepresentation& v) {
     return v.quantity != MD_ATTRIBUTE_INVALID && v.data->field.count > 0;
 }
 
-void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn, void* user) {
-    const VdwSurfaceData* d = v.data;
-    if (!d || d->spheres.count == 0 || v.opacity < 0.999f) return;
+bool vdw_surface_spheres(md_gl_rt_spheres_t* out, const VdwSurfaceRepresentation& v) {
+    VdwSurfaceData* d = v.data;
+    if (!d || d->spheres.count == 0) return false;
     const bool by_points = colored_by_points(v);
-    std::vector<md_gl_solid_t> solids(d->spheres.count);
-    for (size_t i = 0; i < solids.size(); ++i) {
-        const md_float4_t s = d->spheres.sphere[i];
+    const uint32_t alpha = v.opacity >= 0.999f ? 255 : (uint32_t)(MD_CLAMP(v.opacity, 0.0f, 0.99f) * 255.0f + 0.5f);
+    d->traced_colors.resize(d->spheres.count);
+    for (size_t i = 0; i < d->traced_colors.size(); ++i) {
         const uint32_t own = d->atom_colors[d->spheres.index[i]];
-        const uint32_t c = by_points ? mean_color(v, s, own) : own;
-        solids[i] = {.p0 = {s.x, s.y, s.z}, .radius = s.w, .p1 = {s.x, s.y, s.z}, .color0 = c, .p2 = {s.x, s.y, s.z}, .color1 = c};
+        d->traced_colors[i] = ((by_points ? mean_color(v, d->spheres.sphere[i], own) : own) & 0xFFFFFFu) | alpha << 24;
     }
-    fn(user, solids.data(), solids.size(), nullptr);
+    *out = {.surface = &d->spheres, .color = d->traced_colors.data()};
+    return true;
 }
 
 // ---------------------------------------------------------------------------

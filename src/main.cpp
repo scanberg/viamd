@@ -8820,7 +8820,10 @@ static void capture_scene(ApplicationState* state, const IsoMeshSurfaces& meshes
     for (size_t i = 0; i < md_array_size(state->representation.reps); ++i) {
         Representation& rep = state->representation.reps[i];
         if (rep.type == RepresentationType::VdwSurface && representation_shown(*state, rep) && rep.type_is_valid) {
-            vdw_surface_capture(rep.vdw, raytrace::scene_add, nullptr);
+            // Beside surfaces that are made anew at another pace, those seen through can not be traced while they follow (md_gl_rt_tree_init)
+            const bool beside = later && md_array_size(meshes.opaque) + md_array_size(meshes.translucent) > 0;
+            md_gl_rt_spheres_t spheres;
+            if (!(beside && rep.vdw.opacity < 0.999f) && vdw_surface_spheres(&spheres, rep.vdw)) raytrace::scene_add_spheres(spheres);
         }
         if (drawn_as_volume(state, rep) && !later) {
             ElectronicStructureRepresentation& es = rep.electronic_structure;

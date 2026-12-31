@@ -6,7 +6,7 @@
 #include <system/md_attributes.h>
 #include <color_scale.h>
 #include <md_gl_surface.h>
-#include <md_gl.h>
+#include <md_gl_rt_scene.h>
 
 struct md_system_t;
 struct md_system_state_t;
@@ -81,9 +81,9 @@ ColorScaleSpan vdw_surface_span(const VdwSurfaceRepresentation& v);
 // A hash of what the image depends on, for the lazy rendering
 uint64_t vdw_surface_hash(const VdwSurfaceRepresentation& v);
 
-// Its spheres, for ray tracing (md_gl_capture_begin): each of one colour, the atom's or the mean of the points on it. None of one that is
-// seen through: a solid is opaque there
-void vdw_surface_capture(const VdwSurfaceRepresentation& v, md_gl_capture_fn fn, void* user);
+// Its spheres, for ray tracing: each of one colour, the atom's or the mean of the points on it. Valid until the next call or
+// vdw_surface_update. False: nothing to trace
+bool vdw_surface_spheres(md_gl_rt_spheres_t* out, const VdwSurfaceRepresentation& v);
 
 // As mdlib draws it, with the isosurfaces: opaque or not by its colour's alpha. It picks as the atoms (atom_base + the atom's index), and
 // has the isolines of the colour's quantity (color_scale_isoline_desc of v.isolines). Valid until the next vdw_surface_update. False:

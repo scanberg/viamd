@@ -5,6 +5,7 @@
 #include <core/md_allocator.h>
 #include <core/md_common.h>
 #include <core/md_log.h>
+#include <core/md_sphere_union.h>
 #include <core/md_os.h>
 
 #include <vector>
@@ -90,6 +91,11 @@ void scene_add_surfaces(const md_gl_surface_t* surfaces, size_t count) {
     md_gl_rt_surfaces_add(next.scene, read, task_system::executor());
     md_gl_rt_surfaces_free(read);
     for (size_t i = 0; i < count; ++i) next.solids += surfaces[i].index_count / 3;
+}
+
+void scene_add_spheres(const md_gl_rt_spheres_t& spheres) {
+    md_gl_rt_scene_add_spheres(next.scene, &spheres);
+    next.solids += spheres.surface->count;
 }
 
 void scene_add_volume(const Volume& volume) {
