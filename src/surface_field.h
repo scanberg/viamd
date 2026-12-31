@@ -362,6 +362,8 @@ enum class SurfaceFieldPointsStatus { None, Running, Done, Failed };
 // Advances the evaluation begun last. Done: *values (count of them, owned by fp, valid until the next
 // begin or free) holds the field at the points, in their order; Done is returned once.
 SurfaceFieldPointsStatus surface_field_points_poll(SurfaceFieldPoints* fp, const float** values, size_t* count);
+// Whether an evaluation was begun whose values have not been handed over yet
+bool surface_field_points_busy(const SurfaceFieldPoints& fp);
 
 void surface_field_points_free(SurfaceFieldPoints* fp);
 

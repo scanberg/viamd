@@ -10993,8 +10993,8 @@ struct QuantumChemistry : viamd::EventHandler {
         return !e.failed && e.meshes && e.meshes->ok && e.meshes->num_slots == 2;
     }
 
-    // Brings its meshes on: a GPU extraction is a job that each call advances for a few milliseconds at most, the
-    // mesh shown staying the previous one until it is done. Without a GPU device the extraction is done here.
+    // Brings its meshes on: the extraction is a job, on the GPU or on worker threads, the mesh shown staying the
+    // previous one until it is done.
     void ctv_mesh_update(ApplicationState& state, CtViews::Entry* e) {
         IsoMeshSlot slots[2];
         const uint32_t n = ctv_slots(slots, *e);
@@ -11020,8 +11020,8 @@ struct QuantumChemistry : viamd::EventHandler {
     }
 
     // Once a frame while the views are on. Takes the fields of the density job that finished and starts the next:
-    // the selected state when it is not cached, otherwise, when nothing is asked and the extraction runs off this
-    // thread, the uncached state nearest the selected one while there is room. And brings on the meshes of one
+    // the selected state when it is not cached, otherwise, when nothing is asked and the extraction runs on the
+    // GPU, the uncached state nearest the selected one while there is room. And brings on the meshes of one
     // cached state a frame that are not of the current iso value, the nearest first, once the selected one's are.
     void ctv_update(ApplicationState& state) {
         if (!ctv.initialized) return;
@@ -11083,7 +11083,7 @@ struct QuantumChemistry : viamd::EventHandler {
             }
         }
 
-        // Meshes ahead of being asked for: on the GPU only (the CPU extraction blocks), one entry a frame
+        // Meshes ahead of being asked for: on the GPU only (the CPU's take every worker thread), one entry a frame
         if (gpu && sel_settled) {
             CtViews::Entry* best = nullptr;
             int32_t best_d = INT32_MAX;

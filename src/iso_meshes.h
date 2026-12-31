@@ -10,7 +10,8 @@
 // job (md_gto_iso_gpu_job_t, run as a step job: task_system.h) advanced once a frame: the mesh shown stays the
 // previous one until the job is done, so a long extraction never stalls the frame (the overlay tells how
 // far it is). An isovalue changed meanwhile does not drop the job: its mesh is shown, then the newest value's is
-// extracted. The CPU path blocks.
+// extracted. The CPU path is a pool task, over the pool's threads, to the same rules. One stopped from the overlay is
+// not begun again until something else is wanted: the mesh shown stays.
 //
 // Before a job, the fields go to the device (md_gto_iso_gpu_set_t), which for a large density is seconds of CPU
 // (its density matrix): a pool task does it, on a GPU stream of its own, while the mesh shown stays. The fields
@@ -95,12 +96,17 @@ struct IsoMeshes {
     std::vector<std::shared_ptr<const void>> gpu_set_keep;    // what its fields' hints point at (iso_field_hold), while it lives
     void*    set_build = nullptr;   // the set being made on a worker thread (of these fields, or of the ones before)
     uint64_t set_failed_key = 0;    // the fields no set could be made of: extracted on the CPU
-    struct Cache {
-        const md_gto_iso_field_t* field = nullptr;
-        md_gto_iso_cache_t* cache = nullptr;
-        double lo = 0.0, hi = 0.0;
-    } cache[ISO_MESHES_MAX_SLOTS] = {};
-    double cache_cell_size = 0.0;
+    void*    mesh_build = nullptr;  // the CPU extraction under way on worker threads: until it is taken the mesh above is the previous one
+    // What the CPU cuts the meshes from, for a range of isovalues each. An extraction under way shares them (it only
+    // reads them) and brings those it made once it is taken
+    struct Caches {
+        struct Cache {
+            const md_gto_iso_field_t* field = nullptr;
+            std::shared_ptr<const md_gto_iso_cache_t> cache;
+            double lo = 0.0, hi = 0.0;
+        } of[ISO_MESHES_MAX_SLOTS];
+        double cell_size = 0.0;
+    } caches;
 };
 
 // Brings the mesh up to date with the slots: extracts unless it already holds them. fields_key names the
@@ -113,7 +119,7 @@ void iso_meshes_free(IsoMeshes* m, ApplicationState* state);
 // What the meshes hold of their fields, let go of before the fields are, while the mesh shown stays until one of the
 // new fields is extracted: for fields of the same at other positions
 void iso_meshes_drop_fields(IsoMeshes* m, ApplicationState* state);
-// Whether a mesh is being made: its fields' set on a worker thread, or a job on the GPU
+// Whether a mesh is being made: its fields' set on a worker thread, a job on the GPU, or on the CPU's worker threads
 bool iso_meshes_busy(const IsoMeshes* m);
 
 // The key iso_meshes_update gives the mesh of these slots: the mesh is of them when it is m->key and no
@@ -132,6 +138,10 @@ void iso_field_hold(const md_gto_iso_field_t* field, std::shared_ptr<const void>
 // Frees what the pool tasks that are no longer wanted left behind, once they end: once a frame, whether or not any
 // meshes are drawn (a representation's field let go of in the volume rendering mode is held until then).
 void iso_meshes_collect();
+
+// Stops the CPU extractions for a load, which stops every pool task: they are made again after it, unlike those stopped
+// from the overlay. Before task_system::cancel_all.
+void iso_meshes_interrupt();
 
 // Waits for the pool tasks under way and frees what they made. Before the GPU device and the task system go.
 void iso_meshes_shutdown(ApplicationState* state);
@@ -171,6 +181,10 @@ size_t electronic_structure_mesh_surfaces(md_gl_surface_t* out, size_t cap, Appl
 // its worker thread, the extraction's job, the field at the vertices) is to arrive all the same. Nothing for a
 // representation without meshes to draw (hidden, another display, a field they are not made of).
 void electronic_structure_meshes_update(ApplicationState* state, Representation* rep);
+
+// Whether what the representation draws is still being made: the field of its meshes, the meshes themselves or the values
+// they are coloured by (a screenshot waits for them). false for a representation without meshes to draw.
+bool electronic_structure_meshes_pending(const ApplicationState* state, const Representation* rep);
 
 // What the representation's meshes are as drawn (their geometry and the values at their vertices), for the key of the
 // view: 0 without any

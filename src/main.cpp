@@ -8100,7 +8100,13 @@ static void render(ApplicationState* state) {
     }
     // Settled: as made as it gets. The meshes' mean that the profiler keeps drawing never converges: then its frames.
     const bool meshes_settled = iso_mesh_converged || iso_mesh_history.frame >= MD_GL_SURFACES_MAX_FRAMES || measure_quick();
-    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && lazy.traced && lens_settled(state);
+    // A screenshot also waits for the isosurface meshes being made: until they are there the last ones are shown, or none,
+    // and without the colours of a field until those are
+    bool meshes_pending = false;
+    for (size_t i = 0; screenshot && i < md_array_size(state->representation.reps); ++i) {
+        meshes_pending |= electronic_structure_meshes_pending(state, &state->representation.reps[i]);
+    }
+    const bool settled = lazy.image_valid && lazy.settle_frames == 0 && meshes_settled && !meshes_pending && lazy.traced && lens_settled(state);
     // Not back where only input makes the views through the lens once more
     convergence.fraction = settled ? 1.0f : MD_MAX(convergence.fraction, converged(state));
 

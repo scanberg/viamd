@@ -216,13 +216,15 @@ static void job_cancel(IsoMeshes* m) {
 // its upload (md_gto_iso_gpu_set_create). They are made by pool tasks, the set on a stream of its own that the
 // task destroys once its uploads are done, while the meshes shown stay what they were.
 //
+// So is a mesh extracted on the CPU (without a device, or of fields the GPU path does not take).
+//
 // What a task reads must outlive it: the system's attributes do (a load waits for the pool), the positions are
-// its own copy, and the fields a set is made of are held for it - a field let go of while a set of it is being
+// its own copy, and the fields a set or a mesh is made of are held for it - a field let go of while a set of it is being
 // made (iso_field_release) goes when that task ends. A task whose result is no longer wanted is orphaned and
 // cleaned up once it ends (iso_meshes_collect); nothing here waits for one, but iso_meshes_shutdown.
 
 struct IsoBuild {
-    enum Kind { Field, Set } kind = Field;
+    enum Kind { Field, Set, Mesh } kind = Field;
     task_system::Job task;       // a cancelled one (a load) made nothing to be taken
     bool      orphan = false;    // nobody wants what it makes
     md_tick_t t0 = 0;
@@ -236,9 +238,22 @@ struct IsoBuild {
     FieldRef spec = {};
     md_gto_iso_field_t* field = nullptr;
     std::shared_ptr<const void> tiles;      // what a field of densities' tiles reads (field_create_density, LOL and ELF of tiles)
-    // Set
+    // Set, Mesh
     const md_gto_iso_field_t* fields[ISO_MESHES_MAX_SLOTS] = {};
     uint32_t  num_fields = 0;
+    // Mesh: the slots (of fields) extracted on the CPU, all in one mesh
+    IsoMeshSlot slots[ISO_MESHES_MAX_SLOTS];
+    double    cell_size = 0.0;
+    uint64_t  key_any_iso = 0;      // the key without the isovalues
+    bool      again = false;        // stopped by a load, not from the overlay (iso_meshes_interrupt)
+    IsoMeshes::Caches caches;
+    float*    position = nullptr;   // bohr, packed float3
+    float*    normal = nullptr;
+    uint32_t* index = nullptr;
+    uint32_t  vertex_count = 0, index_count = 0;
+    uint32_t  index_offset[ISO_MESHES_MAX_SLOTS][2] = {}, index_count_of[ISO_MESHES_MAX_SLOTS][2] = {};
+    double    seconds = 0.0;
+    bool      ok = false;
 #if MD_ENABLE_GPU
     // The stream the set is made on, the task's; destroyed by the task once its work is done (giving back its
     // staging, the density matrix's upload: tens of ms on the GL thread). The GL thread's stream frees a set
@@ -301,10 +316,11 @@ static void field_tiles_remove(const md_gto_iso_field_t* f) {
 
 static IsoBuild* g_builds[256];
 static uint32_t  g_num_builds = 0;
-static md_gto_iso_field_t* g_dead_fields[256];   // let go of while a set of them was being made
+static md_gto_iso_field_t* g_dead_fields[256];   // let go of while a set or a mesh of them was being made
 static uint32_t  g_num_dead = 0;
 
 static md_gto_iso_field_t* field_make(const IsoFieldGeometry& g, const FieldRef& spec, std::shared_ptr<const void>* out_tiles);
+static bool extract_cpu(IsoBuild* b);
 
 // Fields over a basis of their own rather than the system's (the GOSTSHYP wall's, on its tesserae): the basis a set
 // of one is made over on the device. Made by pool tasks, looked up by them: under a lock.
@@ -378,6 +394,12 @@ static void build_run(IsoBuild* b) {
         b->field = field_make(g, b->spec, &b->tiles);
         return;
     }
+    if (b->kind == IsoBuild::Mesh) {
+        const md_tick_t t0 = md_tick_now();
+        b->ok = extract_cpu(b);
+        b->seconds = md_tick_to_milliseconds(md_tick_now() - t0) * 1.0e-3;
+        return;
+    }
 #if MD_ENABLE_GPU
     md_temp_scope_t temp = md_temp_begin();
     FieldContext ctx;
@@ -395,14 +417,16 @@ static void build_run(IsoBuild* b) {
 static void build_start(IsoBuild* b) {
     // listed while it runs (a protein's density is seconds of it), and the worker's temp arenas given back after: a
     // density's orbitals are read there, hundreds of MB that a pool thread would otherwise hold until it exits
-    b->task.start(b->kind == IsoBuild::Field ? MD_STR_LIT("Isosurface field: preparing") : MD_STR_LIT("Isosurface mesh: preparing"),
+    const md_str_t label = b->kind == IsoBuild::Field ? MD_STR_LIT("Isosurface field: preparing") :
+                           b->kind == IsoBuild::Set   ? MD_STR_LIT("Isosurface mesh: preparing") : MD_STR_LIT("Isosurface mesh");
+    b->task.start(label,
                   [b]() { build_run(b); md_temp_trim(); });
 }
 
 static bool field_held(const md_gto_iso_field_t* f) {
     for (uint32_t i = 0; i < g_num_builds; ++i) {
         const IsoBuild* b = g_builds[i];
-        if (b->kind != IsoBuild::Set || !build_running(b)) continue;
+        if (b->kind == IsoBuild::Field || !build_running(b)) continue;
         for (uint32_t k = 0; k < b->num_fields; ++k) if (b->fields[k] == f) return true;
     }
     return false;
@@ -438,6 +462,9 @@ static void build_destroy(IsoBuild* b) {
     if (b->stream) md_gpu_stream_destroy(b->stream);   // of a task cancelled before it ran: nothing on it
 #endif
     free(b->xyz);
+    free(b->position);
+    free(b->normal);
+    free(b->index);
     delete b;
 }
 
@@ -479,6 +506,15 @@ void iso_meshes_collect() {
     builds_collect();
 }
 
+void iso_meshes_interrupt() {
+    for (uint32_t i = 0; i < g_num_builds; ++i) {
+        IsoBuild* b = g_builds[i];
+        if (b->kind != IsoBuild::Mesh || !build_running(b)) continue;
+        b->again = true;
+        b->task.cancel();
+    }
+}
+
 void iso_meshes_shutdown(ApplicationState* state) {
     for (uint32_t i = 0; i < g_num_builds; ++i) g_builds[i]->task.wait();
     for (uint32_t i = 0; i < g_num_builds; ++i) g_builds[i]->orphan = true;
@@ -489,7 +525,17 @@ void iso_meshes_shutdown(ApplicationState* state) {
 }
 
 
+// Drops the CPU extraction under way, if any: stopped, and cleaned up once it has ended. The mesh shown stays
+static void mesh_build_drop(IsoMeshes* m) {
+    IsoBuild* b = (IsoBuild*)m->mesh_build;
+    if (!b) return;
+    b->task.cancel();
+    build_orphan(b);
+    m->mesh_build = nullptr;
+}
+
 static void release_extraction_state(IsoMeshes* m, ApplicationState* state) {
+    mesh_build_drop(m);
 #if MD_ENABLE_GPU
     job_cancel(m);      // it holds the set
     if (m->gpu_set) {
@@ -502,11 +548,7 @@ static void release_extraction_state(IsoMeshes* m, ApplicationState* state) {
     // a set under way of the fields that were stays m->set_build: set_ensure lets it end before it begins another
     m->set_failed_key = 0;
     m->gpu_set = nullptr;
-    for (auto& c : m->cache) {
-        md_gto_iso_cache_destroy(c.cache);
-        c = {};
-    }
-    m->cache_cell_size = 0.0;
+    m->caches = {};
     m->fields_key = 0;
 }
 
@@ -659,12 +701,13 @@ static bool job_start(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* 
 }
 
 // Advances the job. Done: its mesh replaces the one shown (m->key becomes the job's). Returns 1 while it runs,
-// 2 when it is done, 0 when it failed (the mesh shown is kept)
+// 2 when it is done, 0 when it failed, 3 when it was stopped from the overlay (the mesh shown is kept)
 static int job_poll(IsoMeshes* m, ApplicationState* state) {
     // advanced once a frame with every step job (task_system::poll)
     IsoMeshJob* j = m->job;
     if (j->task.running()) return 1;
-    const bool done = j->task.status() == task_system::Status::Completed;
+    const task_system::Status st = j->task.status();
+    const bool done = st == task_system::Status::Completed;
     md_gto_iso_gpu_mesh_t gm = j->mesh;     // ours now
     delete j;
     if (!done) md_gto_iso_gpu_mesh_free(state->gpu_stream, &gm);    // cancelled once it had it
@@ -673,7 +716,7 @@ static int job_poll(IsoMeshes* m, ApplicationState* state) {
     m->job = nullptr;
     m->job_key = 0;
     m->job_slots = 0;
-    if (!done) return 0;
+    if (!done) return st == task_system::Status::Cancelled ? 3 : 0;
     drop_gpu_xyz(m, state);
     const bool ok = md_gl_surface_mesh_set(&m->mesh, gm.host_position, gm.host_normal, 4, gm.vertex_count, gm.host_index, gm.index_count);
     if (ok) {
@@ -703,29 +746,25 @@ static int job_poll(IsoMeshes* m, ApplicationState* state) {
 
 // The cache of a field that serves 'iso' at this spacing, made if there is none: over [iso/2, 4 iso], so a
 // value dragged within that range costs only the mesh
-static md_gto_iso_cache_t* cpu_cache(IsoMeshes* m, const md_gto_iso_field_t* field, double iso, double cell_size) {
-    if (m->cache_cell_size != cell_size) {
-        for (auto& c : m->cache) {
-            md_gto_iso_cache_destroy(c.cache);
-            c = {};
-        }
-        m->cache_cell_size = cell_size;
+static const md_gto_iso_cache_t* cpu_cache(IsoMeshes::Caches* caches, const md_gto_iso_field_t* field, double iso, double cell_size) {
+    if (caches->cell_size != cell_size) {
+        *caches = {};
+        caches->cell_size = cell_size;
     }
-    IsoMeshes::Cache* slot = nullptr;
-    for (auto& c : m->cache) {
+    IsoMeshes::Caches::Cache* slot = nullptr;
+    for (auto& c : caches->of) {
         if (c.field == field && c.cache) {
-            if (iso >= c.lo && iso <= c.hi) return c.cache;
+            if (iso >= c.lo && iso <= c.hi) return c.cache.get();
             slot = &c;  // the field's, rebuilt for the new range
             break;
         }
     }
     if (!slot) {
-        for (auto& c : m->cache) {
+        for (auto& c : caches->of) {
             if (!c.cache) { slot = &c; break; }
         }
     }
     if (!slot) return nullptr;
-    md_gto_iso_cache_destroy(slot->cache);
     *slot = {};
 
     md_gto_iso_cache_desc_t desc = {};
@@ -737,31 +776,34 @@ static md_gto_iso_cache_t* cpu_cache(IsoMeshes* m, const md_gto_iso_field_t* fie
     if (!cache) return nullptr;
 
     slot->field = field;
-    slot->cache = cache;
+    slot->cache = std::shared_ptr<const md_gto_iso_cache_t>(cache, [](const md_gto_iso_cache_t* c) { md_gto_iso_cache_destroy(const_cast<md_gto_iso_cache_t*>(c)); });
     slot->lo = desc.iso_min;
     slot->hi = desc.iso_max;
     return cache;
 }
 
-static bool extract_cpu(IsoMeshes* m, const IsoMeshSlot* slots, uint32_t n, double cell_size) {
+// The build's slots in one mesh. On a worker thread, its loops on the others too: false once it is stopped
+static bool extract_cpu(IsoBuild* b) {
     md_gto_iso_mesh_t meshes[ISO_MESHES_MAX_SLOTS] = {};
-    uint32_t offset[ISO_MESHES_MAX_SLOTS][2] = {}, count[ISO_MESHES_MAX_SLOTS][2] = {};
+    const uint32_t n = b->num_fields;
     size_t nv = 0, ni = 0;
     bool ok = true;
     for (uint32_t k = 0; k < n && ok; ++k) {
-        md_gto_iso_cache_t* cache = cpu_cache(m, slots[k].field, slots[k].iso, cell_size);
+        if (n > 1) task_system::set_progress((float)k / (float)n);
+        const IsoMeshSlot& slot = b->slots[k];
+        const md_gto_iso_cache_t* cache = cpu_cache(&b->caches, slot.field, slot.iso, b->cell_size);
         md_gto_iso_mesh_desc_t desc = {};
-        desc.iso = slots[k].iso;
-        desc.sheets = slots[k].sheets;
+        desc.iso = slot.iso;
+        desc.sheets = slot.sheets;
         desc.project_iterations = PROJECT_ITERATIONS;
         desc.relax_iterations = RELAX_ITERATIONS;
-        desc.split_tol = SPLIT_CELLS * cell_size;
+        desc.split_tol = SPLIT_CELLS * b->cell_size;
         desc.executor = task_system::executor();
         ok = cache && md_gto_iso_mesh_extract(&meshes[k], cache, &desc, md_get_heap_allocator());
         if (ok) {
             for (int s = 0; s < 2; ++s) {
-                offset[k][s] = (uint32_t)ni + meshes[k].sheet_index_offset[s];
-                count[k][s]  = meshes[k].sheet_index_count[s];
+                b->index_offset[k][s]   = (uint32_t)ni + meshes[k].sheet_index_offset[s];
+                b->index_count_of[k][s] = meshes[k].sheet_index_count[s];
             }
             nv += meshes[k].vertex_count;
             ni += meshes[k].index_count;
@@ -780,15 +822,12 @@ static bool extract_cpu(IsoMeshes* m, const IsoMeshSlot* slots, uint32_t n, doub
             v0 += mk.vertex_count;
             i0 += mk.index_count;
         }
-        ok = pos && nrm && idx && md_gl_surface_mesh_set(&m->mesh, pos, nrm, 3, (uint32_t)nv, idx, (uint32_t)ni);
-        if (ok) {
-            set_ranges(m, n, offset, count);
-            keep_xyz(m, pos, 3, (uint32_t)nv);
-            keep_index(m, idx, (uint32_t)ni);
-        }
-        free(pos);
-        free(nrm);
-        free(idx);
+        ok = pos && nrm && idx;
+        b->position = pos;      // the build's, whatever comes of it
+        b->normal = nrm;
+        b->index = idx;
+        b->vertex_count = (uint32_t)nv;
+        b->index_count = (uint32_t)ni;
     }
     for (uint32_t k = 0; k < n; ++k) {
         if (meshes[k].alloc) md_gto_iso_mesh_free(&meshes[k]);
@@ -796,7 +835,75 @@ static bool extract_cpu(IsoMeshes* m, const IsoMeshSlot* slots, uint32_t n, doub
     return ok;
 }
 
-static bool extract_now(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t key);
+// Begins the extraction of the slots on the CPU, on worker threads: without a device, or for fields the GPU path does not
+// take. The mesh shown stays until it is taken (mesh_build_take). Of no slots, the empty mesh is there at once.
+static bool extract_begin(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t key, uint64_t key_any_iso) {
+    if (n == 0) {
+        drop_gpu_xyz(m, state);
+        m->key = key;
+        m->ok = md_gl_surface_mesh_set(&m->mesh, nullptr, nullptr, 3, 0, nullptr, 0);
+        m->on_gpu = false;
+        m->interim = false;
+        m->seconds = 0.0;
+        set_ranges(m, 0, nullptr, nullptr);
+        keep_xyz(m, nullptr, 3, 0);
+        keep_index(m, nullptr, 0);
+        return m->ok;
+    }
+    IsoBuild* b = build_new(IsoBuild::Mesh, key, nullptr, nullptr, 0);
+    if (!b) return m->ok;       // no room among those under way: at the next update
+    if (m->caches.cell_size != cell_size) m->caches = {};   // of no use to it: not held for as long as it runs
+    b->caches = m->caches;
+    b->key_any_iso = key_any_iso;
+    b->cell_size = cell_size;
+    b->num_fields = n;
+    for (uint32_t k = 0; k < n; ++k) {
+        b->slots[k] = slots[k];
+        b->fields[k] = slots[k].field;      // held: iso_field_release
+    }
+    build_start(b);
+    m->mesh_build = b;
+    return m->ok;
+}
+
+// Takes what the CPU extraction which has ended made: its mesh replaces the one shown, and its caches those of m. wanted:
+// it is of what is wanted now, and then settles it, if it failed as well (not retried until something else is wanted).
+// Returns whether its mesh is the one shown now
+static bool mesh_build_take(IsoMeshes* m, ApplicationState* state, bool wanted) {
+    IsoBuild* b = (IsoBuild*)m->mesh_build;
+    m->mesh_build = nullptr;
+    build_remove(b);
+    bool taken = false;
+    if (!build_made(b)) {
+        // From the overlay: the mesh shown stays for what is wanted. By a load: begun again
+        if (wanted && !b->again) {
+            m->key = b->key;
+            m->interim = false;
+        }
+    } else {
+        m->caches = std::move(b->caches);
+        taken = b->ok && md_gl_surface_mesh_set(&m->mesh, b->position, b->normal, 3, b->vertex_count, b->index, b->index_count);
+        if (taken) {
+            drop_gpu_xyz(m, state);
+            set_ranges(m, b->num_fields, b->index_offset, b->index_count_of);
+            keep_xyz(m, b->position, 3, b->vertex_count);
+            keep_index(m, b->index, b->index_count);
+            MD_LOG_DEBUG("Isosurface meshes: %u slots, %u vertices, %u triangles in %.1f ms (CPU, on worker threads)", b->num_fields, b->vertex_count,
+                         b->index_count / 3, b->seconds * 1.0e3);
+        } else {
+            MD_LOG_ERROR("Isosurface meshes: the extraction failed");
+        }
+        if (taken || wanted) {
+            m->key = b->key;
+            m->ok = taken;
+            m->on_gpu = false;
+            m->interim = false;
+            m->seconds = b->seconds;
+        }
+    }
+    build_destroy(b);
+    return taken;
+}
 
 uint64_t iso_meshes_slots_key(const IsoMeshSlot* slots, uint32_t num_slots, double cell_size, uint64_t fields_key) {
     const uint32_t n = MD_MIN(num_slots, ISO_MESHES_MAX_SLOTS);
@@ -810,7 +917,6 @@ uint64_t iso_meshes_slots_key(const IsoMeshSlot* slots, uint32_t num_slots, doub
     return key ? key : 1;
 }
 
-#if MD_ENABLE_GPU
 // The key without the isovalues: slots that share it differ in nothing else
 static uint64_t slots_key_any_iso(const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t fields_key) {
     IsoMeshSlot s[ISO_MESHES_MAX_SLOTS];
@@ -820,10 +926,9 @@ static uint64_t slots_key_any_iso(const IsoMeshSlot* slots, uint32_t n, double c
     }
     return iso_meshes_slots_key(s, n, cell_size, fields_key);
 }
-#endif
 
 bool iso_meshes_current(const IsoMeshes* m, uint64_t slots_key) {
-    return m && m->key == slots_key && !m->job;
+    return m && m->key == slots_key && !m->job && !m->mesh_build;
 }
 
 bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t num_slots, double cell_size, uint64_t fields_key,
@@ -839,12 +944,12 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
     }
     const uint64_t key = iso_meshes_slots_key(slots, n, cell_size, fields_key);
     fkey = fkey ? fkey : 1;
+    const uint64_t key_any_iso = slots_key_any_iso(slots, n, cell_size, fields_key);
 #if MD_ENABLE_GPU
     // A job under way: on with it if it makes what is wanted, or that at an earlier isovalue, whose mesh is shown on
     // the way: an isovalue dragged changes every frame, and dropping the job for each would show none of them until
     // the drag pauses. Dropped for anything else, and when the mesh shown is what is wanted again (the mesh shown
     // stays until the next one is done)
-    const uint64_t key_any_iso = slots_key_any_iso(slots, n, cell_size, fields_key);
     if (m->job && m->job_key != key && (m->job_key_any_iso != key_any_iso || m->key == key)) job_cancel(m);
     if (m->job) {
         const bool wanted = m->job_key == key;
@@ -852,13 +957,32 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
         if (status == 1) return m->ok;
         if (wanted) {
             if (status == 2) return m->ok;
-            // it failed: extracted now (the CPU path)
-            return extract_now(m, state, slots, n, cell_size, key);
+            if (status == 3) {
+                // stopped from the overlay: the mesh shown stays for what is wanted
+                m->key = key;
+                m->interim = false;
+                return m->ok;
+            }
+            // it failed: the CPU takes over
+            return extract_begin(m, state, slots, n, cell_size, key, key_any_iso);
         }
         // of an earlier isovalue: on to the one wanted, whether or not it failed
         if (status == 2) m->interim = true;
     }
 #endif
+    // One on the CPU, to the same rules
+    if (const IsoBuild* b = (const IsoBuild*)m->mesh_build) {
+        const bool wanted = b->key == key;
+        if (!wanted && (b->key_any_iso != key_any_iso || m->key == key)) {
+            mesh_build_drop(m);
+        } else if (build_running(b)) {
+            return m->ok;
+        } else {
+            const bool taken = mesh_build_take(m, state, wanted);
+            if (wanted && m->key == key) return m->ok;
+            if (taken) m->interim = true;
+        }
+    }
     if (key == m->key) {
         m->interim = false;
         return m->ok;
@@ -889,42 +1013,11 @@ bool iso_meshes_update(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot*
             if (job_poll(m, state) != 0) return m->ok;
         }
         // no set or no job: on the CPU
-        return extract_now(m, state, slots, n, cell_size, key);
     }
 #else
     (void)geometry;
 #endif
-    return extract_now(m, state, slots, n, cell_size, key);
-}
-
-// Extracts the slots on the CPU before it returns: without a device, or for fields the GPU path does not take.
-// The mesh becomes the slots' (m->key = key) whatever comes of it.
-static bool extract_now(IsoMeshes* m, ApplicationState* state, const IsoMeshSlot* slots, uint32_t n, double cell_size, uint64_t key) {
-    m->key = key;
-    m->ok  = false;
-    m->interim = false;
-    drop_gpu_xyz(m, state);
-
-    const md_tick_t t0 = md_tick_now();
-    bool ok = false;
-    if (n == 0) {
-        ok = md_gl_surface_mesh_set(&m->mesh, nullptr, nullptr, 3, 0, nullptr, 0);
-        set_ranges(m, 0, nullptr, nullptr);
-        keep_xyz(m, nullptr, 3, 0);
-        keep_index(m, nullptr, 0);
-    } else {
-        ok = extract_cpu(m, slots, n, cell_size);
-    }
-    m->seconds = md_tick_to_milliseconds(md_tick_now() - t0) * 1.0e-3;
-    m->ok = ok;
-    m->on_gpu = false;
-    if (ok) {
-        MD_LOG_DEBUG("Isosurface meshes: %u slots, %u vertices, %u triangles in %.1f ms (CPU)", n, m->mesh.vertex_count, m->mesh.index_count / 3,
-                     m->seconds * 1.0e3);
-    } else {
-        MD_LOG_ERROR("Isosurface meshes: the extraction failed");
-    }
-    return ok;
+    return extract_begin(m, state, slots, n, cell_size, key, key_any_iso);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -937,9 +1030,9 @@ void iso_meshes_drop_fields(IsoMeshes* m, ApplicationState* state) {
     release_extraction_state(m, state);
 }
 
-// Whether a mesh is being made: its fields' set on a worker thread, or a job on the GPU
+// Whether a mesh is being made: its fields' set on a worker thread, a job on the GPU, or on the CPU's worker threads
 bool iso_meshes_busy(const IsoMeshes* m) {
-    return m->job || build_running((const IsoBuild*)m->set_build);
+    return m->job || m->mesh_build || build_running((const IsoBuild*)m->set_build);
 }
 
 struct EsIsoMesh {
@@ -1383,14 +1476,30 @@ size_t electronic_structure_mesh_surfaces(md_gl_surface_t* out, size_t cap, Appl
     return n;
 }
 
+// Whether the representation has meshes to draw, as draw_representations_transparent_mesh draws them
+static bool has_meshes(const ApplicationState* state, const Representation* rep) {
+    if (rep->type != RepresentationType::ElectronicStructure || !rep->type_is_valid || !representation_shown(*state, *rep)) return false;
+    const ElectronicStructureRepresentation& es = rep->electronic_structure;
+    return electronic_structure_source_meshable(es.shown.source) && state->mold.sys.atom.count != 0 && es.display == ElectronicStructureDisplay::Isosurface;
+}
+
+bool electronic_structure_meshes_pending(const ApplicationState* state, const Representation* rep) {
+    MD_ASSERT(state);
+    MD_ASSERT(rep);
+    const ElectronicStructureRepresentation& es = rep->electronic_structure;
+    if (!has_meshes(state, rep) || !es.iso_mesh) return false;
+    const EsIsoMesh& em = *es.iso_mesh;
+    if (em.field_build || iso_meshes_busy(&em.meshes)) return true;
+    // The values they are coloured by, where electronic_structure_mesh_surfaces brings them on
+    return em.meshes.ok && !em.meshes.interim && es.coloring == SurfaceColoring::Field && surface_field_available(es.field_kind, state->mold.sys) &&
+           surface_field_points_busy(em.field_points);
+}
+
 void electronic_structure_meshes_update(ApplicationState* state, Representation* rep) {
     MD_ASSERT(state);
     MD_ASSERT(rep);
-    // as draw_representations_transparent_mesh draws them
-    if (rep->type != RepresentationType::ElectronicStructure || !rep->type_is_valid || !representation_shown(*state, *rep)) return;
+    if (!has_meshes(state, rep)) return;
     ElectronicStructureRepresentation& es = rep->electronic_structure;
-    if (!electronic_structure_source_meshable(es.shown.source) || state->mold.sys.atom.count == 0) return;
-    if (es.display != ElectronicStructureDisplay::Isosurface) return;
     IsoDesc iso;
     electronic_structure_iso_desc_init(&iso, es);
     md_gl_surface_t surfaces[16];      // 8 values, 2 sheets each

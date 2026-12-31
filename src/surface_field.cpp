@@ -2387,6 +2387,10 @@ bool surface_field_points_begin(SurfaceFieldPoints* fp, const SurfaceFieldPointS
     return surface_field_points_poll(fp, nullptr, nullptr) != SurfaceFieldPointsStatus::Failed;   // starts what can be at once
 }
 
+bool surface_field_points_busy(const SurfaceFieldPoints& fp) {
+    return fp.work && fp.work->stage != SurfaceFieldPointsWork::None;
+}
+
 SurfaceFieldPointsStatus surface_field_points_poll(SurfaceFieldPoints* fp, const float** values, size_t* count) {
     MD_ASSERT(fp);
     SurfaceFieldPointsWork* w = fp->work;

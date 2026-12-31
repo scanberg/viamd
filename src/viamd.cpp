@@ -48,6 +48,7 @@
 #include <imgui_notify.h>
 #include <imgui_widgets.h>
 #include <es_planes.h>
+#include <iso_meshes.h>
 #include <implot.h>
 #include <implot_internal.h>
 
@@ -866,6 +867,7 @@ void draw_picking_tooltip_window(const PickingHit& hit, const ApplicationState& 
 }
 
 void interrupt_async_tasks(ApplicationState* state) {
+    iso_meshes_interrupt();     // begun again after it
     task_system::cancel_all();
 
     if (state->script.eval) script::eval_interrupt(state->script.eval);
