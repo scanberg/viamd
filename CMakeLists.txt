@@ -338,7 +338,7 @@ add_library(viamd_core OBJECT ${CORE_FILES} ${COMP_CORE_FILES})
 target_compile_definitions(viamd_core PRIVATE ${MD_DEFINES})
 target_compile_options(viamd_core PRIVATE ${VIAMD_FLAGS} $<$<CONFIG:Debug>:${VIAMD_FLAGS_DEB}> $<$<CONFIG:Release>:${VIAMD_FLAGS_REL}>)
 target_compile_features(viamd_core PRIVATE cxx_std_20)
-# Neither ImGui nor gl3w is on the path, so a unit that comes to need them does not compile here
+# ImGui is not on the path, so a unit that comes to need it does not compile here
 target_include_directories(viamd_core PRIVATE src)
 target_link_libraries(viamd_core PUBLIC mdlib enkiTS)
 
@@ -430,7 +430,6 @@ target_include_directories(viamd
     PRIVATE
         src
         gen
-        ext/gl3w
         ext/imgui
         ext/enkiTS/src
 )

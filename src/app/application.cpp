@@ -162,7 +162,7 @@ static bool is_power_of_ten(uint64_t v) {
     return p == v;
 }
 
-static void APIENTRY gl_callback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message,
+static void MD_GL_CALL gl_callback(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message,
                                  const void* userParam) {
     (void)userParam;
 
@@ -316,7 +316,7 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
 #endif
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
-    if (gl3wInit() != GL3W_OK) {
+    if (!md_gl_load(nullptr)) {
         MD_LOG_ERROR("Could not load gl functions.");
         return false;
     }
