@@ -2778,9 +2778,7 @@ struct QuantumChemistry : viamd::EventHandler {
             //nto.show_window = true;
 
             picking_surface_init(&nto.picking_surface, interaction_surface_nto);
-						md_float3_t center = (oabb.min_ext + oabb.max_ext) * 0.5f * BOHR_TO_ANGSTROM;
-						md_float3_t half_ext = (oabb.max_ext - oabb.min_ext) * 0.5f * BOHR_TO_ANGSTROM;
-            nto.target = compute_optimal_view(center, half_ext, oabb.orientation, nto.distance_scale);
+            nto.target = optimal_view_of_molecule(nto.distance_scale);
             nto.camera = nto.target;
 
 						nto.atom_group_idx = md_array_create(uint32_t, num_atoms, arena);
@@ -8281,6 +8279,13 @@ struct QuantumChemistry : viamd::EventHandler {
         ImGui::End();
     }
 
+    // Of all of the molecule, along its box. That is in bohr, and in the frame of its axes
+    ViewTransform optimal_view_of_molecule(float distance_scale) const {
+        const md_float3_t center   = oabb.orientation * ((oabb.min_ext + oabb.max_ext) * 0.5f) * (float)BOHR_TO_ANGSTROM;
+        const md_float3_t half_ext = (oabb.max_ext - oabb.min_ext) * 0.5f * (float)BOHR_TO_ANGSTROM;
+        return compute_optimal_view(center, half_ext, oabb.orientation, distance_scale);
+    }
+
     enum ExportFileFormat {
         EXPORT_FILE_FORMAT_CUBE = 0,
         EXPORT_FILE_FORMAT_RAW_MHD_XYZ,
@@ -9333,9 +9338,7 @@ struct QuantumChemistry : viamd::EventHandler {
                 }
 
                 if (reset_view) {
-					md_float3_t center = md_float3_lerp(aabb.min_ext, aabb.max_ext, 0.5f) * BOHR_TO_ANGSTROM;
-					md_float3_t half_ext = (aabb.max_ext - aabb.min_ext) * 0.5f * BOHR_TO_ANGSTROM;
-                    nto.target = compute_optimal_view(center, half_ext, oabb.orientation, nto.distance_scale);
+                    nto.target = optimal_view_of_molecule(nto.distance_scale);
                 }
 
                 if (nto.show_coordinate_system_widget) {

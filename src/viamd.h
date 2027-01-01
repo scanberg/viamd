@@ -14,6 +14,7 @@
 #include <core/md_grid.h>
 #include <script_engine.h>
 #include <system_labels.h>
+#include <molecule_box.h>
 #include <string>
 #include <memory>
 #include <md_gl.h>
@@ -655,10 +656,6 @@ struct AABB {
     md_float3_t max_ext = { 0 };
 };
 
-md_float3x3_t mat3_PCA(const md_float4_t* xyzw, size_t count);
-
-void calculate_bounds(float out_min[3], float out_max[3], const md_float4_t* xyzw, size_t count, const md_float3x3_t& orientation = md_float3x3_ident());
-
 // Construct texture to world transformation matrix for Volume
 // extent is the extent of the volume (dim * voxel_size)
 md_float4x4_t compute_texture_to_world_mat(const md_float3x3_t& orientation, const md_float3_t& origin, const md_float3_t& extent);
@@ -666,14 +663,6 @@ md_float4x4_t compute_texture_to_world_mat(const md_float3x3_t& orientation, con
 md_float4x4_t compute_world_to_model_mat(const md_float3x3_t& orientation, const md_float3_t& origin);
 
 md_float4x4_t compute_index_to_world_mat(const md_float3x3_t& orientation, const md_float3_t& in_origin, const md_float3_t& stepsize);
-
-// Attempts to compute fitting volume dimensions given an input extent and a suggested number of samples per length unit
-void compute_dim(int out_dim[3], const md_float3_t& in_ext, double samples_per_unit_length);
-
-// Grid units are BOHR, matching what md_gto evaluates in; a Volume's transforms are Angstrom,
-// matching the world the camera lives in. init_volume is where the two meet, and it is the only
-// place that conversion belongs.
-void init_grid(md_grid_t* grid, const md_float3x3_t& orientation, const md_float3_t& min_ext, const md_float3_t& max_ext, double samples_per_unit_length);
 
 struct Volume {
     md_float4x4_t world_to_model   = {};   // Roto-translation into volume local axes, no scaling applied (preserves world length units)

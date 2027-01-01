@@ -188,6 +188,7 @@ set(CORE_FILES
     src/plane.cpp
     src/window_menu.cpp
     src/density_cache.cpp
+    src/molecule_box.cpp
 )
 
 set(SRC_FILES
@@ -240,6 +241,7 @@ set(SRC_FILES
     src/imgui_widgets.h
     src/implot_widgets.h
     src/loader.h
+    src/molecule_box.h
     src/plot_series.h
     src/plot_periodic.h
     src/plot_periodic_core.h
