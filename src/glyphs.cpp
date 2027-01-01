@@ -321,7 +321,7 @@ static void upload_placed(GlyphData* d, const md_system_state_t& state) {
         .vector = dir.data(),
         .length = d->height.data(),
     };
-    md_gl_glyphs_set(&d->gl, &desc, NULL);
+    md_gl_glyphs_set(&d->gl, &desc, NULL, false);
 }
 
 std::vector<float> glyphs_place_points(const md_system_t& sys, const md_system_state_t& state, md_attribute_id_t points) {

@@ -155,7 +155,6 @@ bool representation_particle_type_valid(const ApplicationState& app, Representat
 struct RepresentationPlace {
     md_gl_copies_t copies = {};
     const md_gl_subset_t* subset = nullptr;
-    float max_bond_length = 0.0f;       // a longer one is across the periodic boundary (bond_length_limit). 0: any
 };
 
 // The batches of a representation of atoms or bonds (SpaceFill to Cartoon, Bonds), pushed to an array of alloc, for a draw in this

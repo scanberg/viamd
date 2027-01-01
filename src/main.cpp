@@ -8205,22 +8205,6 @@ static void render(ApplicationState* state) {
     }
 }
 
-// The longest bond drawn, covalent or weak: a longer one is taken to be across a periodic boundary, from an atom to the
-// far side of the cell, and is left out (md_gl_max_bond_length). Without a cell it goes by the bonds of the system in
-// the frame where its topology last changed (where they were made, read or edited).
-static float bond_length_limit(ApplicationState* state) {
-    const md_system_t& sys = state->mold.sys;
-    const md_system_state_t& frame = state->mold.state;
-    if (md_unitcell_flags(&frame.unitcell) != 0) {
-        return md_gl_max_bond_length(nullptr, nullptr, &frame.unitcell);
-    }
-    if (state->mold.bond_length_limit_version != sys.topology_version || !(state->mold.bond_length_limit > 0.0f)) {
-        state->mold.bond_length_limit = md_gl_max_bond_length(&sys, frame.num_atoms == sys.atom.count ? frame.xyz : nullptr, nullptr);
-        state->mold.bond_length_limit_version = sys.topology_version;
-    }
-    return state->mold.bond_length_limit;
-}
-
 // The copies of the scene the periodic images show (view.periodic_images): its own, as it is, then the translations of
 // the scene into the neighboring cells, through the turn the coordinates carry if the orientation is kept (as the box).
 // None without a cell or images.
@@ -8261,9 +8245,8 @@ static md_gl_copies_t rep_copies(const ApplicationState& state, const Representa
 // The batches of a representation of atoms or bonds, in the copies of the scene. With an assembly shown, once per part of it: of
 // the instances of the part (assembly_subsets_update) in the copies its operators make. Otherwise once, in the periodic images
 // of the representation. Read from the system and the view state, which outlive the draw.
-static void place_representation(md_array(md_gl_batch_t)* batches, ApplicationState* state, const Representation& rep, float max_bond_length) {
+static void place_representation(md_array(md_gl_batch_t)* batches, ApplicationState* state, const Representation& rep) {
     RepresentationPlace place = {};
-    place.max_bond_length = max_bond_length;
 
     const auto& view = state->view;
     const md_assembly_data_t& a = state->mold.sys.assembly;
@@ -8407,15 +8390,13 @@ static void draw_representations_opaque(ApplicationState* state) {
     const size_t num_representations = md_array_size(state->representation.reps);
     if (num_representations == 0) return;
 
-    const float max_bond_length = bond_length_limit(state);
-
     md_array(md_gl_batch_t) batches = 0;
     for (size_t i = 0; i < num_representations; ++i) {
         const Representation& rep = state->representation.reps[i];
 
         if (rep.type <= RepresentationType::Cartoon || rep.type == RepresentationType::Bonds) {
             if (representation_shown(*state, rep) && rep.type_is_valid) {
-                place_representation(&batches, state, rep, max_bond_length);
+                place_representation(&batches, state, rep);
             }
         } else if (rep.type == RepresentationType::DipoleMoment) {
             if (representation_shown(*state, rep)) {
@@ -8962,8 +8943,6 @@ static bool draw_representations_transparent(ApplicationState* state, const IsoM
 }
 
 static void draw_representations_marks(ApplicationState* state) {
-    const float max_bond_length = bond_length_limit(state);
-
     // In the copies as the opaque pass draws them (the periodic images, an assembly), so the selected and highlighted
     // atoms show in them too. The same batches: their depth tells the marks in view from those behind it. And the glyph
     // hovered, in a window or in the view.
@@ -8975,7 +8954,7 @@ static void draw_representations_marks(ApplicationState* state) {
         Representation& rep = state->representation.reps[i];
         if (!representation_shown(*state, rep) || !rep.type_is_valid) continue;
         if (rep.type <= RepresentationType::Cartoon || rep.type == RepresentationType::Bonds) {
-            place_representation(&batches, state, rep, max_bond_length);
+            place_representation(&batches, state, rep);
         } else if (rep.type == RepresentationType::Glyphs && rep.node.id == glyph_rep) {
             glyphs_set_highlight(&rep.glyphs, glyph_point);
             md_gl_batch_t batch;

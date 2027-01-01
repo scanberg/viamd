@@ -102,7 +102,7 @@ UTEST(viamd_loader, ase_trajectory_contains_a_system_and_a_run) {
     md_system_state_t state = {.alloc = alloc};
     ASSERT_TRUE(loader::load(&sys, &state, path, reader));
     EXPECT_EQ(3u, sys.atom.count);
-    ASSERT_TRUE(loader::publish_run(&sys, path, MD_STR_LIT("run/ase"), 0));
+    ASSERT_TRUE(loader::publish_run(&sys, path, MD_STR_LIT("run/ase")));
     EXPECT_TRUE(md_attributes_find(&sys.attributes, MD_STR_LIT("run/ase/atom/position")) != nullptr);
     md_system_state_free(&state);
     md_system_free(&sys);
@@ -180,7 +180,7 @@ UTEST(viamd_loader, h5md_is_a_system_and_its_own_trajectory) {
      * until the system is inferred. */
     const size_t num_bonds = md_bond_list_count(&sys.given_bond);
     EXPECT_LT(0u, num_bonds);
-    EXPECT_TRUE(loader::publish_run(&sys, path, MD_STR_LIT("run/h5md"), 0));
+    EXPECT_TRUE(loader::publish_run(&sys, path, MD_STR_LIT("run/h5md")));
     const md_attribute_t* time = md_attributes_find(&sys.attributes, MD_STR_LIT("run/h5md/time"));
     ASSERT_TRUE(time != NULL);
     EXPECT_EQ(5u, time->format.shape[0]);

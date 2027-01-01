@@ -116,10 +116,13 @@ LoaderFlags type_flags(LoaderType type) {
     return info(type)->flags;
 }
 
-bool publish_run(md_system_t* sys, md_str_t filepath, md_str_t run, uint32_t flags) {
+bool publish_run(md_system_t* sys, md_str_t filepath, md_str_t run, LoaderFlags flags) {
     const md_io_format_t format = md_io_format_from_file(filepath);
     const md_io_format_info_t* f = md_io_format_info(format);
-    return f->publish_run ? f->publish_run(sys, filepath, run, flags) : false;
+    md_load_desc_t desc = {};
+    desc.executor = task_system::executor();
+    desc.flags    = (flags & LoaderFlag_DisableCacheWrite) ? MD_LOAD_FLAG_DISABLE_CACHE_WRITE : MD_LOAD_FLAG_NONE;
+    return f->publish_run ? f->publish_run(sys, filepath, run, &desc) : false;
 }
 
 LoaderType type_from_ext(md_str_t ext) {

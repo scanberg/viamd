@@ -1519,10 +1519,6 @@ struct ApplicationState {
 
         FrameCache          frame_cache;
 
-        // The longest bond drawn without a cell (bond_length_limit in main.cpp), and the topology version it is of
-        float               bond_length_limit = 0.0f;
-        uint64_t            bond_length_limit_version = 0;
-
         // The version of the system's groups last seen (md_group_data_t::version): a change of them, a file of
         // groups loaded or the user's edited, is broadcast once (EventType_ViamdGroupsChanged), in the frame loop
         uint64_t            group_version = 0;
@@ -2483,9 +2479,9 @@ LoadResult load_data(ApplicationState* app, md_str_t filepath, const loader::Loa
 LoadResult load_data_from_file(ApplicationState* app, md_str_t filepath, const loader::LoaderState& load_state);
 void init_system_data(ApplicationState* app);
 // Publishes the trajectory in run_file as the loaded run and sets up everything that follows it.
-// run_file is the trajectory, or the structure file itself when that holds several frames. traj_flags
-// takes MD_RUN_FLAG_DISABLE_CACHE_WRITE to leave no index beside the file.
-void init_trajectory_data(ApplicationState* app, md_str_t run_file, uint32_t traj_flags = 0);
+// run_file is the trajectory, or the structure file itself when that holds several frames. flags: as
+// in loader::publish_run.
+void init_trajectory_data(ApplicationState* app, md_str_t run_file, LoaderFlags flags = LoaderFlag_None);
 
 // The loaded run's frame axis ("<run>/time"): its frame count, its times (resident, F64, never
 // decreasing) and their unit, which is none when the file does not know time and the values are

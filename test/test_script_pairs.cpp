@@ -89,13 +89,14 @@ const Data* load(const std::string& files) {
     ok = ok && md_system_infer(&d->sys, &d->state, NULL);
     if (!ok) return nullptr;
     bool run = false;
-    if (ends_with(names[0], ".pdb") && names.size() == 1) run = md_pdb_system_publish_run(&d->sys, top, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+    const md_load_desc_t no_cache = {.flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE};
+    if (ends_with(names[0], ".pdb") && names.size() == 1) run = md_pdb_system_publish_run(&d->sys, top, MD_STR_LIT("run"), &no_cache);
     md_load_desc_t run_desc = {};
     run_desc.run = MD_STR_LIT("run");
     for (size_t i = 1; i < names.size(); ++i) {
         const md_str_t f = {names[i].c_str(), names[i].size()};
-        if (ends_with(names[i], ".xtc"))      run = md_xtc_system_publish_run(&d->sys, f, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
-        else if (ends_with(names[i], ".trr")) run = md_trr_system_publish_run(&d->sys, f, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+        if (ends_with(names[i], ".xtc"))      run = md_xtc_system_publish_run(&d->sys, f, MD_STR_LIT("run"), &no_cache);
+        else if (ends_with(names[i], ".trr")) run = md_trr_system_publish_run(&d->sys, f, MD_STR_LIT("run"), &no_cache);
         else if (ends_with(names[i], ".edr")) run = md_edr_system_supplement_from_file(&d->sys, f, &run_desc);
         else return nullptr;
     }

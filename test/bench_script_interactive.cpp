@@ -5,6 +5,7 @@
 #include <md_system.h>
 #include <md_run.h>
 #include <md_infer.h>
+#include <md_io.h>
 #include <md_pdb.h>
 #include <md_gro.h>
 #include <md_xtc.h>
@@ -70,9 +71,10 @@ bool load(Bench* b, const char* top, const char* traj) {
     if (!ok) return false;
     const md_str_t r = md_str_from_cstr(traj ? traj : top);
     bool run = false;
-    if (!traj) run = md_pdb_system_publish_run(&b->sys, r, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
-    else if (ends_with(traj, ".xtc")) run = md_xtc_system_publish_run(&b->sys, r, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
-    else if (ends_with(traj, ".trr")) run = md_trr_system_publish_run(&b->sys, r, MD_STR_LIT("run"), MD_RUN_FLAG_DISABLE_CACHE_WRITE);
+    const md_load_desc_t no_cache = {.flags = MD_LOAD_FLAG_DISABLE_CACHE_WRITE};
+    if (!traj) run = md_pdb_system_publish_run(&b->sys, r, MD_STR_LIT("run"), &no_cache);
+    else if (ends_with(traj, ".xtc")) run = md_xtc_system_publish_run(&b->sys, r, MD_STR_LIT("run"), &no_cache);
+    else if (ends_with(traj, ".trr")) run = md_trr_system_publish_run(&b->sys, r, MD_STR_LIT("run"), &no_cache);
     if (run) {
         const md_attribute_t* tm = md_attributes_find(&b->sys.attributes, MD_STR_LIT("run/time"));
         b->num_frames = tm ? (size_t)tm->format.shape[0] : 0;

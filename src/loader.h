@@ -97,8 +97,9 @@ namespace loader {
     // Publish the trajectory in filepath as the run "run/<name>" (see md_run_publish in mdlib's
     // md_system.h): frame axis, cells and positions streamed from the file. filepath is the file the
     // frames are in - the structure file itself for a multi model PDB or a multi frame XYZ. False for
-    // a format that does not publish runs yet, and for a file with a single frame.
-    bool publish_run(md_system_t* sys, md_str_t filepath, md_str_t run, uint32_t flags);
+    // a format that does not publish runs yet, and for a file with a single frame. flags:
+    // LoaderFlag_DisableCacheWrite to leave no index beside the file.
+    bool publish_run(md_system_t* sys, md_str_t filepath, md_str_t run, LoaderFlags flags = LoaderFlag_None);
 
     // The atom count of a topology, a coordinate file or a trajectory (DCD, XTC, TRR, Amber NetCDF), as its header says;
     // 0 when the format does not say up front. A topology without coordinates is loaded (load above) with the coordinates

@@ -925,15 +925,8 @@ static md_secondary_structure_t secondary_structure_from_render_class(SecondaryS
 // uploads its own blend of the frames around the displayed one.
 static void upload_secondary_structure_weights(ApplicationState* data) {
     const md_system_t& sys = data->mold.sys;
-    const size_t num_segments = sys.protein_backbone.segment.count;
     const md_secondary_structure_t* ss = md_system_state_secondary_structure(&data->mold.state, &sys);
-    if (!ss || num_segments == 0) return;
-
-    md_temp_scope_t temp = md_temp_begin();
-    MD_DEFER { md_temp_end(temp); };
-    md_gl_secondary_structure_t* weights = md_temp_alloc_array(temp, md_gl_secondary_structure_t, num_segments);
-    md_gl_secondary_structure_weights(weights, &ss, 1, 0.0f, &sys.protein_backbone, task_system::executor());
-    if (data->mold.gl_mol.backbone.count == num_segments) md_gl_spline_set_cartoon(&data->mold.gl_mol.backbone, weights);
+    if (ss) md_gl_mol_set_secondary_structure(&data->mold.gl_mol, &sys, &ss, 1, 0.0f, task_system::executor());
 }
 
 static void secondary_structure_render_denoise(md_secondary_structure_t* dst, const md_secondary_structure_t* src, size_t num_frames, size_t stride) {
@@ -1289,7 +1282,7 @@ static void trajectory_backbone_start(ApplicationState* data) {
     }
 }
 
-void init_trajectory_data(ApplicationState* data, md_str_t run_file, uint32_t traj_flags) {
+void init_trajectory_data(ApplicationState* data, md_str_t run_file, LoaderFlags flags) {
     // The trajectory is a RUN in the attribute table: "<run>/time" is its frame axis, and everything
     // sampled along it lives below the same prefix - the positions streamed from the file, the per
     // frame backbone data below, an energy file loaded later - so that freeing the trajectory is
@@ -1298,7 +1291,7 @@ void init_trajectory_data(ApplicationState* data, md_str_t run_file, uint32_t tr
     {
         run_path_from_file(data->mold.run, sizeof(data->mold.run), run_file);
         const md_str_t run = md_str_from_cstr(data->mold.run);
-        if (!loader::publish_run(&data->mold.sys, run_file, run, traj_flags)) {
+        if (!loader::publish_run(&data->mold.sys, run_file, run, flags)) {
             md_attributes_remove_prefix(&data->mold.sys.attributes, run);
             data->mold.run[0] = '\0';
         }
@@ -1532,7 +1525,7 @@ static bool open_run(ApplicationState* state, md_str_t path, const loader::Loade
 
     // Publishing the run IS opening the trajectory: the run is named after the file, and its
     // positions are read from it frame by frame from here on.
-    init_trajectory_data(state, path, (load_state.flags & LoaderFlag_DisableCacheWrite) ? MD_RUN_FLAG_DISABLE_CACHE_WRITE : 0);
+    init_trajectory_data(state, path, load_state.flags);
     const size_t num_frames = run_num_frames(state);
     if (num_frames == 0) {
         return false;

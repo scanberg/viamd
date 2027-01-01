@@ -697,7 +697,6 @@ void representation_batches(md_array(md_gl_batch_t)* batches, ApplicationState* 
             .sharpness = rep.bond_sharpness,
             .uniform   = convert_color(rep.bond_base_color),
         },
-        .max_bond_length = place.max_bond_length,
         .bond_orders     = rep.bond_orders,
         .elastic_bonds   = rep.elastic_bonds,
         .solid_coordinate_bonds = !rep.coordinate_bonds_dashed,
