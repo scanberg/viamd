@@ -8,6 +8,10 @@
 // distribution, surface_field.cpp; the critical point search, quantum_chemistry.cpp), the GPU their copy
 // (DensityGpuTiles, below): no density is built on the device.
 //
+// Where another program kept the tiles of an SCF density with the results (mdlib's md_vlx.h: in the .h5, or in
+// '<results>.mdlib' beside it), those are read instead, in less than a tenth of the time. They have no margin: once an
+// atom has moved, the density is built as above.
+//
 // Built once the load of a system has settled (density_cache_preload, from system_preload_update), on the task pool
 // while the geometry is shown, so that the first of them finds them there.
 //

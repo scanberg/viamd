@@ -77,14 +77,19 @@ uint64_t density_tiles_key(const md_system_t& sys, md_str_t path, const md_attri
     return key ? key : 1;
 }
 
-// The density's tiles, built from its factors a block at a time where they are orbitals read from a file
+// The density's tiles: those that were kept with the results, where there are and they are for these places of the atoms
+// (md_qm_density_dmat_read). Else built from its factors, a block at a time where they are orbitals read from a file
 // (md_qm_density_dmat_build): the whole occupied block is never held
 static std::shared_ptr<const DensityTiles> tiles_build(const md_system_t& sys, md_str_t path, const md_attribute_slice_t* slice,
-                                                       const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride) {
+                                                       const md_gto_basis_t* basis, const float* atom_xyz, size_t atom_xyz_stride, bool* out_kept = nullptr) {
     if (!md_qm_density_factors_available(&sys, path)) return {};
     auto t = std::make_shared<DensityTiles>();
     const md_gto_dmat_desc_t desc = { .basis = basis, .atom_xyz = atom_xyz, .atom_xyz_stride = atom_xyz_stride,
                                       .cutoff = DENSITY_TILES_CUTOFF, .margin = DENSITY_TILES_MARGIN };
+    if (!slice && md_qm_density_dmat_read(&t->dm, &desc, &sys, path, md_get_heap_allocator())) {
+        if (out_kept) *out_kept = true;
+        return t;
+    }
     if (!md_gto_dmat_init(&t->dm, &desc, md_get_heap_allocator()) ||
         md_qm_density_dmat_build(&t->dm, &sys, path, slice, 0, task_system::executor()) == 0) {
         return {};
@@ -130,11 +135,12 @@ std::shared_ptr<const DensityTiles> density_cache_tiles(DensityCache* cache, con
         break;
     }
     const md_tick_t t0 = md_tick_now();
-    std::shared_ptr<const DensityTiles> t = tiles_build(sys, path, sl, basis, atom_xyz, atom_xyz_stride);
+    bool kept = false;
+    std::shared_ptr<const DensityTiles> t = tiles_build(sys, path, sl, basis, atom_xyz, atom_xyz_stride, &kept);
     if (!t) return {};
-    MD_LOG_DEBUG("Density '" MD_STR_FMT "'%s: %llu of %llu tile pairs (%.1f MB in double) built from its factors in %.0f ms", MD_STR_ARG(path),
+    MD_LOG_DEBUG("Density '" MD_STR_FMT "'%s: %llu of %llu tile pairs (%.1f MB in double) %s in %.0f ms", MD_STR_ARG(path),
                  slice.num_idx ? " (a slice)" : "", (unsigned long long)t->dm.num_tiles, (unsigned long long)t->dm.nt * (t->dm.nt + 1) / 2,
-                 2048.0 * t->dm.num_tiles / (1024.0 * 1024.0), md_tick_to_milliseconds(md_tick_now() - t0));
+                 2048.0 * t->dm.num_tiles / (1024.0 * 1024.0), kept ? "read, as they were kept with the results," : "built from its factors", md_tick_to_milliseconds(md_tick_now() - t0));
     if (slot == cache->entries.size()) {
         // a new sliced one: the least recently used of the others goes once there are as many as are kept
         if (slice.num_idx) {

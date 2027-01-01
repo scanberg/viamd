@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <vector>
 
 // The pool, once for the process (it has no re-entrant initialize): whichever test brings it up first
 static void density_test_task_system() {
@@ -85,6 +86,85 @@ UTEST(density_cache, tiles_are_built_once_and_follow_the_atoms) {
     md_free(heap, w, sizeof(double) * nmo);
     md_free(heap, xyz, sizeof(float) * 3 * na);
     md_free(heap, c, sizeof(double) * 3 * na);
+    md_gto_basis_free(&basis, heap);
+    md_system_state_free(&state);
+    md_system_free(&sys);
+}
+
+// Tiles that were kept with the results are taken in place of a build, while the atoms are where they were made and the
+// orbitals are not newer than them
+UTEST(density_cache, kept_tiles_are_taken) {
+    density_test_task_system();
+    const md_str_t file = MD_STR_LIT(VIAMD_TEST_DATA_DIR "/molden/h2o_ccpvdz.molden");
+    loader::LoaderState reader = {};
+    loader::init(&reader, file);
+    md_allocator_i* heap = md_get_heap_allocator();
+    md_system_t sys = {.alloc = heap};
+    md_system_state_t state = {.alloc = heap};
+    ASSERT_TRUE(loader::load(&sys, &state, file, reader));
+    md_gto_basis_t basis = {};
+    ASSERT_TRUE(md_gto_basis_extract_attributes(&basis, &sys.attributes, heap));
+    const size_t na = md_gto_basis_num_atoms(&basis);
+    std::vector<double> c(3 * na);
+    std::vector<float> xyz(3 * na);
+    const md_attribute_t* ca = md_attributes_find(&sys.attributes, MD_STR_LIT("qm/atom/coordinate"));     // Angstrom
+    ASSERT_TRUE(ca != nullptr);
+    ASSERT_EQ(3 * na, md_attribute_extract_f64(c.data(), 3 * na, &sys.attributes, ca, md_attribute_slice_all(), md_unit_none()));
+    for (size_t i = 0; i < 3 * na; ++i) xyz[i] = (float)(c[i] * 1.8897261246257702);
+
+    const bool total = md_qm_density_factors_available(&sys, MD_STR_LIT("orbital/total/density"));
+    const md_str_t path = total ? MD_STR_LIT("orbital/total/density") : MD_STR_LIT("orbital/alpha/density");
+    const md_str_t kept = total ? MD_STR_LIT("orbital/total/density/tiles") : MD_STR_LIT("orbital/alpha/density/tiles");
+    DensityCache* cache = density_cache_create();
+    std::shared_ptr<const DensityTiles> built = density_cache_tiles(cache, sys, path, nullptr, &basis, xyz.data(), 0);
+    ASSERT_TRUE(built != nullptr);
+
+    // in coarse steps, by which they are known from those that are built, and without a margin, as they are kept
+    md_gto_dmat_t dm = {};
+    const md_gto_dmat_desc_t desc = { .basis = &basis, .atom_xyz = xyz.data(), .cutoff = DENSITY_TILES_CUTOFF, .margin = 0.0 };
+    ASSERT_TRUE(md_gto_dmat_init(&dm, &desc, heap));
+    ASSERT_TRUE(md_qm_density_dmat_build(&dm, &sys, path, nullptr, 0, nullptr) > 0);
+    const double step = 1.0 / 1024.0;
+    std::vector<uint32_t> words(md_gto_dmat_pack_size(&dm, step));
+    ASSERT_GT(words.size(), 0u);
+    md_gto_dmat_pack(words.data(), &dm, step);
+    const md_attribute_format_t format = { .type = MD_ATTRIBUTE_TYPE_U32, .components = 1, .rank = 1, .shape = { (uint32_t)words.size() } };
+    ASSERT_TRUE(md_qm_publish(&sys, kept, MD_STR_LIT("Tiles"), md_unit_none(), format, words.data(), sizeof(uint32_t) * words.size()) != MD_ATTRIBUTE_INVALID);
+
+    density_cache_clear(cache);
+    std::shared_ptr<const DensityTiles> a = density_cache_tiles(cache, sys, path, nullptr, &basis, xyz.data(), 0);
+    ASSERT_TRUE(a != nullptr);
+    ASSERT_EQ(dm.num_tiles, a->dm.num_tiles);
+    double worst = 0.0, off = 0.0;
+    for (size_t i = 0; i < 256 * (size_t)dm.num_tiles; ++i) {
+        worst = fmax(worst, fabs(a->dm.tiles[i] - dm.tiles[i]));
+        off   = fmax(off, fabs(a->dm.tiles[i] / step - round(a->dm.tiles[i] / step)));
+    }
+    EXPECT_TRUE(worst > 0.0 && worst <= 0.5 * step);
+    EXPECT_EQ(0.0, off);
+
+    // asked for where the atoms are but for some rounding: the same ones. Where they have moved: built, with the margin
+    std::vector<float> moved = xyz;
+    moved[1] += 2.0e-4f;
+    EXPECT_EQ(a.get(), density_cache_tiles(cache, sys, path, nullptr, &basis, moved.data(), 0).get());
+    moved[1] += 0.1f;
+    std::shared_ptr<const DensityTiles> b = density_cache_tiles(cache, sys, path, nullptr, &basis, moved.data(), 0);
+    ASSERT_TRUE(b != nullptr);
+    EXPECT_EQ(DENSITY_TILES_MARGIN, b->dm.margin);
+    moved[1] += 0.1f;
+    EXPECT_EQ(b.get(), density_cache_tiles(cache, sys, path, nullptr, &basis, moved.data(), 0).get());
+
+    // other orbitals than when they were kept: built from those
+    const md_attribute_t* coeff = md_attributes_find(&sys.attributes, MD_STR_LIT("orbital/alpha/coefficient"));
+    ASSERT_TRUE(coeff != nullptr);
+    ASSERT_TRUE(md_attributes_touch(&sys.attributes, coeff->id) != 0);
+    std::shared_ptr<const DensityTiles> d = density_cache_tiles(cache, sys, path, nullptr, &basis, xyz.data(), 0);
+    ASSERT_TRUE(d != nullptr);
+    ASSERT_EQ(built->dm.num_tiles, d->dm.num_tiles);
+    EXPECT_EQ(0, memcmp(built->dm.tiles, d->dm.tiles, sizeof(double) * 256 * built->dm.num_tiles));
+
+    density_cache_destroy(cache);
+    md_gto_dmat_free(&dm);
     md_gto_basis_free(&basis, heap);
     md_system_state_free(&state);
     md_system_free(&sys);
